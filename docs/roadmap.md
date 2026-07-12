@@ -41,11 +41,22 @@ language in a working, runnable state.
 - [ ] Error messages with line numbers
 - [ ] Integration tests over `.aura` example programs
 
+## Milestone 6 — Static type checking (path B)
+
+Layer a **static + strong type checker** on top of the dynamic core, as a new
+pass between the parser and the interpreter (see design decision D8). Aura stays
+interpreted (D7).
+
+- [ ] Decide annotations vs full type inference
+- [ ] Define the type system (which types, generics?, subtyping?)
+- [ ] The type-checker pass: reject type errors before execution
+- [ ] Type-error diagnostics
+
 ## Ideas parking lot
 
 Things worth considering later, no commitment:
 
-- A bytecode VM for speed
+- A bytecode VM — *performance only*, independent of the language design (D7)
 - User-defined types / structs
 - Pattern matching
 - A module / import system

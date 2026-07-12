@@ -84,6 +84,34 @@ Source files use `.aura` (not `.au`, which collides with an audio format).
 
 `#` starts a comment that runs to the end of the line.
 
+### D7 — Execution model: tree-walking interpreter
+
+Aura is **interpreted** via a tree-walking evaluator, not compiled. The
+interpreter walks the AST and evaluates it directly.
+
+*Why:* it is the most transparent lens for *understanding* how a language runs
+(no bytecode layer in the way) and the fastest to iterate on for *experiments*.
+Aura does not chase performance, so we don't pay for the cost of interpretation.
+Execution model and typing discipline are independent axes (see D8): adding a
+type checker does not require compiling.
+
+A bytecode compiler + VM is filed as a *performance-only* laboratory experiment
+(see the roadmap parking lot); it is not a language-design concern.
+
+### D8 — Typing: dynamic + strong now, static + strong later
+
+Aura is **dynamically and strongly typed** today: values carry their type at
+runtime, there are no annotations, and type errors surface at runtime. It is
+*strong* — no silent coercions (`"a" + 1` is an error, not `"a1"`).
+
+We take **path A**: build the dynamic core first (control flow, functions,
+collections), then add a **static + strong type checker** as a dedicated later
+milestone (**path B**), as a new pass between the parser and the interpreter.
+Static typing is orthogonal to D7 — Aura stays interpreted either way.
+
+Open sub-questions for the future checker (annotations vs full inference,
+generics, subtyping) are deferred to that milestone.
+
 ## Values (current)
 
 | Type    | Notes                                   |
@@ -99,8 +127,8 @@ Source files use `.aura` (not `.au`, which collides with an audio format).
 
 - **Q1 — Numbers:** one number type (`f64`) or separate integers and floats?
   Integer overflow behavior? This affects a lot, so decide early.
-- **Q2 — Type system:** stay dynamically typed, or add gradual/optional type
-  annotations later? Any runtime type introspection?
+- ~~**Q2 — Type system**~~ → resolved by **D8**: dynamic + strong now, static +
+  strong type checker as a later milestone (path A now, B later).
 - **Q3 — Control flow:** keywords and forms for `if`/`else`, loops. Given D2,
   what does a loop *evaluate to*? Is there `elif`/`else if`? A `match`?
 - **Q4 — Functions:** definition syntax, are they first-class values, closures,
