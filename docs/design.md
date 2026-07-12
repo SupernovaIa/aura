@@ -112,11 +112,32 @@ Static typing is orthogonal to D7 — Aura stays interpreted either way.
 Open sub-questions for the future checker (annotations vs full inference,
 generics, subtyping) are deferred to that milestone.
 
+### D9 — Numbers: `Int` (i64) and `Float` (f64)
+
+Two numeric types: `Int` (signed 64-bit) and `Float` (64-bit IEEE-754).
+
+- **Literals:** a number with no `.` or exponent is an `Int` (`42`); with a `.`
+  or exponent it is a `Float` (`3.14`, `1e3`).
+- **Promotion:** mixed arithmetic promotes `Int` to `Float`; the result is
+  `Float` (`1 + 2.0 == 3.0`). This stays inside the numeric family and does not
+  violate strong typing — string↔number mixing is still an error.
+- **Division:** `/` is always true division and yields a `Float`, even between
+  two `Int`s (`10 / 4 == 2.5`). `//` is floor division: `Int // Int` yields an
+  `Int` (`10 // 4 == 2`), otherwise a `Float` (`7.0 // 2 == 3.0`). (Python model.)
+- **Overflow:** `Int` arithmetic is checked; overflow is a runtime error, not a
+  silent wrap.
+
+*Why:* real `Int`/`Float` is precise and the most educational (overflow becomes
+a visible concept). The Python division model keeps `/` a single,
+type-independent meaning (uniformity) and avoids the `1/2 == 0` trap. A runtime
+error on overflow matches "prefer a clear failure over guessing".
+
 ## Values (current)
 
 | Type    | Notes                                   |
 |---------|-----------------------------------------|
-| Number  | 64-bit float (`f64`) for now — see Q1   |
+| Int     | signed 64-bit (`i64`), checked overflow |
+| Float   | 64-bit IEEE-754 (`f64`)                 |
 | String  | escapes `\n \t \" \\`                    |
 | Boolean | `true` / `false`                        |
 | Nil     | `nil`                                    |
@@ -125,8 +146,8 @@ generics, subtyping) are deferred to that milestone.
 
 ## Open questions (to decide, roughly in order)
 
-- **Q1 — Numbers:** one number type (`f64`) or separate integers and floats?
-  Integer overflow behavior? This affects a lot, so decide early.
+- ~~**Q1 — Numbers**~~ → resolved by **D9**: `Int` (i64) + `Float` (f64),
+  Python-style division, checked overflow.
 - ~~**Q2 — Type system**~~ → resolved by **D8**: dynamic + strong now, static +
   strong type checker as a later milestone (path A now, B later).
 - **Q3 — Control flow:** keywords and forms for `if`/`else`, loops. Given D2,
@@ -141,4 +162,4 @@ generics, subtyping) are deferred to that milestone.
 ## Milestone alignment
 
 Design decisions gate implementation. Milestone 2 (control flow) is blocked on
-Q1 and Q3. See [roadmap.md](roadmap.md).
+Q3. See [roadmap.md](roadmap.md).
