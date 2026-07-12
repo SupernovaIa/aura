@@ -3,7 +3,8 @@
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
     // Literals
-    Number(f64),
+    Int(i64),
+    Float(f64),
     Str(String),
     Ident(String),
 
@@ -17,8 +18,9 @@ pub enum Token {
     Plus,
     Minus,
     Star,
-    Slash,
-    Assign, // =
+    Slash,      // /  (true division)
+    SlashSlash, // // (floor division)
+    Assign,     // =
     EqEq,   // ==
     BangEq, // !=
     Bang,   // !

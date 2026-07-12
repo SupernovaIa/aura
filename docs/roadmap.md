@@ -5,8 +5,8 @@ language in a working, runnable state.
 
 ## Milestone 1 — Expressions and variables ✅ (done)
 
-- Values: numbers (`f64`), strings, `true`/`false`, `nil`
-- Arithmetic `+ - * /` with precedence and grouping
+- Values: `Int` (i64), `Float` (f64), strings, `true`/`false`, `nil` (D9)
+- Arithmetic `+ - * /` and `//` with precedence, promotion, and grouping
 - Comparisons `< <= > >= == !=`
 - Unary `-` and `!`
 - String concatenation with `+`

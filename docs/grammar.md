@@ -6,7 +6,10 @@ terminals produced by the lexer.
 ## Lexical structure
 
 ```
-NUMBER     = DIGIT+ ( "." DIGIT+ )?
+INT        = DIGIT+
+FLOAT      = DIGIT+ ( "." DIGIT+ )? EXPONENT?   -- has a "." or an exponent
+           | DIGIT+ "." DIGIT+
+EXPONENT   = ( "e" | "E" ) ( "+" | "-" )? DIGIT+
 STRING     = '"' ( escape | any-char-except-quote )* '"'
 IDENT      = ( ALPHA | "_" ) ( ALPHA | DIGIT | "_" )*
 escape     = "\" ( "n" | "t" | '"' | "\" )
@@ -42,10 +45,10 @@ expression  = equality ;
 equality    = comparison ( ( "==" | "!=" ) comparison )* ;
 comparison  = term ( ( "<" | "<=" | ">" | ">=" ) term )* ;
 term        = factor ( ( "+" | "-" ) factor )* ;
-factor      = unary ( ( "*" | "/" ) unary )* ;
+factor      = unary ( ( "*" | "/" | "//" ) unary )* ;
 unary       = ( "-" | "!" ) unary
             | primary ;
-primary     = NUMBER | STRING | IDENT
+primary     = INT | FLOAT | STRING | IDENT
             | "true" | "false" | "nil"
             | "(" expression ")" ;
 ```

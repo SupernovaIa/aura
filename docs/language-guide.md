@@ -23,17 +23,20 @@ print "hi"   # trailing comments work too
 
 ## Values
 
-Aura has four kinds of value:
+Aura has these kinds of value:
 
 | Type    | Examples                    |
 |---------|-----------------------------|
-| Number  | `42`, `3.14`, `-7`          |
+| Int     | `42`, `-7`, `1000`          |
+| Float   | `3.14`, `1e3`, `2.0`        |
 | String  | `"hello"`, `"line\nbreak"`  |
 | Boolean | `true`, `false`             |
 | Nil     | `nil`                       |
 
-All numbers are 64-bit floats. Strings support the escapes `\n`, `\t`, `\"`,
-and `\\`.
+Numbers come in two types: `Int` (signed 64-bit) and `Float` (64-bit). A number
+literal is an `Int` unless it has a `.` or an exponent, in which case it is a
+`Float` (`42` is an Int; `42.0` and `1e3` are Floats). Strings support the
+escapes `\n`, `\t`, `\"`, and `\\`.
 
 ## Variables
 
@@ -53,13 +56,29 @@ Reading a variable that was never assigned is a runtime error.
 The usual operators, with standard precedence, plus parentheses for grouping:
 
 ```
-print 2 + 3 * 4       # 14
+print 2 + 3 * 4        # 14
 print (2 + 3) * 4      # 20
-print 10 / 4           # 2.5
 print -5 + 2           # -3
 ```
 
-Dividing by zero is a runtime error.
+Arithmetic between two `Int`s produces an `Int`. If either operand is a `Float`,
+the `Int` is promoted and the result is a `Float`:
+
+```
+print 2 + 3            # 5     (Int)
+print 2 + 3.0          # 5.0   (Float)
+```
+
+There are two division operators:
+
+```
+print 10 / 4           # 2.5   -> / is always true division (Float)
+print 10 // 4          # 2     -> // is floor division (Int here)
+print 7.0 // 2         # 3.0   -> // on Floats floors to a Float
+```
+
+Dividing by zero is a runtime error, and `Int` overflow is a runtime error too
+(rather than wrapping silently).
 
 ## Strings
 

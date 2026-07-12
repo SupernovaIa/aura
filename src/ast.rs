@@ -2,7 +2,8 @@
 
 #[derive(Debug, Clone)]
 pub enum Expr {
-    Number(f64),
+    Int(i64),
+    Float(f64),
     Str(String),
     Bool(bool),
     Nil,
@@ -40,7 +41,8 @@ pub enum BinaryOp {
     Add,
     Sub,
     Mul,
-    Div,
+    Div,      // /  (true division)
+    FloorDiv, // // (floor division)
     Equal,
     NotEqual,
     Less,

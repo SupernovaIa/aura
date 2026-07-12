@@ -59,7 +59,12 @@ impl Lexer {
                 }
                 '/' => {
                     self.advance();
-                    tokens.push(Token::Slash);
+                    if self.peek() == Some('/') {
+                        self.advance();
+                        tokens.push(Token::SlashSlash);
+                    } else {
+                        tokens.push(Token::Slash);
+                    }
                 }
                 '(' => {
                     self.advance();
@@ -156,18 +161,46 @@ impl Lexer {
 
     fn number(&mut self) -> Token {
         let start = self.pos;
+        let mut is_float = false;
+
         while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
             self.advance();
         }
-        // Optional fractional part.
+        // Optional fractional part: a '.' followed by at least one digit.
         if self.peek() == Some('.') && matches!(self.peek_next(), Some(c) if c.is_ascii_digit()) {
+            is_float = true;
             self.advance(); // consume '.'
             while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
                 self.advance();
             }
         }
+        // Optional exponent: e / E, an optional sign, then digits.
+        if matches!(self.peek(), Some('e' | 'E')) {
+            let sign_offset = matches!(self.peek_next(), Some('+' | '-')) as usize;
+            let digit_after = self.chars.get(self.pos + 1 + sign_offset);
+            if matches!(digit_after, Some(c) if c.is_ascii_digit()) {
+                is_float = true;
+                self.advance(); // consume 'e'/'E'
+                if matches!(self.peek(), Some('+' | '-')) {
+                    self.advance(); // consume sign
+                }
+                while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                    self.advance();
+                }
+            }
+        }
+
         let text: String = self.chars[start..self.pos].iter().collect();
-        Token::Number(text.parse().unwrap())
+        if is_float {
+            Token::Float(text.parse().unwrap())
+        } else {
+            // A literal too large for i64 is treated as a float, matching D9's
+            // "checked overflow" spirit without rejecting the literal outright.
+            match text.parse::<i64>() {
+                Ok(n) => Token::Int(n),
+                Err(_) => Token::Float(text.parse().unwrap()),
+            }
+        }
     }
 
     fn identifier(&mut self) -> Token {

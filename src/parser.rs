@@ -121,6 +121,7 @@ impl Parser {
             let op = match self.peek() {
                 Token::Star => BinaryOp::Mul,
                 Token::Slash => BinaryOp::Div,
+                Token::SlashSlash => BinaryOp::FloorDiv,
                 _ => break,
             };
             self.advance();
@@ -153,7 +154,8 @@ impl Parser {
 
     fn primary(&mut self) -> Result<Expr, String> {
         let expr = match self.peek().clone() {
-            Token::Number(n) => Expr::Number(n),
+            Token::Int(n) => Expr::Int(n),
+            Token::Float(x) => Expr::Float(x),
             Token::Str(s) => Expr::Str(s),
             Token::True => Expr::Bool(true),
             Token::False => Expr::Bool(false),
