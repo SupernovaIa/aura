@@ -332,6 +332,69 @@ Rules about types that never run (both branches, using an `if` without
   contracts are written.
 - **Scopes and shadowing:** the most predictable rule for an agent.
 
+### D16 — Functions *(2026-12-21, resolves Q4)*
+
+**Declaration.** `fn`, a type on every parameter and a return type after
+`->`. A function that returns nothing omits `-> Type` (its type is `Nil`).
+Contracts (D12) go between the signature and the body.
+
+```
+fn clamp(x: Int, lo: Int, hi: Int) -> Int
+  requires lo <= hi
+  ensures lo <= result and result <= hi
+{
+  if x < lo { return lo }
+  if x > hi { hi } else { x }
+}
+```
+
+**The result is the body's last expression** (D2), as in Rust. `return` is
+for leaving early. An `ensures` must hold on every way out.
+
+**Types that can be written:** `Int`, `Float`, `Bool`, `String` and `Nil`.
+
+**Top level only.** Functions are declared at the top level of a file, never
+inside another function or a block. A function can be called before its
+declaration, so the order in the file doesn't matter and two functions can
+call each other.
+
+**Functions are not values (for now).** A function can't be stored in a
+variable or passed to another function, and there are no anonymous functions
+(lambdas) or closures. To be revisited with collections (Q6), where `map` and
+`filter` would want them.
+
+**Parameters are immutable**, like `let`. To change one, copy it:
+`var y = x`.
+
+**A function sees only its parameters and the other functions.** It can't
+read or write variables declared outside it. Global constants may come
+later if they prove necessary.
+
+**Calls are positional:** `name(a, b)`. No default values, no named
+arguments, no variable number of arguments (D13). The number and types of
+the arguments are checked at runtime in milestone 3 and before running from
+milestone 4 on.
+
+**Recursion is allowed.** Too many nested calls is a clear runtime error,
+never a crash. Proving that a recursive function terminates comes later.
+
+**`print` works inside functions.** It is the only way a function affects
+anything outside itself.
+
+*Why:*
+
+- **Not values, no outside variables:** a direct call is faster than calling
+  whatever a variable holds; the verifier has no hidden state to reason about
+  (everything that affects the result is in the signature); and an agent can
+  understand each function on its own.
+- **Strict first:** both restrictions can be relaxed later without breaking
+  code; adding them once code depends on their absence would.
+- **Last expression plus `return`:** keeps D2 and still allows the early
+  exits agents write all the time.
+- **Top level, any order:** one place to look for functions, no ordering
+  mistakes, mutual recursion for free.
+- **Positional calls only:** one way to call a function.
+
 ## Values (current)
 
 | Type    | Notes                                   |
@@ -354,11 +417,13 @@ Rules about types that never run (both branches, using an `if` without
 - ~~**Q3 — Control flow**~~ → resolved by **D15**: `if`/`else if`/`else` as
   an expression, `Bool` conditions, `while` with `break`/`continue` and
   invariants, word operators, block scopes.
-- **Q4 — Functions:** typed signatures (D11) and contracts (D12) are decided,
-  with `fn name(x: T) -> T` as the working syntax. Still open: are they
-  first-class values, closures, lambdas, how `return` interacts with D2.
+- ~~**Q4 — Functions**~~ → resolved by **D16**: `fn name(x: T) -> T`,
+  result is the last expression plus early `return`, top level only, not
+  values (for now), immutable parameters, no outside variables, positional
+  calls.
 - **Q5 — Error handling:** exceptions vs a `Result`-like value vs panics.
-- **Q6 — Collections:** lists, maps; literals, indexing, iteration.
+- **Q6 — Collections:** lists, maps; literals, indexing, iteration. Also
+  revisit function values and lambdas here (D16).
 - **Q7 — Naming conventions:** `snake_case` vs `camelCase`; keyword list.
 - **Q8 — Equality & ordering:** structural vs identity; comparing across types.
 - **Q9 — Native backend:** Cranelift, LLVM or our own, and when it pays off
@@ -370,5 +435,6 @@ Rules about types that never run (both branches, using an `if` without
 
 ## Milestone alignment
 
-Design decisions gate implementation. Milestone 2 (control flow) is unblocked
-by D15; milestone 3 (functions) is blocked on Q4. See [roadmap.md](roadmap.md).
+Design decisions gate implementation. Milestone 2 (control flow) is done
+(D15); milestone 3 (functions) is unblocked by D16. See
+[roadmap.md](roadmap.md).

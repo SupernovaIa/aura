@@ -34,10 +34,20 @@ Designed in D15.
 
 ## Milestone 3 — Functions, typed (next)
 
-- [ ] Decide Q4 (function syntax beyond typed signatures)
-- [ ] Function definitions with typed signatures (D11) and calls
-- [ ] `return`, call stack and local scopes
-- [ ] Recursion
+Designed in D16.
+
+- [x] Decide Q4 (function syntax beyond typed signatures)
+- [ ] `fn` declarations at the top level, with typed parameters and an
+      optional `-> Type`
+- [ ] Calls before the declaration (functions are collected before running)
+- [ ] Result is the body's last expression; `return` for early exit
+- [ ] Immutable parameters; a function sees only its parameters and the
+      other functions
+- [ ] Positional calls; argument count and types checked at runtime
+- [ ] Return value checked against the declared type at runtime
+- [ ] Recursion, with a clear error when calls nest too deep
+- [ ] Reject `fn` inside a block or function, and `return` outside a function
+- [ ] Update the language guide and grammar
 
 ## Milestone 4 — Static type checker
 
