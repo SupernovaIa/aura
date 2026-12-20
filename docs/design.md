@@ -262,6 +262,76 @@ The tools matter as much as the syntax:
 *Why:* an agent fixes what it can read. Precise, structured errors make the
 loop "the agent writes, Aura verifies, the agent fixes" converge fast.
 
+### D15 — Control flow *(2026-12-21, resolves Q3)*
+
+**`if` / `else`.** No parentheses around the condition; braces are always
+required. Chains use `else if`; there is no `elif` keyword.
+
+```
+if x > 0 { print "positive" } else if x < 0 { print "negative" } else { print "zero" }
+```
+
+**`if` is an expression** (D2). Both branches must have the same type, and
+the `if` evaluates to the branch taken. An `if` without `else` evaluates to
+`nil`, and its value can't be used.
+
+```
+let m = if a > b { a } else { b }
+```
+
+**Conditions are `Bool`.** There is no truthiness: `if 0` and `if "text"` are
+type errors. This replaces the old truthiness rule (only `nil` and `false`
+falsy).
+
+**One loop: `while`.** `for x in …` arrives with collections (Q6). There is
+no `loop` keyword: `while true` covers it. A loop evaluates to `nil`.
+
+**`break` and `continue`**, both without a value.
+
+**Loop invariants** go between the condition and the body, the same place
+`requires` takes in a function (D12). They are checked at runtime first and
+proven later, like contracts.
+
+```
+var i = 0
+while i < n invariant 0 <= i and i <= n {
+  i = i + 1
+}
+```
+
+**Logical operators are words:** `and`, `or`, `not`. `and` and `or`
+short-circuit (the right side is only evaluated when needed). `not` replaces
+`!`; `!=` stays.
+
+**No `match` yet.** `else if` covers `Int`, `Bool` and `String`. Pattern
+matching comes with user-defined types.
+
+**Blocks are scopes.** A binding declared inside `{ }` ends at the closing
+brace. An inner block may declare a name that already exists outside, which
+hides the outer one until the block ends. Declaring the same name twice in
+the same block is an error.
+
+Until the static type checker exists (milestone 4), the type rules above are
+checked at runtime where possible: a non-`Bool` condition is a runtime error.
+Rules about types that never run (both branches, using an `if` without
+`else`) are enforced once the checker lands.
+
+*Why:*
+
+- **Bool conditions:** no surprises for an agent, simpler formulas for the
+  verifier, and no runtime type test on every branch.
+- **`else if` over `elif`, `while true` over `loop`:** one way to do each
+  thing, no extra keywords (D13).
+- **`break` / `continue`:** without them, agents write flag variables and
+  the code gets worse; two familiar keywords are worth it.
+- **Loops yield `nil`:** a value out of a loop (`break value`) is rare and
+  adds complexity.
+- **Invariant placement now:** fixing the syntax early avoids changing it
+  when the verifier arrives (milestone 8).
+- **Word operators:** readable, Python-like, and consistent with how
+  contracts are written.
+- **Scopes and shadowing:** the most predictable rule for an agent.
+
 ## Values (current)
 
 | Type    | Notes                                   |
@@ -272,7 +342,9 @@ loop "the agent writes, Aura verifies, the agent fixes" converge fast.
 | Boolean | `true` / `false`                        |
 | Nil     | `nil`                                    |
 
-**Truthiness:** only `nil` and `false` are falsy; everything else is truthy.
+**Truthiness:** none since D15. Conditions and `and` / `or` / `not` take a
+`Bool`. *(Milestone 1 still implements the old rule, where only `nil` and
+`false` are falsy, until milestone 2 lands.)*
 
 ## Open questions (to decide, roughly in order)
 
@@ -280,8 +352,9 @@ loop "the agent writes, Aura verifies, the agent fixes" converge fast.
   Python-style division, checked overflow.
 - ~~**Q2 — Type system**~~ → resolved by **D8**: dynamic + strong now, static +
   strong type checker as a later milestone (path A now, B later).
-- **Q3 — Control flow:** keywords and forms for `if`/`else`, loops. Given D2,
-  what does a loop *evaluate to*? Is there `elif`/`else if`? A `match`?
+- ~~**Q3 — Control flow**~~ → resolved by **D15**: `if`/`else if`/`else` as
+  an expression, `Bool` conditions, `while` with `break`/`continue` and
+  invariants, word operators, block scopes.
 - **Q4 — Functions:** typed signatures (D11) and contracts (D12) are decided,
   with `fn name(x: T) -> T` as the working syntax. Still open: are they
   first-class values, closures, lambdas, how `return` interacts with D2.
@@ -298,5 +371,5 @@ loop "the agent writes, Aura verifies, the agent fixes" converge fast.
 
 ## Milestone alignment
 
-Design decisions gate implementation. Milestone 2 (control flow) is blocked on
-Q3, and milestone 3 (functions) on Q4. See [roadmap.md](roadmap.md).
+Design decisions gate implementation. Milestone 2 (control flow) is unblocked
+by D15; milestone 3 (functions) is blocked on Q4. See [roadmap.md](roadmap.md).

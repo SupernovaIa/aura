@@ -17,10 +17,17 @@ language in a working, runnable state.
 
 ## Milestone 2 — Control flow (next)
 
-- [ ] `if` / `else`
-- [ ] `while` loops
-- [ ] Blocks and lexical scopes
+Designed in D15.
+
+- [ ] `if` / `else if` / `else` as an expression
+- [ ] `Bool`-only conditions; remove truthiness
+- [ ] `and` / `or` (short-circuit) and `not`, replacing `!`
+- [ ] `while` loops, evaluating to `nil`
+- [ ] `break` and `continue`
+- [ ] `invariant` on loops, checked at runtime
+- [ ] Blocks and lexical scopes, with shadowing in inner blocks
 - [ ] Echo the value of bare expressions in the REPL
+- [ ] Update the language guide (truthiness and `!` sections)
 
 ## Milestone 3 — Functions, typed
 
