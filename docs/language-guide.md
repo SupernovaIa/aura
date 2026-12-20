@@ -192,7 +192,57 @@ while k < n invariant 0 <= k and k <= n {
 }
 ```
 
+## Functions
+
+Declare a function with `fn`, a type on every parameter and, after `->`, the
+type it returns. The result is the body's last expression; `return` leaves
+early.
+
+```
+fn clamp(x: Int, lo: Int, hi: Int) -> Int {
+  if x < lo { return lo }
+  if x > hi { hi } else { x }
+}
+
+print clamp(42, 0, 10)   # 10
+```
+
+A function that returns nothing omits `-> Type`:
+
+```
+fn greet(name: String) {
+  print "Hello, " + name
+}
+```
+
+The types you can write are `Int`, `Float`, `Bool`, `String` and `Nil`. The
+rules:
+
+- Functions are declared at the top level only, and can be called before
+  their declaration, so two functions can call each other.
+- A function sees only its parameters and the other functions, never
+  variables declared outside it.
+- Parameters are immutable; copy one into a `var` to change it.
+- Calls are positional: `name(a, b)`. The number of arguments and their
+  types must match the signature, and the result must match the return type.
+  There is no promotion here: an `Int` passed for a `Float` is an error.
+- Functions are not values: they can't be stored in a variable or passed to
+  another function.
+- Recursion works; more than 10,000 nested calls is an error.
+
+Signatures and calls may span several lines, with a trailing comma:
+
+```
+fn add3(
+  a: Int,
+  b: Int,
+  c: Int,
+) -> Int {
+  a + b + c
+}
+```
+
 ## What's not here yet
 
-Functions, collections and `for` loops are on the [roadmap](roadmap.md) but
-not implemented yet.
+Contracts (`requires` / `ensures`), collections and `for` loops are on the
+[roadmap](roadmap.md) but not implemented yet.

@@ -8,7 +8,7 @@ agents, with a Python/Ruby-flavored syntax, implemented in Rust.
 > [Rattle](https://github.com/anthropics/rattle), at a much smaller scale.
 > See the [design](docs/design.md) for the goals and the decisions behind them.
 >
-> Today Aura is still a tree-walking interpreter (milestone 1); the compiler,
+> Today Aura is still a tree-walking interpreter (milestone 3); the compiler,
 > the type checker and the verifier are on the [roadmap](docs/roadmap.md).
 
 ## Quick start
@@ -29,6 +29,12 @@ print "Hello, Aura!"
 let radius = 3
 let pi = 3.14159
 print pi * radius * radius
+
+# Typed functions; the result is the last expression
+fn larger(a: Int, b: Int) -> Int {
+  if a > b { a } else { b }
+}
+print larger(3, 7)                  # 7
 
 # `if` is an expression
 let a = 3
@@ -60,9 +66,11 @@ Full documentation lives in [`docs/`](docs/):
 
 ## Status
 
-Milestone 1 is complete: literals, arithmetic, comparisons, string
-concatenation, variables, `print`, comments, a REPL, and file execution.
-See the [roadmap](docs/roadmap.md) for details.
+Milestones 1 to 3 are complete: numbers, strings, booleans, `let` / `var`
+bindings, `if` / `else` and `while` as expressions, loop invariants checked at
+runtime, typed functions with recursion, a REPL and file execution. Next is
+the static type checker. See the [roadmap](docs/roadmap.md) for details.
+Run the tests with `cargo test`.
 
 ## License
 

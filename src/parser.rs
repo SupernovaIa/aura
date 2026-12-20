@@ -1,8 +1,9 @@
 //! Recursive-descent parser: turns tokens into an AST.
 //!
 //! A program is a sequence of items separated by newlines. Items are
-//! expressions (D2); `print`, `let`/`var`, assignment, `break` and `continue`
-//! are only allowed at item level.
+//! expressions (D2); `print`, `let`/`var`, assignment, `break`, `continue`,
+//! `return` and `fn` are only allowed at item level, and `fn` only at the top
+//! level (D16).
 //!
 //! Precedence, from lowest to highest:
 //!   or         or
@@ -13,9 +14,11 @@
 //!   term       +  -
 //!   factor     *  /  //
 //!   unary      -
-//!   primary    literals, variables, groupings, blocks, if, while
+//!   primary    literals, variables, calls, groupings, blocks, if, while
 
-use crate::ast::{BinaryOp, Expr, LogicalOp, UnaryOp};
+use std::rc::Rc;
+
+use crate::ast::{BinaryOp, Expr, Function, LogicalOp, Param, Type, UnaryOp};
 use crate::token::Token;
 
 pub struct Parser {
@@ -24,6 +27,10 @@ pub struct Parser {
     /// How many loops enclose the current position, to reject a stray
     /// `break` or `continue` before running anything.
     loop_depth: usize,
+    /// How many blocks enclose the current position: `fn` needs zero.
+    block_depth: usize,
+    /// Whether we are inside a function body, where `return` is allowed.
+    in_function: bool,
 }
 
 impl Parser {
@@ -32,6 +39,8 @@ impl Parser {
             tokens,
             pos: 0,
             loop_depth: 0,
+            block_depth: 0,
+            in_function: false,
         }
     }
 
@@ -104,8 +113,115 @@ impl Parser {
                 self.advance();
                 Ok(if is_break { Expr::Break } else { Expr::Continue })
             }
+            Token::Return => {
+                if !self.in_function {
+                    return Err("`return` outside a function".to_string());
+                }
+                self.advance();
+                let value = if self.at_terminator() {
+                    None
+                } else {
+                    Some(Box::new(self.expression()?))
+                };
+                Ok(Expr::Return(value))
+            }
+            Token::Fn => {
+                if self.block_depth > 0 {
+                    return Err(
+                        "Functions are declared at the top level, not inside a block or function"
+                            .to_string(),
+                    );
+                }
+                self.function()
+            }
             _ => self.expression(),
         }
+    }
+
+    /// `fn name(a: T, b: T) -> T { body }`; `-> T` is optional (then `Nil`).
+    /// Newlines are allowed inside the parameter list and before the body.
+    fn function(&mut self) -> Result<Expr, String> {
+        self.advance(); // 'fn'
+        let name = self.ident("Expected a function name after `fn`")?;
+        self.expect(&Token::LParen, "Expected '(' after the function name")?;
+
+        let mut params: Vec<Param> = Vec::new();
+        self.skip_newlines();
+        while !self.check(&Token::RParen) {
+            let param = self.ident("Expected a parameter name")?;
+            if params.iter().any(|p| p.name == param) {
+                return Err(format!(
+                    "Parameter '{}' appears twice in function '{}'",
+                    param, name
+                ));
+            }
+            self.expect(&Token::Colon, "Expected ':' and a type after the parameter name")?;
+            let ty = self.type_name()?;
+            params.push(Param { name: param, ty });
+            self.skip_newlines();
+            if self.check(&Token::Comma) {
+                self.advance();
+                self.skip_newlines();
+            } else if !self.check(&Token::RParen) {
+                return Err(format!(
+                    "Expected ',' or ')' in the parameters, found {:?}",
+                    self.peek()
+                ));
+            }
+        }
+        self.advance(); // ')'
+
+        let return_type = if self.check(&Token::Arrow) {
+            self.advance();
+            self.type_name()?
+        } else {
+            Type::Nil
+        };
+
+        self.skip_newlines();
+        let was_in_function = self.in_function;
+        self.in_function = true;
+        let body = self.block();
+        self.in_function = was_in_function;
+
+        Ok(Expr::Function(Rc::new(Function {
+            name,
+            params,
+            return_type,
+            body: body?,
+        })))
+    }
+
+    fn type_name(&mut self) -> Result<Type, String> {
+        let name = self.ident("Expected a type")?;
+        Type::from_name(&name).ok_or_else(|| {
+            format!(
+                "Unknown type '{}' (types are Int, Float, Bool, String and Nil)",
+                name
+            )
+        })
+    }
+
+    /// `( expr, expr, ... )`, with newlines allowed inside.
+    fn arguments(&mut self) -> Result<Vec<Expr>, String> {
+        self.expect(&Token::LParen, "Expected '('")?;
+        let mut args = Vec::new();
+        self.skip_newlines();
+        while !self.check(&Token::RParen) {
+            args.push(self.expression()?);
+            self.skip_newlines();
+            if self.check(&Token::Comma) {
+                self.advance();
+                self.skip_newlines();
+            } else if !self.check(&Token::RParen) {
+                return Err(format!(
+                    "Expected ',' or ')' in the arguments, found {:?}",
+                    self.peek()
+                ));
+            }
+        }
+        self.advance(); // ')'
+        Ok(args)
     }
 
     fn expression(&mut self) -> Result<Expr, String> {
@@ -237,6 +353,11 @@ impl Parser {
             Token::True => Expr::Bool(true),
             Token::False => Expr::Bool(false),
             Token::Nil => Expr::Nil,
+            Token::Ident(name) if self.peek_at(1) == &Token::LParen => {
+                self.advance(); // name
+                let args = self.arguments()?;
+                return Ok(Expr::Call { name, args });
+            }
             Token::Ident(name) => Expr::Variable(name),
             Token::LParen => {
                 self.advance();
@@ -256,7 +377,10 @@ impl Parser {
     /// `{ items }`
     fn block(&mut self) -> Result<Expr, String> {
         self.expect(&Token::LBrace, "Expected '{'")?;
-        let items = self.items()?;
+        self.block_depth += 1;
+        let items = self.items();
+        self.block_depth -= 1;
+        let items = items?;
         self.expect(&Token::RBrace, "Expected '}' to close the block")?;
         Ok(Expr::Block(items))
     }
@@ -326,10 +450,24 @@ impl Parser {
     /// An item ends at a newline, at the end of input, or right before the
     /// `}` that closes its block (so `{ a }` works on one line).
     fn consume_terminator(&mut self) -> Result<(), String> {
-        if self.is_at_end() || self.check(&Token::Newline) || self.check(&Token::RBrace) {
+        if self.at_terminator() {
             Ok(())
         } else {
             Err(format!("Expected end of line, found {:?}", self.peek()))
+        }
+    }
+
+    fn at_terminator(&self) -> bool {
+        self.is_at_end() || self.check(&Token::Newline) || self.check(&Token::RBrace)
+    }
+
+    fn ident(&mut self, message: &str) -> Result<String, String> {
+        match self.peek().clone() {
+            Token::Ident(name) => {
+                self.advance();
+                Ok(name)
+            }
+            other => Err(format!("{}, found {:?}", message, other)),
         }
     }
 

@@ -24,6 +24,8 @@ pub enum Token {
     And,
     Or,
     Not,
+    Fn,
+    Return,
 
     // Operators
     Plus,
@@ -38,6 +40,9 @@ pub enum Token {
     LessEq,
     Greater,
     GreaterEq,
+    Arrow, // ->
+    Colon, // :
+    Comma, // ,
 
     // Grouping
     LParen,

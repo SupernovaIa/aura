@@ -51,7 +51,20 @@ impl Lexer {
                 }
                 '-' => {
                     self.advance();
-                    tokens.push(Token::Minus);
+                    if self.peek() == Some('>') {
+                        self.advance();
+                        tokens.push(Token::Arrow);
+                    } else {
+                        tokens.push(Token::Minus);
+                    }
+                }
+                ':' => {
+                    self.advance();
+                    tokens.push(Token::Colon);
+                }
+                ',' => {
+                    self.advance();
+                    tokens.push(Token::Comma);
                 }
                 '*' => {
                     self.advance();
@@ -237,6 +250,8 @@ impl Lexer {
             "and" => Token::And,
             "or" => Token::Or,
             "not" => Token::Not,
+            "fn" => Token::Fn,
+            "return" => Token::Return,
             _ => Token::Ident(text),
         }
     }

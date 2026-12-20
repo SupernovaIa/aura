@@ -161,3 +161,115 @@ fn bang_points_to_not() {
     assert!(error("print !true").contains("use `not`"));
     assert_eq!(value("1 != 2"), Value::Bool(true));
 }
+
+// --- Functions (D16) ---
+
+#[test]
+fn a_function_returns_its_last_expression() {
+    let program = "fn add(a: Int, b: Int) -> Int {\n  a + b\n}\nprint add(2, 3)";
+    assert_eq!(output(program), "5\n");
+}
+
+#[test]
+fn return_leaves_early() {
+    let program = "fn clamp(x: Int, lo: Int, hi: Int) -> Int {\n  if x < lo { return lo }\n  if x > hi { hi } else { x }\n}\nprint clamp(-5, 0, 10)\nprint clamp(50, 0, 10)\nprint clamp(7, 0, 10)";
+    assert_eq!(output(program), "0\n10\n7\n");
+}
+
+#[test]
+fn return_from_inside_a_loop() {
+    let program = "fn first_square_over(limit: Int) -> Int {\n  var i = 0\n  while true {\n    i = i + 1\n    if i * i > limit { return i * i }\n  }\n  0\n}\nprint first_square_over(50)";
+    assert_eq!(output(program), "64\n");
+}
+
+#[test]
+fn a_function_without_return_type_returns_nil() {
+    let program = "fn greet(name: String) {\n  print \"Hello, \" + name\n}\ngreet(\"Aura\")";
+    assert_eq!(output(program), "Hello, Aura\n");
+    assert_eq!(value("fn f() { return }\nf()"), Value::Nil);
+}
+
+#[test]
+fn functions_can_be_called_before_their_declaration() {
+    let program = "print is_even(10)\nfn is_even(n: Int) -> Bool {\n  if n == 0 { true } else { is_odd(n - 1) }\n}\nfn is_odd(n: Int) -> Bool {\n  if n == 0 { false } else { is_even(n - 1) }\n}";
+    assert_eq!(output(program), "true\n");
+}
+
+#[test]
+fn recursion() {
+    let program = "fn fact(n: Int) -> Int {\n  if n <= 1 { 1 } else { n * fact(n - 1) }\n}\nprint fact(10)";
+    assert_eq!(output(program), "3628800\n");
+}
+
+#[test]
+fn too_deep_recursion_is_a_clear_error() {
+    let program = "fn down(n: Int) -> Int { down(n + 1) }\ndown(0)";
+    // The tree-walker needs a big stack for deep calls, as in `main`.
+    let message = std::thread::Builder::new()
+        .stack_size(crate::INTERPRETER_STACK)
+        .spawn(move || error(program))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(message.contains("Too many nested calls"));
+}
+
+#[test]
+fn arguments_are_checked() {
+    let program = "fn half(x: Float) -> Float { x / 2.0 }\n";
+    assert!(error(&format!("{}half(1.0, 2.0)", program)).contains("'half' takes 1 argument, got 2"));
+    assert!(error(&format!("{}half(4)", program)).contains("Argument 'x' of 'half' must be Float, found Int"));
+}
+
+#[test]
+fn the_return_value_is_checked() {
+    assert!(error("fn f() -> Int { \"no\" }\nf()").contains("'f' must return Int, but returned String"));
+    assert!(error("fn f() { 5 }\nf()").contains("add `-> Int`"));
+}
+
+#[test]
+fn parameters_are_immutable() {
+    let program = "fn inc(x: Int) -> Int {\n  x = x + 1\n  x\n}\ninc(1)";
+    assert!(error(program).contains("declared with `let`"));
+    let copy = "fn inc(x: Int) -> Int {\n  var y = x\n  y = y + 1\n  y\n}\nprint inc(1)";
+    assert_eq!(output(copy), "2\n");
+}
+
+#[test]
+fn a_function_sees_only_its_parameters() {
+    let program = "let secret = 42\nfn peek() -> Int { secret }\npeek()";
+    assert!(error(program).contains("Undefined variable 'secret'"));
+}
+
+#[test]
+fn the_callers_variables_are_back_after_a_call() {
+    let program = "fn one() -> Int { 1 }\nlet x = 10\nlet y = one()\nprint x + y";
+    assert_eq!(output(program), "11\n");
+}
+
+#[test]
+fn functions_are_not_values() {
+    assert!(error("fn f() -> Int { 1 }\nlet g = f").contains("'f' is a function, not a value"));
+    assert!(error("g()").contains("Undefined function 'g'"));
+}
+
+#[test]
+fn function_placement_is_checked_before_running() {
+    assert!(error("print 1\nif true {\n  fn f() { }\n}").contains("top level"));
+    assert!(error("fn outer() {\n  fn inner() { }\n}").contains("top level"));
+    assert!(error("print 1\nreturn 2").contains("`return` outside a function"));
+}
+
+#[test]
+fn signature_errors() {
+    assert!(error("fn f(x: Number) { }").contains("Unknown type 'Number'"));
+    assert!(error("fn f(x) { }").contains("Expected ':' and a type"));
+    assert!(error("fn f(x: Int, x: Int) { }").contains("appears twice"));
+    assert!(error("fn f() { }\nfn f() { }").contains("already declared"));
+}
+
+#[test]
+fn signatures_and_calls_can_span_lines() {
+    let program = "fn add3(\n  a: Int,\n  b: Int,\n  c: Int,\n) -> Int\n{\n  a + b + c\n}\nprint add3(\n  1,\n  2,\n  3,\n)";
+    assert_eq!(output(program), "6\n");
+}

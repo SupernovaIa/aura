@@ -4,6 +4,8 @@
 //! Constructs with nothing useful to return (`print`, `let`, assignment,
 //! loops) evaluate to `nil`.
 
+use std::rc::Rc;
+
 #[derive(Debug, Clone)]
 pub enum Expr {
     Int(i64),
@@ -57,6 +59,64 @@ pub enum Expr {
     },
     Break,
     Continue,
+    /// `fn name(params) -> Type { body }`, top level only (D16). Functions
+    /// are registered before a program runs, so the item itself is `nil`.
+    Function(Rc<Function>),
+    /// `name(args)`. Functions are not values (D16), so the callee is a name.
+    Call {
+        name: String,
+        args: Vec<Expr>,
+    },
+    /// `return` or `return <expr>`, only inside a function.
+    Return(Option<Box<Expr>>),
+}
+
+#[derive(Debug)]
+pub struct Function {
+    pub name: String,
+    pub params: Vec<Param>,
+    /// `Nil` when the signature has no `-> Type`.
+    pub return_type: Type,
+    pub body: Expr,
+}
+
+#[derive(Debug)]
+pub struct Param {
+    pub name: String,
+    pub ty: Type,
+}
+
+/// The types a signature can name (D16).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Type {
+    Int,
+    Float,
+    Bool,
+    String,
+    Nil,
+}
+
+impl Type {
+    pub fn from_name(name: &str) -> Option<Type> {
+        match name {
+            "Int" => Some(Type::Int),
+            "Float" => Some(Type::Float),
+            "Bool" => Some(Type::Bool),
+            "String" => Some(Type::String),
+            "Nil" => Some(Type::Nil),
+            _ => None,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Type::Int => "Int",
+            Type::Float => "Float",
+            Type::Bool => "Bool",
+            Type::String => "String",
+            Type::Nil => "Nil",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

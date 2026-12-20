@@ -32,7 +32,7 @@ source text
 |-----------------------|-----------------------------------------------------------|
 | `src/token.rs`        | The `Token` enum — the vocabulary of the language.        |
 | `src/lexer.rs`        | Scans characters into tokens. Handles numbers, strings, identifiers, operators, comments, and newlines. |
-| `src/ast.rs`          | The `Expr` node type. Everything is an expression (D2), so there is no statement type. |
+| `src/ast.rs`          | The `Expr` node type, plus `Function`, `Param` and `Type`. Everything is an expression (D2), so there is no statement type. |
 | `src/parser.rs`       | Recursive-descent parser: tokens → AST. Encodes operator precedence. |
 | `src/interpreter.rs`  | Walks the AST and evaluates it. Owns the variable environment and the `Value` type. |
 | `src/main.rs`         | CLI entry point: file runner and REPL.                    |
@@ -60,13 +60,28 @@ lookup walks from the innermost scope outwards, which is what lets an inner
 block hide an outer name. The outermost scope is global and survives between
 REPL inputs.
 
+Functions live apart from the scopes, in their own table: they are not values
+(D16). `run` registers every top-level `fn` before executing anything, which
+is why a call can come before its declaration. A call evaluates the arguments
+in the caller's scope, then swaps the whole scope stack for a single frame
+holding the parameters, so the body can't see the caller's variables. The
+caller's scopes come back when the call ends, whatever happens.
+
+### Call depth
+
+The tree-walker uses the native stack for every nested call, so `main` runs it
+on a thread with a 1 GiB stack (reserved, not used up front) and the
+interpreter stops at 10,000 nested calls with a clear error.
+
 ### Errors
 
 Every stage returns `Result<_, String>`. An error anywhere short-circuits and
 is printed by `main`. Inside the interpreter, `break` and `continue` travel the
-same way: evaluation returns a `Signal` (`Break`, `Continue` or `Error`) that
-passes up through blocks and `if`s until a loop catches it. The parser rejects
-a `break` or `continue` outside a loop before anything runs. Errors are currently plain messages without line numbers;
+same way: evaluation returns a `Signal` (`Break`, `Continue`, `Return` or `Error`)
+that passes up through blocks and `if`s until a loop (or, for `Return`, the
+function call) catches it. The parser rejects a `break` or `continue` outside
+a loop, a `return` outside a function and a `fn` inside a block before
+anything runs. Errors are currently plain messages without line numbers;
 richer diagnostics are a planned improvement.
 
 ## Why this shape?

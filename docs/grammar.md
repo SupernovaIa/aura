@@ -19,7 +19,10 @@ NEWLINE    = "\n"                          (item separator)
 
 Keywords (reserved, not usable as identifiers): `true`, `false`, `nil`,
 `print`, `let`, `var`, `if`, `else`, `while`, `invariant`, `break`,
-`continue`, `and`, `or`, `not`.
+`continue`, `and`, `or`, `not`, `fn`, `return`.
+
+Type names in signatures are plain identifiers: `Int`, `Float`, `Bool`,
+`String`, `Nil`.
 
 A lone `!` is a lexing error that points to `not` (D15); `!=` is fine.
 
@@ -37,8 +40,18 @@ item        = "print" expression
             | ( "let" | "var" ) IDENT "=" expression
             | IDENT "=" expression
             | "break" | "continue"              -- only inside a loop
+            | "return" expression?              -- only inside a function
+            | function                          -- only at the top level
             | expression ;
+
+function    = "fn" IDENT "(" NEWLINE* params? ")" ( "->" TYPE )? NEWLINE* block ;
+params      = param ( NEWLINE* "," NEWLINE* param )* ( NEWLINE* "," )? NEWLINE* ;
+param       = IDENT ":" TYPE ;
+TYPE        = "Int" | "Float" | "Bool" | "String" | "Nil" ;
 ```
+
+Functions are registered before the program runs, so a call may come before
+the declaration.
 
 ## Expressions
 
@@ -58,8 +71,12 @@ unary       = "-" unary
             | primary ;
 primary     = INT | FLOAT | STRING | IDENT
             | "true" | "false" | "nil"
+            | call
             | "(" expression ")"
             | block | if | while ;
+
+call        = IDENT "(" NEWLINE* ( expression ( NEWLINE* "," NEWLINE* expression )*
+              ( NEWLINE* "," )? NEWLINE* )? ")" ;
 
 block       = "{" NEWLINE* items NEWLINE* "}" ;
 if          = "if" expression block ( NEWLINE* "else" ( if | block ) )? ;

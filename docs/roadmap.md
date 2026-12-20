@@ -32,24 +32,25 @@ Designed in D15.
 - [x] Update the language guide (truthiness and `!` sections)
 - [x] End-to-end tests (`cargo test`)
 
-## Milestone 3 — Functions, typed (next)
+## Milestone 3 — Functions, typed ✅ (done)
 
 Designed in D16.
 
 - [x] Decide Q4 (function syntax beyond typed signatures)
-- [ ] `fn` declarations at the top level, with typed parameters and an
+- [x] `fn` declarations at the top level, with typed parameters and an
       optional `-> Type`
-- [ ] Calls before the declaration (functions are collected before running)
-- [ ] Result is the body's last expression; `return` for early exit
-- [ ] Immutable parameters; a function sees only its parameters and the
+- [x] Calls before the declaration (functions are collected before running)
+- [x] Result is the body's last expression; `return` for early exit
+- [x] Immutable parameters; a function sees only its parameters and the
       other functions
-- [ ] Positional calls; argument count and types checked at runtime
-- [ ] Return value checked against the declared type at runtime
-- [ ] Recursion, with a clear error when calls nest too deep
-- [ ] Reject `fn` inside a block or function, and `return` outside a function
-- [ ] Update the language guide and grammar
+- [x] Positional calls; argument count and types checked at runtime
+- [x] Return value checked against the declared type at runtime
+- [x] Recursion, with a clear error when calls nest too deep
+- [x] Reject `fn` inside a block or function, and `return` outside a function
+- [x] Update the language guide and grammar
+- [x] End-to-end tests and `examples/functions.aura`
 
-## Milestone 4 — Static type checker
+## Milestone 4 — Static type checker (next)
 
 A new pass between the parser and the backend (D11).
 

@@ -5,8 +5,14 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;
+use std::rc::Rc;
 
-use crate::ast::{BinaryOp, Expr, LogicalOp, UnaryOp};
+use crate::ast::{BinaryOp, Expr, Function, LogicalOp, Type, UnaryOp};
+
+/// How deep calls may nest before it is reported as an error instead of
+/// overflowing the native stack. `main` runs the interpreter on a thread with
+/// a stack big enough for this depth.
+pub const MAX_CALL_DEPTH: usize = 10_000;
 
 #[derive(Debug, Clone)]
 pub enum Value {
@@ -68,16 +74,29 @@ impl Value {
             Value::Float(_) => "Float",
             Value::Str(_) => "String",
             Value::Bool(_) => "Bool",
-            Value::Nil => "nil",
+            Value::Nil => "Nil",
         }
+    }
+
+    fn has_type(&self, ty: Type) -> bool {
+        matches!(
+            (self, ty),
+            (Value::Int(_), Type::Int)
+                | (Value::Float(_), Type::Float)
+                | (Value::Str(_), Type::String)
+                | (Value::Bool(_), Type::Bool)
+                | (Value::Nil, Type::Nil)
+        )
     }
 }
 
-/// Why evaluation stopped early: a loop jump or an error. `break` and
-/// `continue` travel up through blocks and `if`s until a loop catches them.
+/// Why evaluation stopped early: a jump or an error. `break` and `continue`
+/// travel up through blocks and `if`s until a loop catches them; `return`
+/// travels up to the function call.
 enum Signal {
     Break,
     Continue,
+    Return(Value),
     Error(String),
 }
 
@@ -98,6 +117,11 @@ pub struct Interpreter {
     /// Lexical scopes, innermost last. The first one is the global scope,
     /// which persists across REPL inputs.
     scopes: Vec<HashMap<String, Binding>>,
+    /// Declared functions. They live outside the scopes: functions are not
+    /// values (D16).
+    functions: HashMap<String, Rc<Function>>,
+    /// How many calls are in progress.
+    depth: usize,
     /// When set, `print` writes here instead of stdout (used by tests).
     captured: Option<String>,
 }
@@ -106,6 +130,8 @@ impl Default for Interpreter {
     fn default() -> Self {
         Interpreter {
             scopes: vec![HashMap::new()],
+            functions: HashMap::new(),
+            depth: 0,
             captured: None,
         }
     }
@@ -131,7 +157,22 @@ impl Interpreter {
     }
 
     /// Run top-level items in the global scope and return the last value.
+    /// Functions are registered first, so they can be called before their
+    /// declaration (D16).
     pub fn run(&mut self, items: &[Expr]) -> Result<Value, String> {
+        for item in items {
+            if let Expr::Function(function) = item {
+                if self.functions.contains_key(&function.name) {
+                    return Err(format!(
+                        "Function '{}' is already declared",
+                        function.name
+                    ));
+                }
+                self.functions
+                    .insert(function.name.clone(), Rc::clone(function));
+            }
+        }
+
         let mut last = Value::Nil;
         for item in items {
             last = self.evaluate(item).map_err(|signal| match signal {
@@ -139,6 +180,7 @@ impl Interpreter {
                 // The parser rejects these outside loops; kept for safety.
                 Signal::Break => "`break` outside a loop".to_string(),
                 Signal::Continue => "`continue` outside a loop".to_string(),
+                Signal::Return(_) => "`return` outside a function".to_string(),
             })?;
         }
         Ok(last)
@@ -151,7 +193,15 @@ impl Interpreter {
             Expr::Str(s) => Ok(Value::Str(s.clone())),
             Expr::Bool(b) => Ok(Value::Bool(*b)),
             Expr::Nil => Ok(Value::Nil),
-            Expr::Variable(name) => Ok(self.lookup(name)?.value.clone()),
+            Expr::Variable(name) => match self.lookup(name) {
+                Ok(binding) => Ok(binding.value.clone()),
+                Err(_) if self.functions.contains_key(name) => Err(format!(
+                    "'{}' is a function, not a value: call it with {}(...)",
+                    name, name
+                )
+                .into()),
+                Err(e) => Err(e.into()),
+            },
             Expr::Grouping(inner) => self.evaluate(inner),
             Expr::Unary { op, right } => {
                 let right = self.evaluate(right)?;
@@ -297,7 +347,99 @@ impl Interpreter {
             }
             Expr::Break => Err(Signal::Break),
             Expr::Continue => Err(Signal::Continue),
+            // Registered by `run` before anything executes.
+            Expr::Function(_) => Ok(Value::Nil),
+            Expr::Return(value) => {
+                let value = match value {
+                    Some(value) => self.evaluate(value)?,
+                    None => Value::Nil,
+                };
+                Err(Signal::Return(value))
+            }
+            Expr::Call { name, args } => self.call(name, args),
         }
+    }
+
+    fn call(&mut self, name: &str, args: &[Expr]) -> Eval {
+        let function = match self.functions.get(name) {
+            Some(function) => Rc::clone(function),
+            None => return Err(format!("Undefined function '{}'", name).into()),
+        };
+
+        if args.len() != function.params.len() {
+            return Err(format!(
+                "'{}' takes {} argument{}, got {}",
+                name,
+                function.params.len(),
+                if function.params.len() == 1 { "" } else { "s" },
+                args.len()
+            )
+            .into());
+        }
+
+        // Arguments are evaluated in the caller's scope, left to right.
+        let mut frame = HashMap::new();
+        for (param, arg) in function.params.iter().zip(args) {
+            let value = self.evaluate(arg)?;
+            if !value.has_type(param.ty) {
+                return Err(format!(
+                    "Argument '{}' of '{}' must be {}, found {}",
+                    param.name,
+                    name,
+                    param.ty.name(),
+                    value.type_name()
+                )
+                .into());
+            }
+            // Parameters are immutable, like `let` (D16).
+            frame.insert(
+                param.name.clone(),
+                Binding {
+                    value,
+                    mutable: false,
+                },
+            );
+        }
+
+        if self.depth >= MAX_CALL_DEPTH {
+            return Err(format!(
+                "Too many nested calls (more than {}) while calling '{}'",
+                MAX_CALL_DEPTH, name
+            )
+            .into());
+        }
+
+        // A function sees only its parameters and the other functions (D16):
+        // the caller's scopes are set aside while its body runs.
+        let caller_scopes = std::mem::replace(&mut self.scopes, vec![frame]);
+        self.depth += 1;
+        let result = self.evaluate(&function.body);
+        self.depth -= 1;
+        self.scopes = caller_scopes;
+
+        let value = match result {
+            Ok(value) | Err(Signal::Return(value)) => value,
+            Err(error) => return Err(error),
+        };
+        if !value.has_type(function.return_type) {
+            return Err(if function.return_type == Type::Nil {
+                format!(
+                    "'{}' has no return type but returns {}: add `-> {}` to its signature",
+                    name,
+                    value.type_name(),
+                    value.type_name()
+                )
+            } else {
+                format!(
+                    "'{}' must return {}, but returned {}",
+                    name,
+                    function.return_type.name(),
+                    value.type_name()
+                )
+            }
+            .into());
+        }
+        Ok(value)
     }
 
     /// The value of a block is its last item; an empty block is `nil`.

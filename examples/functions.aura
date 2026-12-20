@@ -1,0 +1,38 @@
+# D16 — functions
+
+# Typed parameters and a return type; the result is the last expression
+fn area(radius: Float) -> Float {
+  let pi = 3.14159       # a function sees only its parameters
+  pi * radius * radius
+}
+print area(2.0)          # 12.56636
+
+# `return` leaves early
+fn clamp(x: Int, lo: Int, hi: Int) -> Int {
+  if x < lo { return lo }
+  if x > hi { hi } else { x }
+}
+print clamp(42, 0, 10)   # 10
+
+# No return type: the function returns nil
+fn greet(name: String) {
+  print "Hello, " + name
+}
+greet("Aura")
+
+# Recursion, and calling a function declared further down
+print fib(20)            # 6765
+
+fn fib(n: Int) -> Int {
+  if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+}
+
+# Parameters are immutable: copy one into a `var` to change it
+fn countdown(from: Int) {
+  var n = from
+  while n > 0 {
+    print n
+    n = n - 1
+  }
+}
+countdown(3)

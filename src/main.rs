@@ -21,15 +21,23 @@ use lexer::Lexer;
 use parser::Parser;
 use token::Token;
 
+/// Stack for the interpreter thread: enough for `MAX_CALL_DEPTH` nested
+/// calls in the tree-walker. It is reserved, not used, until calls need it.
+pub const INTERPRETER_STACK: usize = 1024 * 1024 * 1024;
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    match args.get(1) {
-        Some(path) => run_file(path),
-        None => {
-            run_repl();
-            ExitCode::SUCCESS
-        }
-    }
+    let worker = std::thread::Builder::new()
+        .stack_size(INTERPRETER_STACK)
+        .spawn(move || match args.get(1) {
+            Some(path) => run_file(path),
+            None => {
+                run_repl();
+                ExitCode::SUCCESS
+            }
+        })
+        .expect("could not start the interpreter thread");
+    worker.join().unwrap_or(ExitCode::FAILURE)
 }
 
 fn run_file(path: &str) -> ExitCode {
@@ -78,8 +86,11 @@ fn run_repl() {
         if source.is_empty() && line.trim().is_empty() {
             continue;
         }
+        let blank = line.trim().is_empty();
         source.push_str(&line);
-        if open_braces(&source) > 0 {
+        // Keep reading while a block is open or the input stops halfway (a
+        // signature waiting for its body). A blank line runs it anyway.
+        if !blank && (open_braces(&source) > 0 || needs_more(&source)) {
             continue;
         }
 
@@ -104,6 +115,17 @@ fn open_braces(source: &str) -> i64 {
             _ => depth,
         }),
         Err(_) => 0,
+    }
+}
+
+/// Whether the source only fails because it ends too early.
+fn needs_more(source: &str) -> bool {
+    match Lexer::new(source).tokenize() {
+        Ok(tokens) => match Parser::new(tokens).parse() {
+            Err(e) => e.ends_with("found Eof"),
+            Ok(_) => false,
+        },
+        Err(_) => false,
     }
 }
 
