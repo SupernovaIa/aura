@@ -26,17 +26,24 @@ cargo run
 ```
 print "Hello, Aura!"
 
-radius = 3
-pi = 3.14159
-area = pi * radius * radius
-print area
+let radius = 3
+let pi = 3.14159
+print pi * radius * radius
 
-# Strings concatenate with +
-print "Hello" + ", " + "world"
+# `if` is an expression
+let a = 3
+let b = 7
+print if a > b { a } else { b }     # 7
 
-# Booleans and comparisons
-print 10 > 3
-print 2 + 2 == 4
+# `while`, with an invariant checked on every turn
+let n = 5
+var i = 0
+var total = 0
+while i < n invariant 0 <= i and i <= n {
+  i = i + 1
+  total = total + i
+}
+print total                         # 15
 ```
 
 Source files use the `.aura` extension.

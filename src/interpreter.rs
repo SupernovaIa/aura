@@ -1,10 +1,12 @@
 //! Tree-walking interpreter: evaluates the AST directly.
+//!
+//! It stays as Aura's reference implementation once the compiler exists (D10).
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;
 
-use crate::ast::{BinaryOp, Expr, Stmt, UnaryOp};
+use crate::ast::{BinaryOp, Expr, LogicalOp, UnaryOp};
 
 #[derive(Debug, Clone)]
 pub enum Value {
@@ -50,11 +52,6 @@ impl fmt::Display for Value {
 }
 
 impl Value {
-    /// Truthiness rules: `nil` and `false` are falsy; everything else is truthy.
-    fn is_truthy(&self) -> bool {
-        !matches!(self, Value::Nil | Value::Bool(false))
-    }
-
     /// A numeric view as `f64`, used for promotion in mixed arithmetic and for
     /// comparisons. Non-numeric values return `None`.
     fn as_f64(&self) -> Option<f64> {
@@ -76,9 +73,42 @@ impl Value {
     }
 }
 
-#[derive(Default)]
+/// Why evaluation stopped early: a loop jump or an error. `break` and
+/// `continue` travel up through blocks and `if`s until a loop catches them.
+enum Signal {
+    Break,
+    Continue,
+    Error(String),
+}
+
+impl From<String> for Signal {
+    fn from(message: String) -> Self {
+        Signal::Error(message)
+    }
+}
+
+type Eval = Result<Value, Signal>;
+
+struct Binding {
+    value: Value,
+    mutable: bool,
+}
+
 pub struct Interpreter {
-    env: HashMap<String, Value>,
+    /// Lexical scopes, innermost last. The first one is the global scope,
+    /// which persists across REPL inputs.
+    scopes: Vec<HashMap<String, Binding>>,
+    /// When set, `print` writes here instead of stdout (used by tests).
+    captured: Option<String>,
+}
+
+impl Default for Interpreter {
+    fn default() -> Self {
+        Interpreter {
+            scopes: vec![HashMap::new()],
+            captured: None,
+        }
+    }
 }
 
 impl Interpreter {
@@ -86,43 +116,42 @@ impl Interpreter {
         Interpreter::default()
     }
 
-    pub fn run(&mut self, statements: &[Stmt]) -> Result<(), String> {
-        for stmt in statements {
-            self.execute(stmt)?;
+    /// An interpreter whose `print` output is collected, read with `output`.
+    #[cfg(test)]
+    pub fn capturing() -> Self {
+        Interpreter {
+            captured: Some(String::new()),
+            ..Interpreter::default()
         }
-        Ok(())
     }
 
-    fn execute(&mut self, stmt: &Stmt) -> Result<(), String> {
-        match stmt {
-            Stmt::Print(expr) => {
-                let value = self.evaluate(expr)?;
-                println!("{}", value);
-            }
-            Stmt::Assign { name, value } => {
-                let value = self.evaluate(value)?;
-                self.env.insert(name.clone(), value);
-            }
-            Stmt::Expression(expr) => {
-                self.evaluate(expr)?;
-            }
-        }
-        Ok(())
+    #[cfg(test)]
+    pub fn output(&self) -> &str {
+        self.captured.as_deref().unwrap_or("")
     }
 
-    /// Evaluate an expression and return its runtime value.
-    pub fn evaluate(&mut self, expr: &Expr) -> Result<Value, String> {
+    /// Run top-level items in the global scope and return the last value.
+    pub fn run(&mut self, items: &[Expr]) -> Result<Value, String> {
+        let mut last = Value::Nil;
+        for item in items {
+            last = self.evaluate(item).map_err(|signal| match signal {
+                Signal::Error(message) => message,
+                // The parser rejects these outside loops; kept for safety.
+                Signal::Break => "`break` outside a loop".to_string(),
+                Signal::Continue => "`continue` outside a loop".to_string(),
+            })?;
+        }
+        Ok(last)
+    }
+
+    fn evaluate(&mut self, expr: &Expr) -> Eval {
         match expr {
             Expr::Int(n) => Ok(Value::Int(*n)),
             Expr::Float(x) => Ok(Value::Float(*x)),
             Expr::Str(s) => Ok(Value::Str(s.clone())),
             Expr::Bool(b) => Ok(Value::Bool(*b)),
             Expr::Nil => Ok(Value::Nil),
-            Expr::Variable(name) => self
-                .env
-                .get(name)
-                .cloned()
-                .ok_or_else(|| format!("Undefined variable '{}'", name)),
+            Expr::Variable(name) => Ok(self.lookup(name)?.value.clone()),
             Expr::Grouping(inner) => self.evaluate(inner),
             Expr::Unary { op, right } => {
                 let right = self.evaluate(right)?;
@@ -131,18 +160,184 @@ impl Interpreter {
                         Value::Int(n) => n
                             .checked_neg()
                             .map(Value::Int)
-                            .ok_or_else(|| "integer overflow".to_string()),
+                            .ok_or_else(|| "integer overflow".to_string().into()),
                         Value::Float(x) => Ok(Value::Float(-x)),
-                        other => Err(format!("Cannot negate {}", other.type_name())),
+                        other => Err(format!("Cannot negate {}", other.type_name()).into()),
                     },
-                    UnaryOp::Not => Ok(Value::Bool(!right.is_truthy())),
+                    UnaryOp::Not => Ok(Value::Bool(!Self::expect_bool(&right, "`not`")?)),
                 }
             }
             Expr::Binary { left, op, right } => {
                 let left = self.evaluate(left)?;
                 let right = self.evaluate(right)?;
-                Self::binary(&left, *op, &right)
+                Ok(Self::binary(&left, *op, &right)?)
             }
+            Expr::Logical { left, op, right } => {
+                let (name, short_circuit_on) = match op {
+                    LogicalOp::And => ("`and`", false),
+                    LogicalOp::Or => ("`or`", true),
+                };
+                let left = Self::expect_bool(&self.evaluate(left)?, name)?;
+                if left == short_circuit_on {
+                    return Ok(Value::Bool(left));
+                }
+                let right = Self::expect_bool(&self.evaluate(right)?, name)?;
+                Ok(Value::Bool(right))
+            }
+            Expr::Print(value) => {
+                let value = self.evaluate(value)?;
+                match &mut self.captured {
+                    Some(buffer) => {
+                        buffer.push_str(&value.to_string());
+                        buffer.push('\n');
+                    }
+                    None => println!("{}", value),
+                }
+                Ok(Value::Nil)
+            }
+            Expr::Declare {
+                name,
+                mutable,
+                value,
+            } => {
+                let value = self.evaluate(value)?;
+                let scope = self.scopes.last_mut().expect("there is always a scope");
+                if scope.contains_key(name) {
+                    return Err(format!("'{}' is already declared in this block", name).into());
+                }
+                scope.insert(
+                    name.clone(),
+                    Binding {
+                        value,
+                        mutable: *mutable,
+                    },
+                );
+                Ok(Value::Nil)
+            }
+            Expr::Assign { name, value } => {
+                let value = self.evaluate(value)?;
+                let binding = self.lookup_mut(name)?;
+                if !binding.mutable {
+                    return Err(format!(
+                        "Cannot assign to '{}': it was declared with `let` (use `var` to make it mutable)",
+                        name
+                    )
+                    .into());
+                }
+                // A binding keeps its type (D11); checked at runtime until
+                // the static checker exists.
+                if binding.value.type_name() != value.type_name() {
+                    return Err(format!(
+                        "Cannot assign a {} to '{}', which holds a {}",
+                        value.type_name(),
+                        name,
+                        binding.value.type_name()
+                    )
+                    .into());
+                }
+                binding.value = value;
+                Ok(Value::Nil)
+            }
+            Expr::Block(items) => {
+                self.scopes.push(HashMap::new());
+                let result = self.block_items(items);
+                self.scopes.pop();
+                result
+            }
+            Expr::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                let condition = Self::expect_bool(&self.evaluate(condition)?, "An `if` condition")?;
+                match else_branch {
+                    Some(else_branch) => {
+                        if condition {
+                            self.evaluate(then_branch)
+                        } else {
+                            self.evaluate(else_branch)
+                        }
+                    }
+                    // Without `else` the `if` is always `nil` (D15).
+                    None => {
+                        if condition {
+                            self.evaluate(then_branch)?;
+                        }
+                        Ok(Value::Nil)
+                    }
+                }
+            }
+            Expr::While {
+                condition,
+                invariant,
+                body,
+            } => {
+                loop {
+                    // The invariant must hold every time the loop reaches its
+                    // condition: before the first iteration and after each one.
+                    if let Some(invariant) = invariant {
+                        let holds =
+                            Self::expect_bool(&self.evaluate(invariant)?, "A loop invariant")?;
+                        if !holds {
+                            return Err("Loop invariant violated".to_string().into());
+                        }
+                    }
+                    let keep_going =
+                        Self::expect_bool(&self.evaluate(condition)?, "A `while` condition")?;
+                    if !keep_going {
+                        break;
+                    }
+                    match self.evaluate(body) {
+                        Ok(_) | Err(Signal::Continue) => {}
+                        Err(Signal::Break) => break,
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(Value::Nil)
+            }
+            Expr::Break => Err(Signal::Break),
+            Expr::Continue => Err(Signal::Continue),
+        }
+    }
+
+    /// The value of a block is its last item; an empty block is `nil`.
+    fn block_items(&mut self, items: &[Expr]) -> Eval {
+        let mut last = Value::Nil;
+        for item in items {
+            last = self.evaluate(item)?;
+        }
+        Ok(last)
+    }
+
+    fn lookup(&self, name: &str) -> Result<&Binding, String> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name))
+            .ok_or_else(|| Self::undefined(name))
+    }
+
+    fn lookup_mut(&mut self, name: &str) -> Result<&mut Binding, String> {
+        self.scopes
+            .iter_mut()
+            .rev()
+            .find_map(|scope| scope.get_mut(name))
+            .ok_or_else(|| Self::undefined(name))
+    }
+
+    fn undefined(name: &str) -> String {
+        format!(
+            "Undefined variable '{}' (declare it with `let` or `var`)",
+            name
+        )
+    }
+
+    /// Conditions and logical operators take a `Bool`: there is no
+    /// truthiness (D15).
+    fn expect_bool(value: &Value, what: &str) -> Result<bool, String> {
+        match value {
+            Value::Bool(b) => Ok(*b),
+            other => Err(format!("{} must be a Bool, found {}", what, other.type_name())),
         }
     }
 

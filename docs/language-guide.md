@@ -10,7 +10,9 @@ cargo run -- path/to/program.aura   # run a file
 cargo run                           # start the REPL
 ```
 
-In the REPL, type statements one per line. Press `Ctrl-D` to exit.
+In the REPL, type one item per line; a block left open with `{` keeps reading
+lines until its braces close. The value of a bare expression is echoed back.
+Press `Ctrl-D` to exit.
 
 ## Comments
 
@@ -40,16 +42,18 @@ escapes `\n`, `\t`, `\"`, and `\\`.
 
 ## Variables
 
-Assign with `=`. No declaration keyword is needed, and a variable can be
-reassigned to a value of any type.
+Declare a binding with `let` (immutable) or `var` (mutable). Only a `var` can
+be reassigned with `=`, and it keeps the type of its first value.
 
 ```
-count = 10
-count = count + 1
-name = "Aura"
+let name = "Aura"     # immutable
+var count = 10        # mutable
+count = count + 1     # ok
 ```
 
-Reading a variable that was never assigned is a runtime error.
+These are runtime errors: reassigning a `let`, assigning to a name that was
+never declared, giving a `var` a value of another type, and declaring the
+same name twice in the same block.
 
 ## Arithmetic
 
@@ -85,7 +89,7 @@ Dividing by zero is a runtime error, and `Int` overflow is a runtime error too
 The `+` operator concatenates strings:
 
 ```
-greeting = "Hello" + ", " + "world"
+let greeting = "Hello" + ", " + "world"
 print greeting          # Hello, world
 ```
 
@@ -103,13 +107,15 @@ print 2 + 2 == 4        # true
 print "a" != "b"        # true
 ```
 
-The `!` operator negates truthiness. Only `nil` and `false` are falsy;
-everything else is truthy.
+The logical operators are words: `and`, `or` and `not`. They take `Bool`
+values only (there is no truthiness: `not 0` is an error), and `and` / `or`
+short-circuit, so the right side only runs when it is needed.
 
 ```
-print !false            # true
-print !nil              # true
-print !0                # false  (0 is truthy)
+print not false               # true
+print 1 < 2 and 2 < 3         # true
+print false and 1 // 0 == 0   # false, the division never runs
+print not 1 == 2              # true: `not` applies to the whole comparison
 ```
 
 ## Printing
@@ -122,7 +128,71 @@ print "Area:"
 print pi * r * r
 ```
 
+## Blocks
+
+Braces make a block. A block is a scope: bindings declared inside end at the
+closing brace, and an inner block may declare a name that already exists
+outside, hiding it until the block ends. A block evaluates to its last item.
+
+```
+let y = {
+  let t = 4
+  t * 2
+}
+print y                 # 8
+```
+
+## if / else
+
+No parentheses around the condition, and the braces are always required.
+The condition must be a `Bool`.
+
+```
+if x > 0 {
+  print "positive"
+} else if x < 0 {
+  print "negative"
+} else {
+  print "zero"
+}
+```
+
+`if` is an expression, so it can produce a value:
+
+```
+let larger = if a > b { a } else { b }
+```
+
+An `if` without `else` evaluates to `nil`.
+
+## while
+
+`while` repeats its block while the condition, a `Bool`, is true. `break`
+leaves the innermost loop and `continue` jumps to its next turn. A loop
+evaluates to `nil`. There is no `loop` keyword: write `while true`.
+
+```
+var i = 0
+while true {
+  i = i + 1
+  if i == 2 { continue }
+  if i > 4 { break }
+  print i               # 1, 3, 4
+}
+```
+
+A loop can state an **invariant**: something true every time the loop
+reaches its condition. It goes between the condition and the block, and is
+checked at runtime for now (the verifier will prove it later, D12).
+
+```
+var k = 0
+while k < n invariant 0 <= k and k <= n {
+  k = k + 1
+}
+```
+
 ## What's not here yet
 
-Control flow (`if`/`while`), functions, and collections are on the
-[roadmap](roadmap.md) but not implemented yet.
+Functions, collections and `for` loops are on the [roadmap](roadmap.md) but
+not implemented yet.

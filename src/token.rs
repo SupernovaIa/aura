@@ -13,6 +13,17 @@ pub enum Token {
     False,
     Nil,
     Print,
+    Let,
+    Var,
+    If,
+    Else,
+    While,
+    Invariant,
+    Break,
+    Continue,
+    And,
+    Or,
+    Not,
 
     // Operators
     Plus,
@@ -21,9 +32,8 @@ pub enum Token {
     Slash,      // /  (true division)
     SlashSlash, // // (floor division)
     Assign,     // =
-    EqEq,   // ==
-    BangEq, // !=
-    Bang,   // !
+    EqEq,       // ==
+    BangEq,     // !=
     Less,
     LessEq,
     Greater,
@@ -32,6 +42,8 @@ pub enum Token {
     // Grouping
     LParen,
     RParen,
+    LBrace,
+    RBrace,
 
     // Structural
     Newline,

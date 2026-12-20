@@ -74,6 +74,14 @@ impl Lexer {
                     self.advance();
                     tokens.push(Token::RParen);
                 }
+                '{' => {
+                    self.advance();
+                    tokens.push(Token::LBrace);
+                }
+                '}' => {
+                    self.advance();
+                    tokens.push(Token::RBrace);
+                }
                 '=' => {
                     self.advance();
                     if self.peek() == Some('=') {
@@ -89,7 +97,11 @@ impl Lexer {
                         self.advance();
                         tokens.push(Token::BangEq);
                     } else {
-                        tokens.push(Token::Bang);
+                        // D15: negation is the word `not`; only `!=` uses `!`.
+                        return Err(format!(
+                            "Unexpected '!' on line {}: use `not` to negate",
+                            self.line
+                        ));
                     }
                 }
                 '<' => {
@@ -214,6 +226,17 @@ impl Lexer {
             "false" => Token::False,
             "nil" => Token::Nil,
             "print" => Token::Print,
+            "let" => Token::Let,
+            "var" => Token::Var,
+            "if" => Token::If,
+            "else" => Token::Else,
+            "while" => Token::While,
+            "invariant" => Token::Invariant,
+            "break" => Token::Break,
+            "continue" => Token::Continue,
+            "and" => Token::And,
+            "or" => Token::Or,
+            "not" => Token::Not,
             _ => Token::Ident(text),
         }
     }

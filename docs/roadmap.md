@@ -8,28 +8,31 @@ language in a working, runnable state.
 - Values: `Int` (i64), `Float` (f64), strings, `true`/`false`, `nil` (D9)
 - Arithmetic `+ - * /` and `//` with precedence, promotion, and grouping
 - Comparisons `< <= > >= == !=`
-- Unary `-` and `!`
+- Unary `-` and `!` (`!` replaced by `not` in milestone 2)
 - String concatenation with `+`
-- Variables (`name = value`)
+- Variables (`name = value`; `let` / `var` since milestone 2)
 - `print`
 - `#` comments
 - REPL and file execution
 
-## Milestone 2 — Control flow (next)
+## Milestone 2 — Control flow ✅ (done)
 
 Designed in D15.
 
-- [ ] `if` / `else if` / `else` as an expression
-- [ ] `Bool`-only conditions; remove truthiness
-- [ ] `and` / `or` (short-circuit) and `not`, replacing `!`
-- [ ] `while` loops, evaluating to `nil`
-- [ ] `break` and `continue`
-- [ ] `invariant` on loops, checked at runtime
-- [ ] Blocks and lexical scopes, with shadowing in inner blocks
-- [ ] Echo the value of bare expressions in the REPL
-- [ ] Update the language guide (truthiness and `!` sections)
+- [x] `if` / `else if` / `else` as an expression
+- [x] `Bool`-only conditions; remove truthiness
+- [x] `and` / `or` (short-circuit) and `not`, replacing `!`
+- [x] `while` loops, evaluating to `nil`
+- [x] `break` and `continue`
+- [x] `invariant` on loops, checked at runtime
+- [x] Blocks and lexical scopes, with shadowing in inner blocks
+- [x] Echo the value of bare expressions in the REPL
+- [x] `let` / `var` bindings (D4), needed for block scopes
+- [x] Multi-line blocks in the REPL
+- [x] Update the language guide (truthiness and `!` sections)
+- [x] End-to-end tests (`cargo test`)
 
-## Milestone 3 — Functions, typed
+## Milestone 3 — Functions, typed (next)
 
 - [ ] Decide Q4 (function syntax beyond typed signatures)
 - [ ] Function definitions with typed signatures (D11) and calls

@@ -343,8 +343,7 @@ Rules about types that never run (both branches, using an `if` without
 | Nil     | `nil`                                    |
 
 **Truthiness:** none since D15. Conditions and `and` / `or` / `not` take a
-`Bool`. *(Milestone 1 still implements the old rule, where only `nil` and
-`false` are falsy, until milestone 2 lands.)*
+`Bool`.
 
 ## Open questions (to decide, roughly in order)
 

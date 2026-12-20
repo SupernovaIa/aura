@@ -14,26 +14,30 @@ STRING     = '"' ( escape | any-char-except-quote )* '"'
 IDENT      = ( ALPHA | "_" ) ( ALPHA | DIGIT | "_" )*
 escape     = "\" ( "n" | "t" | '"' | "\" )
 comment    = "#" ... end-of-line          (discarded)
-NEWLINE    = "\n"                          (statement separator)
+NEWLINE    = "\n"                          (item separator)
 ```
 
 Keywords (reserved, not usable as identifiers): `true`, `false`, `nil`,
-`print`.
+`print`, `let`, `var`, `if`, `else`, `while`, `invariant`, `break`,
+`continue`, `and`, `or`, `not`.
+
+A lone `!` is a lexing error that points to `not` (D15); `!=` is fine.
 
 ## Syntactic grammar
 
-Statements are separated by newlines. Blank lines are ignored.
+Everything is an expression (D2). A program, and the inside of a block, is a
+list of items separated by newlines; blank lines are ignored. The last item
+of a block may be followed directly by its `}`.
 
 ```
-program     = ( statement NEWLINE )* EOF ;
+program     = items EOF ;
+items       = ( item ( NEWLINE+ item )* )? ;
 
-statement   = printStmt
-            | assignStmt
-            | exprStmt ;
-
-printStmt   = "print" expression ;
-assignStmt  = IDENT "=" expression ;
-exprStmt    = expression ;
+item        = "print" expression
+            | ( "let" | "var" ) IDENT "=" expression
+            | IDENT "=" expression
+            | "break" | "continue"              -- only inside a loop
+            | expression ;
 ```
 
 ## Expressions
@@ -41,16 +45,27 @@ exprStmt    = expression ;
 Listed from lowest to highest precedence. Each rule falls through to the next.
 
 ```
-expression  = equality ;
+expression  = or ;
+or          = and ( "or" and )* ;
+and         = not ( "and" not )* ;
+not         = "not" not
+            | equality ;
 equality    = comparison ( ( "==" | "!=" ) comparison )* ;
 comparison  = term ( ( "<" | "<=" | ">" | ">=" ) term )* ;
 term        = factor ( ( "+" | "-" ) factor )* ;
 factor      = unary ( ( "*" | "/" | "//" ) unary )* ;
-unary       = ( "-" | "!" ) unary
+unary       = "-" unary
             | primary ;
 primary     = INT | FLOAT | STRING | IDENT
             | "true" | "false" | "nil"
-            | "(" expression ")" ;
+            | "(" expression ")"
+            | block | if | while ;
+
+block       = "{" NEWLINE* items NEWLINE* "}" ;
+if          = "if" expression block ( NEWLINE* "else" ( if | block ) )? ;
+while       = "while" expression ( "invariant" expression )? block ;
 ```
 
 Binary operators are left-associative; unary operators are right-associative.
+`not` binds looser than comparisons, as in Python: `not a == b` is
+`not (a == b)`.
