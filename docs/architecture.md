@@ -5,6 +5,12 @@ nodes (the AST), and the interpreter executes the program by walking that tree
 directly. There is no bytecode and no compilation step — this is the simplest
 design that runs real programs, which makes it ideal for learning.
 
+> **Where this is heading.** This page describes the code as it is today.
+> Aura is moving to a compiled, statically typed and verified design: a type
+> checker (D11) and a contract verifier (D12) between the parser and the
+> backend, and a bytecode VM (D10) as the backend. The tree-walker stays as the
+> reference implementation. See [design.md](design.md).
+
 ## The pipeline
 
 ```

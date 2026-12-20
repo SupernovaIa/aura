@@ -1,10 +1,15 @@
 # Aura
 
-A small, playful programming language with a Python/Ruby-flavored syntax,
-implemented in Rust as a tree-walking interpreter.
+A small, fast, verified programming language designed to be written by AI
+agents, with a Python/Ruby-flavored syntax, implemented in Rust.
 
-> A personal project to learn, from the inside, how a language actually works:
-> lexer → parser → interpreter.
+> Functions state what they require and what they guarantee, and a program
+> only runs once those contracts are proven. Inspired by Anthropic's
+> [Rattle](https://github.com/anthropics/rattle), at a much smaller scale.
+> See the [design](docs/design.md) for the goals and the decisions behind them.
+>
+> Today Aura is still a tree-walking interpreter (milestone 1); the compiler,
+> the type checker and the verifier are on the [roadmap](docs/roadmap.md).
 
 ## Quick start
 
@@ -40,6 +45,7 @@ Source files use the `.aura` extension.
 
 Full documentation lives in [`docs/`](docs/):
 
+- [Design](docs/design.md) — goals and design decisions
 - [Language Guide](docs/language-guide.md) — a tour of the language
 - [Grammar](docs/grammar.md) — syntax reference and grammar
 - [Architecture](docs/architecture.md) — how the interpreter is built

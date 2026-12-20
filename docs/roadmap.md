@@ -22,42 +22,80 @@ language in a working, runnable state.
 - [ ] Blocks and lexical scopes
 - [ ] Echo the value of bare expressions in the REPL
 
-## Milestone 3 — Functions
+## Milestone 3 — Functions, typed
 
-- [ ] Function definitions and calls
-- [ ] `return`
-- [ ] Call stack and local scopes
+- [ ] Decide Q4 (function syntax beyond typed signatures)
+- [ ] Function definitions with typed signatures (D11) and calls
+- [ ] `return`, call stack and local scopes
 - [ ] Recursion
 
-## Milestone 4 — Richer data
+## Milestone 4 — Static type checker
 
-- [ ] Lists
-- [ ] Dictionaries / maps
-- [ ] Indexing and iteration
+A new pass between the parser and the backend (D11).
 
-## Milestone 5 — Standard library and polish
+- [ ] Type inference inside function bodies
+- [ ] Move the milestone 1 dynamic core to static types
+- [ ] Type-error diagnostics
 
-- [ ] Built-in functions (`len`, `input`, type conversions, ...)
-- [ ] Error messages with line numbers
+## Milestone 5 — Agent toolkit, first cut
+
+Early, so agents can write Aura while the rest is built (D14).
+
+- [ ] Error messages with stable codes, line and column
+- [ ] `--json` diagnostics
+- [ ] `aura fmt`, with no options
+- [ ] The Aura Agent Skill, in sync with the language guide
 - [ ] Integration tests over `.aura` example programs
 
-## Milestone 6 — Static type checking (path B)
+## Milestone 6 — Contracts at runtime
 
-Layer a **static + strong type checker** on top of the dynamic core, as a new
-pass between the parser and the interpreter (see design decision D8). Aura stays
-interpreted (D7).
+Stage 1 of D12.
 
-- [ ] Decide annotations vs full type inference
-- [ ] Define the type system (which types, generics?, subtyping?)
-- [ ] The type-checker pass: reject type errors before execution
-- [ ] Type-error diagnostics
+- [ ] Decide Q11 (contract syntax details)
+- [ ] `requires` / `ensures`, with `result`
+- [ ] Contracts checked on function entry and exit
+
+## Milestone 7 — Bytecode compiler and VM
+
+Stage 1 of D10. The tree-walker stays as the reference implementation.
+
+- [ ] Bytecode format and VM in Rust
+- [ ] Compiler from the typed AST to bytecode
+- [ ] Differential tests: VM output must match the tree-walker
+- [ ] Benchmarks, to measure the speed-up
+
+## Milestone 8 — Contracts proven at compile time
+
+Stage 2 of D12.
+
+- [ ] Translate functions and contracts to Z3 (first subset: `Int`, `Bool`, `if`, calls)
+- [ ] Modular verification: calls use the callee's contract
+- [ ] Counterexamples in diagnostics
+- [ ] `aura check`
+- [ ] Overflow as an implicit obligation; drop the runtime check when proven
+
+## Milestone 9 — Richer data
+
+- [ ] Decide Q10 (memory model)
+- [ ] Lists and dictionaries / maps
+- [ ] Indexing and iteration
+- [ ] Index bounds as implicit obligations
+- [ ] Loops with invariants in the verifier
+
+## Milestone 10 — Native code
+
+Stage 2 of D10.
+
+- [ ] Decide Q9 (native backend)
+- [ ] Native backend
+- [ ] Standard library basics (`len`, `input`, type conversions, ...)
 
 ## Ideas parking lot
 
 Things worth considering later, no commitment:
 
-- A bytecode VM — *performance only*, independent of the language design (D7)
 - User-defined types / structs
 - Pattern matching
 - A module / import system
-- A formatter for `.aura` files
+- Recursion with termination proofs
+- Quantifiers over collections in contracts (`forall`)

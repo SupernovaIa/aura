@@ -6,23 +6,38 @@ here before implementing it.
 
 ## Philosophy
 
-> **Aura** is a small, **expression-oriented** language with uniform semantics.
-> It exists to *understand how a language works from the inside* and to
-> *experiment with language-design ideas*. When in doubt we pick the most
-> coherent and elegant option, even if less "practical", and the most
-> understandable to implement, even if less powerful.
+> **Aura** is a small, fast, **verified** language designed to be written by
+> AI agents. Functions state what they require and what they guarantee, and a
+> program only runs once those contracts are proven. Proven facts make the
+> program faster too: a check that is proven to always pass is never executed.
 
-Aura is **not** trying to be an ergonomic day-to-day scripting language or to
-ship a large standard library. It is a learning vehicle, an idea laboratory,
-and an exercise in elegance.
+Aura started as a learning vehicle (a tree-walking interpreter for exploring
+language design). Since 2026-12-20 it has a new goal, inspired by Anthropic's
+[Rattle](https://github.com/anthropics/rattle), at a much smaller scale:
+
+- **Fast.** Programs run fast. Aura is compiled, not interpreted (D10).
+- **Verified.** Contracts are proven automatically by an SMT solver before the
+  program runs; nobody writes proofs by hand (D12).
+- **Easy for agents.** An agent writes correct Aura on the first try more
+  often when the language is familiar, has one way to do each thing and
+  reports errors it can act on (D13, D14).
+- **Minimalist.** Few concepts, few keywords, little ceremony. Minimalism
+  means fewer ideas, not fewer characters: rare symbols to save keystrokes
+  make agents fail more (D13).
+- **Cheap to write.** Programs should cost an agent few tokens. This matters,
+  but less than everything above.
 
 ### Tie-breakers
 
 When two options compete, prefer, in order:
 
-1. **Uniformity** — one rule that always applies beats several special cases.
-2. **Elegance** — coherent and readable over familiar-but-messy.
-3. **Implementability** — the version that is clearer to build and explain.
+1. **Correctness** — the option that can be verified beats the one that can't.
+2. **Runtime speed** — the faster program beats the shorter one.
+3. **Uniformity** — one rule that always applies beats several special cases;
+   one way to do each thing.
+4. **Familiarity for agents** — what looks like Python or Rust beats a novel
+   notation, even if the novel one is more elegant.
+5. **Brevity** — fewer tokens to write the same program.
 
 ## Decisions
 
@@ -84,7 +99,7 @@ Source files use `.aura` (not `.au`, which collides with an audio format).
 
 `#` starts a comment that runs to the end of the line.
 
-### D7 — Execution model: tree-walking interpreter
+### D7 — Execution model: tree-walking interpreter *(superseded by D10)*
 
 Aura is **interpreted** via a tree-walking evaluator, not compiled. The
 interpreter walks the AST and evaluates it directly.
@@ -98,7 +113,7 @@ type checker does not require compiling.
 A bytecode compiler + VM is filed as a *performance-only* laboratory experiment
 (see the roadmap parking lot); it is not a language-design concern.
 
-### D8 — Typing: dynamic + strong now, static + strong later
+### D8 — Typing: dynamic + strong now, static + strong later *(superseded by D11)*
 
 Aura is **dynamically and strongly typed** today: values carry their type at
 runtime, there are no annotations, and type errors surface at runtime. It is
@@ -132,6 +147,121 @@ a visible concept). The Python division model keeps `/` a single,
 type-independent meaning (uniformity) and avoids the `1/2 == 0` trap. A runtime
 error on overflow matches "prefer a clear failure over guessing".
 
+*Since D12:* the overflow check becomes a proof obligation. Where the verifier
+proves an operation can't overflow, the runtime check is dropped.
+
+### D10 — Execution model: compiled *(2026-12-20, supersedes D7)*
+
+Aura is **compiled**, in two stages:
+
+1. **Bytecode + VM.** The compiler turns the typed AST into bytecode for a
+   virtual machine written in Rust. This is the first fast backend.
+2. **Native code.** Later, a second backend emits machine code (see Q9).
+
+The current tree-walking interpreter stays as the **reference
+implementation** while it is useful: the VM's output is tested against it.
+It may be retired once the VM has its own test suite.
+
+*Why:* speed is now a goal (tie-breaker 2), and a tree-walker can't deliver it.
+Bytecode first because it is the smallest step that gives a real speed-up and
+keeps the backend simple while the language is still changing.
+
+### D11 — Typing: static + strong, typed signatures *(2026-12-20, supersedes D8)*
+
+Aura is **statically and strongly typed**. Types are written on function
+signatures (parameters and return type) and **inferred** everywhere else.
+`let`/`var` bindings take no annotation. There is no dynamic fallback.
+
+```
+fn area(radius: Float) -> Float {
+  let pi = 3.14159      # inferred: Float
+  pi * radius * radius
+}
+```
+
+*Why:*
+
+- **Speed:** values don't carry their type at runtime and operations don't
+  check it.
+- **Verification:** the solver needs to know each value's type (D12).
+- **Agents:** a typed signature lets an agent use a function without reading
+  its body. Inside the body, inference keeps the code short (Rust's choice).
+
+The dynamic core of milestone 1 moves to static types when functions arrive.
+
+### D12 — Contracts, proven before running *(2026-12-20)*
+
+A function can state what it **requires** from its caller and what it
+**ensures** about its result (`result` names the return value). Contracts are
+ordinary Aura boolean expressions, and they are optional.
+
+```
+fn mid(lo: Int, hi: Int) -> Int
+  requires 0 <= lo and lo <= hi
+  ensures lo <= result and result <= hi
+{
+  lo + (hi - lo) // 2
+}
+```
+
+Two stages:
+
+1. **Checked at runtime.** Contracts are evaluated on entry and exit; a
+   failure is an error. This fixes the syntax and semantics early.
+2. **Proven at compile time.** A verification pass translates each function
+   and its contracts into formulas for an SMT solver (Z3). If a contract
+   can't be proven, the program doesn't compile, and the error shows the
+   counterexample the solver found.
+
+Rules:
+
+- **Modular.** At a call site, the verifier uses the callee's contract, never
+  its body. Changing a body only re-verifies that function.
+- **Implicit obligations.** Overflow (D9) and, later, index bounds are proof
+  obligations even without a written contract. When proven, the runtime check
+  is dropped. When not proven, the runtime check stays.
+- **No hand-written proofs.** The solver does the proving. When it can't, the
+  author adds a hint, such as an `assert` inside the body, never a proof.
+- **First subset:** `Int` and `Bool` arithmetic, `if`, and calls. Loops
+  (with invariants) and recursion (with termination) come later.
+
+*Out of scope*, unlike Rattle: a verified compiler, a formal model of the
+processor, dependent types. Aura trusts its compiler and its solver.
+
+*Why:* this is the core idea of Rattle (a program that doesn't run unless it
+does what it promises) at a size one person can build. Proven contracts also
+make programs faster, since a proven check is never executed.
+
+### D13 — Minimalism: fewer ideas, not fewer characters *(2026-12-20)*
+
+- **One way** to do each thing. If an existing construct already covers a
+  case, we don't add another.
+- **Few keywords.** Every new keyword or construct needs a reason recorded in
+  this document.
+- **Familiar surface** (D1): no rare symbols or abbreviations to save
+  keystrokes.
+- **No ceremony:** no semicolons, no type annotations outside signatures
+  (D11), no mandatory contracts (D12).
+
+*Why:* agents write best what looks like the code they have seen most, and a
+small language fits in one short skill. Brevity matters (it saves tokens), but
+it ranks last among the tie-breakers.
+
+### D14 — Built for agents *(2026-12-20)*
+
+The tools matter as much as the syntax:
+
+- **Diagnostics** carry a stable error code, a line and a column, and a
+  machine-readable form (`--json`). A failed contract includes the solver's
+  counterexample.
+- **One formatter**, with no options, so all Aura code looks the same.
+- **`aura check`** verifies a program without running it.
+- **An Agent Skill** in the repository teaches the language to agents, kept
+  in sync with the language guide (Rattle ships two).
+
+*Why:* an agent fixes what it can read. Precise, structured errors make the
+loop "the agent writes, Aura verifies, the agent fixes" converge fast.
+
 ## Values (current)
 
 | Type    | Notes                                   |
@@ -152,14 +282,21 @@ error on overflow matches "prefer a clear failure over guessing".
   strong type checker as a later milestone (path A now, B later).
 - **Q3 — Control flow:** keywords and forms for `if`/`else`, loops. Given D2,
   what does a loop *evaluate to*? Is there `elif`/`else if`? A `match`?
-- **Q4 — Functions:** definition syntax, are they first-class values, closures,
-  anonymous functions/lambdas, how `return` interacts with D2.
+- **Q4 — Functions:** typed signatures (D11) and contracts (D12) are decided,
+  with `fn name(x: T) -> T` as the working syntax. Still open: are they
+  first-class values, closures, lambdas, how `return` interacts with D2.
 - **Q5 — Error handling:** exceptions vs a `Result`-like value vs panics.
 - **Q6 — Collections:** lists, maps; literals, indexing, iteration.
 - **Q7 — Naming conventions:** `snake_case` vs `camelCase`; keyword list.
 - **Q8 — Equality & ordering:** structural vs identity; comparing across types.
+- **Q9 — Native backend:** Cranelift, LLVM or our own, and when it pays off
+  over the VM (D10).
+- **Q10 — Memory model:** garbage collection, reference counting or
+  ownership. It decides speed, and how much the verifier must reason about.
+- **Q11 — Contract syntax:** chained comparisons (`0 <= lo <= hi`),
+  quantifiers over collections (`forall`), how hints are written (D12).
 
 ## Milestone alignment
 
 Design decisions gate implementation. Milestone 2 (control flow) is blocked on
-Q3. See [roadmap.md](roadmap.md).
+Q3, and milestone 3 (functions) on Q4. See [roadmap.md](roadmap.md).
