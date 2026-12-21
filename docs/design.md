@@ -311,10 +311,8 @@ brace. An inner block may declare a name that already exists outside, which
 hides the outer one until the block ends. Declaring the same name twice in
 the same block is an error.
 
-Until the static type checker exists (milestone 4), the type rules above are
-checked at runtime where possible: a non-`Bool` condition is a runtime error.
-Rules about types that never run (both branches, using an `if` without
-`else`) are enforced once the checker lands.
+Since milestone 4 the type checker enforces these rules before running
+(D17).
 
 *Why:*
 
@@ -395,6 +393,62 @@ anything outside itself.
   mistakes, mutual recursion for free.
 - **Positional calls only:** one way to call a function.
 
+### D17 — The type checker *(2026-12-21)*
+
+How D11 works in detail. A program is type-checked as a whole before any of
+it runs.
+
+**Numbers.** D9 promotion stays: `Int` mixed with `Float` in arithmetic gives
+a `Float`, and the checker knows it before running. `Int // Int` is an `Int`,
+`/` is always a `Float`. Outside arithmetic there is no promotion: an `Int`
+argument for a `Float` parameter, or an `Int` result from a `-> Float`
+function, is an error (D16).
+
+**`if` branches.** Both branches of an `if` with `else` must have the same
+type, whether or not its value is used. An `if` without `else` is `Nil`, its
+branch may have any type, and using its value (in a binding, an argument, an
+operand, `print` or a function's result) is an error (D15).
+
+**Jumps don't count.** `return`, `break` and `continue` never finish, so they
+don't take part in the type of the branch or block they are in.
+`if c { return 1 } else { 2 }` is an `Int`, and a block that always reaches a
+`return` matches any return type. Internally they have a type of their own
+(nothing comes out of them); it can't be written.
+
+**Equality and comparisons.** `==` and `!=` take two values of the same type,
+or two numbers (`1 == 1.0`). Anything else, like `1 == "a"`, is an error,
+since its answer would always be `false`. `< <= > >=` take numbers only.
+
+**Bindings keep their type.** A `var` keeps the type of the value it was
+declared with, and parameters keep their written type.
+
+**All errors at once.** The checker reports every type error it finds in one
+run, in source order, and nothing runs if there is any. After an error it
+carries on without repeating it: a name that failed doesn't make each later
+use fail again.
+
+**Runtime checks stay in the tree-walker.** It is the reference
+implementation (D10), so it keeps checking types as it runs. The VM
+(milestone 7) relies on the checker and skips them. Errors that depend on
+values stay at runtime: overflow, division by zero, invariants, too many
+nested calls.
+
+**The REPL** checks each input against what earlier inputs declared.
+
+Type errors carry no line numbers yet; they come with the agent toolkit
+(milestone 5).
+
+*Why:*
+
+- **Same branch types always:** one rule, no exceptions to remember, and it
+  is Rust's rule, which agents know.
+- **Jumps with a type of their own:** early `return` is common, and without
+  this every `if` holding one would need a dummy value.
+- **Different-type equality is an error:** it is always `false`, so writing
+  it is a mistake. This settles the cross-type part of Q8.
+- **All errors at once:** an agent fixes them in one pass instead of one run
+  per error.
+
 ## Values (current)
 
 | Type    | Notes                                   |
@@ -425,7 +479,8 @@ anything outside itself.
 - **Q6 — Collections:** lists, maps; literals, indexing, iteration. Also
   revisit function values and lambdas here (D16).
 - **Q7 — Naming conventions:** `snake_case` vs `camelCase`; keyword list.
-- **Q8 — Equality & ordering:** structural vs identity; comparing across types.
+- **Q8 — Equality & ordering:** structural vs identity. (Comparing across
+  types is settled by D17: it is an error, except between numbers.)
 - **Q9 — Native backend:** Cranelift, LLVM or our own, and when it pays off
   over the VM (D10).
 - **Q10 — Memory model:** garbage collection, reference counting or
@@ -435,6 +490,6 @@ anything outside itself.
 
 ## Milestone alignment
 
-Design decisions gate implementation. Milestone 2 (control flow) is done
-(D15); milestone 3 (functions) is unblocked by D16. See
+Design decisions gate implementation. Milestones 2 (control flow, D15),
+3 (functions, D16) and 4 (the type checker, D17) are done. See
 [roadmap.md](roadmap.md).
