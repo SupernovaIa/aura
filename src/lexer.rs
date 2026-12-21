@@ -2,13 +2,14 @@
 //! span it covers (D18).
 
 use crate::diagnostic::{Code, Diagnostic, Pos, Span};
-use crate::token::{Spanned, Token};
+use crate::token::{Comment, Spanned, Token};
 
 pub struct Lexer {
     chars: Vec<char>,
     pos: usize,
     line: usize,
     column: usize,
+    comments: Vec<Comment>,
 }
 
 impl Lexer {
@@ -18,7 +19,14 @@ impl Lexer {
             pos: 0,
             line: 1,
             column: 1,
+            comments: Vec::new(),
         }
+    }
+
+    /// Like `tokenize`, also returning the comments, for the formatter.
+    pub fn tokenize_with_comments(mut self) -> Result<(Vec<Spanned>, Vec<Comment>), Diagnostic> {
+        let tokens = self.tokenize()?;
+        Ok((tokens, self.comments))
     }
 
     /// Scan the whole source and return the list of tokens (ending in `Eof`).
@@ -45,11 +53,22 @@ impl Lexer {
                     }
                     Token::Newline
                 }
-                // Comments run to the end of the line.
+                // Comments run to the end of the line. The parser never sees
+                // them; the formatter gets them from `tokenize_with_comments`.
                 '#' => {
+                    let begin = self.pos;
                     while self.peek().is_some_and(|c| c != '\n') {
                         self.advance();
                     }
+                    let text: String = self.chars[begin..self.pos].iter().collect();
+                    let own_line = !tokens.last().is_some_and(|last| {
+                        last.token != Token::Newline && last.span.end.line == start.line
+                    });
+                    self.comments.push(Comment {
+                        text: text.trim_end().to_string(),
+                        span: self.since(start),
+                        own_line,
+                    });
                     continue;
                 }
                 '+' => self.single(Token::Plus),

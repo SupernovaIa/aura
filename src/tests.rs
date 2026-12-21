@@ -573,3 +573,144 @@ fn every_documented_example_gives_its_code() {
         .unwrap();
     assert_eq!(checked, Code::ALL.len() - 1);
 }
+
+// --- The formatter (D18) ---
+
+/// Format a program, checking that formatting again changes nothing. The
+/// formatter itself checks that the program and its comments are unchanged.
+fn formatted(source: &str) -> String {
+    let once = match crate::fmt::format(source) {
+        Ok(text) => text,
+        Err(crate::fmt::FormatError::Syntax(d)) => panic!("syntax error: {}", d.message),
+        Err(crate::fmt::FormatError::Internal(message)) => panic!("formatter bug: {}", message),
+    };
+    let twice = crate::fmt::format(&once).ok().expect("formatted code must parse");
+    assert_eq!(once, twice, "formatting is not idempotent");
+    once
+}
+
+#[test]
+fn fmt_spaces_operators_and_keeps_literals_as_written() {
+    assert_eq!(formatted("let x=1+2*3\nvar   y=-x"), "let x = 1 + 2 * 3\nvar y = -x\n");
+    assert_eq!(
+        formatted("let a = 1e3\nlet b = \"tab\\there\"\nlet c = (1 + 2)\nlet d = not  (a==b)"),
+        "let a = 1e3\nlet b = \"tab\\there\"\nlet c = (1 + 2)\nlet d = not (a == b)\n"
+    );
+}
+
+#[test]
+fn fmt_braces_and_else() {
+    let source = "fn f(x: Int) -> Int\n{\n  if x > 0 {\n    1\n  }\n  else {\n    print x\n    0\n  }\n}";
+    let expected = "fn f(x: Int) -> Int {\n  if x > 0 {\n    1\n  } else {\n    print x\n    0\n  }\n}\n";
+    assert_eq!(formatted(source), expected);
+}
+
+#[test]
+fn fmt_keeps_small_blocks_on_one_line() {
+    assert_eq!(formatted("if x < lo {\n  print lo\n}"), "if x < lo { print lo }\n");
+    assert_eq!(formatted("let m = if a > b {\n  a\n} else { b }"), "let m = if a > b { a } else { b }\n");
+    assert_eq!(formatted("while i < 3 { i = i + 1 }"), "while i < 3 { i = i + 1 }\n");
+    // Two items, or a block inside, take several lines.
+    assert_eq!(formatted("if c { print 1\nprint 2 }"), "if c {\n  print 1\n  print 2\n}\n");
+    assert_eq!(formatted("if c { if d { print 1 } }"), "if c {\n  if d { print 1 }\n}\n");
+    // Function bodies always take several lines, unless empty.
+    assert_eq!(formatted("fn one() -> Int { 1 }"), "fn one() -> Int {\n  1\n}\n");
+    assert_eq!(formatted("fn nothing() { }"), "fn nothing() {}\n");
+}
+
+#[test]
+fn fmt_splits_what_doesnt_fit_in_100_characters() {
+    let long = "fn long_name_function(first_parameter: Int, second_parameter: Int, third_parameter: Float) -> Float { 1.0 }";
+    let expected = "fn long_name_function(\n  first_parameter: Int,\n  second_parameter: Int,\n  third_parameter: Float,\n) -> Float {\n  1.0\n}\n";
+    assert_eq!(formatted(long), expected);
+    let call = format!("print f({}, {}, {})", "a".repeat(30), "b".repeat(30), "c".repeat(30));
+    let expected = format!("print f(\n  {},\n  {},\n  {},\n)\n", "a".repeat(30), "b".repeat(30), "c".repeat(30));
+    assert_eq!(formatted(&call), expected);
+    // A list that fits goes back on one line.
+    assert_eq!(formatted("print add(\n  1,\n  2,\n)"), "print add(1, 2)\n");
+}
+
+#[test]
+fn fmt_blank_lines() {
+    let source = "\n\nlet a = 1\n\n\n\nlet b = 2\nfn f() {\n\n  print 1\n\n}\nprint 3\n\n";
+    let expected = "let a = 1\n\nlet b = 2\n\nfn f() {\n  print 1\n}\n\nprint 3\n";
+    assert_eq!(formatted(source), expected);
+}
+
+#[test]
+fn fmt_keeps_every_comment_in_place() {
+    let source = "\
+# header
+let x = 1   # one
+fn f(a: Int, # first
+  b: Int) -> Int { # opening
+  # inside
+  a + b
+} # closing
+print f(
+  # before an argument
+  1,
+  2
+)
+if x > 0 {
+  # only a comment
+}
+";
+    let expected = "\
+# header
+let x = 1  # one
+
+fn f(
+  a: Int,  # first
+  b: Int,
+) -> Int {  # opening
+  # inside
+  a + b
+}  # closing
+
+print f(
+  # before an argument
+  1,
+  2,
+)
+if x > 0 {
+  # only a comment
+}
+";
+    assert_eq!(formatted(source), expected);
+}
+
+#[test]
+fn fmt_aligns_trailing_comments_on_consecutive_lines() {
+    let source = "print 1 # one\nprint 100 # hundred\n\nprint 2   # alone";
+    let expected = "print 1    # one\nprint 100  # hundred\n\nprint 2  # alone\n";
+    assert_eq!(formatted(source), expected);
+}
+
+#[test]
+fn fmt_leaves_a_file_with_a_syntax_error_alone() {
+    assert!(matches!(
+        crate::fmt::format("let x = )"),
+        Err(crate::fmt::FormatError::Syntax(_))
+    ));
+}
+
+#[test]
+fn fmt_handles_empty_files() {
+    assert_eq!(formatted(""), "");
+    assert_eq!(formatted("\n\n"), "");
+    assert_eq!(formatted("# just a comment\n"), "# just a comment\n");
+}
+
+#[test]
+fn the_examples_are_formatted() {
+    let examples = [
+        include_str!("../examples/hello.aura"),
+        include_str!("../examples/numbers.aura"),
+        include_str!("../examples/control_flow.aura"),
+        include_str!("../examples/functions.aura"),
+    ];
+    for example in examples {
+        assert_eq!(formatted(example), example);
+    }
+}

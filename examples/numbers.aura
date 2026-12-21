@@ -1,25 +1,25 @@
 # D9 — numbers: Int (i64) and Float (f64)
 
 # Literals: no dot -> Int, dot/exponent -> Float
-print 42          # 42   (Int)
-print 3.14        # 3.14 (Float)
-print 1e3         # 1000.0 (Float)
+print 42    # 42   (Int)
+print 3.14  # 3.14 (Float)
+print 1e3   # 1000.0 (Float)
 
 # Int arithmetic stays Int
-print 2 + 3 * 4   # 14
+print 2 + 3 * 4  # 14
 
 # Promotion: any Float operand makes the result a Float
-print 1 + 2.0     # 3.0
-print 7 * 0.5     # 3.5
+print 1 + 2.0  # 3.0
+print 7 * 0.5  # 3.5
 
 # Division: / is always true division (Float), // is floor division
-print 10 / 4      # 2.5
-print 10 // 4     # 2
-print 7.0 // 2    # 3.0
+print 10 / 4    # 2.5
+print 10 // 4   # 2
+print 7.0 // 2  # 3.0
 
 # Floor division rounds toward negative infinity
-print -7 // 2     # -4
+print -7 // 2  # -4
 
 # Equality promotes across Int/Float
-print 1 == 1.0    # true
-print 2 <= 2.0    # true
+print 1 == 1.0  # true
+print 2 <= 2.0  # true

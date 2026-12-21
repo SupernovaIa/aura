@@ -38,7 +38,7 @@ A string opened with `"` that never closes.
 print "hello
 ```
 
-Close it with `"`. A string can't span lines; use `\n` for a line break.
+Close it with `"`.
 
 ## E104 — Unexpected token
 

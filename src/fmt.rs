@@ -1,0 +1,593 @@
+//! `aura fmt` (D18): one layout for all Aura code, with no style options.
+//!
+//! The formatter prints the AST back out and puts the comments, which the
+//! lexer keeps aside, back where they were. Numbers and strings are copied
+//! from the source as written. Before returning, it parses its own output
+//! and checks that the program and its comments are unchanged.
+//!
+//! Layout rules:
+//! - 2-space indentation, spaces around binary operators, `{` on the line of
+//!   its construct, `} else {` on one line.
+//! - A block with a single simple item (no block, `if` or `while` inside)
+//!   stays on one line if it fits: `if x < lo { return lo }`. Function bodies
+//!   and blocks with several items always take several lines.
+//! - A signature or a call stays on one line if it fits in 100 characters;
+//!   otherwise one element per line with a trailing comma. A list with a
+//!   comment inside is always split.
+//! - At most one blank line in a row, never at the start or end of a block,
+//!   and always one around each function.
+//! - A trailing comment is kept on its line. Trailing comments on
+//!   consecutive lines line up, two spaces after the longest line's code.
+
+use crate::ast::{BinaryOp, Expr, ExprKind, Function, LogicalOp, UnaryOp};
+use crate::diagnostic::{Diagnostic, Pos, Span};
+use crate::lexer::Lexer;
+use crate::parser::Parser;
+use crate::token::Comment;
+
+const WIDTH: usize = 100;
+const INDENT: &str = "  ";
+
+/// Marks where a trailing comment starts in a line, until `align` decides
+/// its column.
+const TRAILING: char = '\u{1}';
+
+pub enum FormatError {
+    /// The source doesn't parse: it is left as it is.
+    Syntax(Diagnostic),
+    /// The formatter would have changed the program: a bug in Aura.
+    Internal(String),
+}
+
+/// Format a whole program.
+pub fn format(source: &str) -> Result<String, FormatError> {
+    let (items, comments) = parse(source).map_err(FormatError::Syntax)?;
+    let mut formatter = Formatter {
+        chars: source.chars().collect(),
+        line_starts: line_starts(source),
+        lines: source.lines().map(str::to_string).collect(),
+        comments,
+        next: 0,
+    };
+    let output = align(&formatter.items(&items, 0, None));
+    let output = output.trim_end_matches('\n');
+    let output = if output.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", output)
+    };
+
+    // Safety net: the formatted program must be the same program.
+    let Ok((new_items, new_comments)) = parse(&output) else {
+        return Err(FormatError::Internal("the formatted code doesn't parse".into()));
+    };
+    if shape(&items) != shape(&new_items) {
+        return Err(FormatError::Internal("formatting would change the program".into()));
+    }
+    let texts = |comments: &[Comment]| -> Vec<String> {
+        comments.iter().map(|c| c.text.clone()).collect()
+    };
+    if texts(&formatter.comments) != texts(&new_comments) {
+        return Err(FormatError::Internal("formatting would lose or move a comment".into()));
+    }
+    Ok(output)
+}
+
+/// Line up the trailing comments of each run of consecutive lines that have
+/// one, two spaces after the longest code among them.
+fn align(text: &str) -> String {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        if !lines[i].contains(TRAILING) {
+            out.push(lines[i].to_string());
+            i += 1;
+            continue;
+        }
+        let run_end = (i..lines.len())
+            .find(|&j| !lines[j].contains(TRAILING))
+            .unwrap_or(lines.len());
+        let run: Vec<(&str, &str)> = lines[i..run_end]
+            .iter()
+            .map(|line| line.split_once(TRAILING).expect("the run has comments"))
+            .collect();
+        let column = run.iter().map(|(code, _)| width(code)).max().unwrap_or(0) + 2;
+        for (code, comment) in run {
+            out.push(format!("{}{}{}", code, " ".repeat(column - width(code)), comment));
+        }
+        i = run_end;
+    }
+    out.join("\n")
+}
+
+fn parse(source: &str) -> Result<(Vec<Expr>, Vec<Comment>), Diagnostic> {
+    let (tokens, comments) = Lexer::new(source).tokenize_with_comments()?;
+    let items = Parser::new(tokens).parse()?;
+    Ok((items, comments))
+}
+
+/// The AST without its positions, to compare two layouts of one program.
+/// Spans print as `@line:col-line:col` (see `Span`'s `Debug`).
+pub fn shape(items: &[Expr]) -> String {
+    let debug = format!("{:?}", items);
+    let mut out = String::with_capacity(debug.len());
+    let mut chars = debug.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '@' {
+            while chars
+                .peek()
+                .is_some_and(|c| c.is_ascii_digit() || *c == ':' || *c == '-')
+            {
+                chars.next();
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn line_starts(source: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    for (i, c) in source.chars().enumerate() {
+        if c == '\n' {
+            starts.push(i + 1);
+        }
+    }
+    starts
+}
+
+fn width(text: &str) -> usize {
+    text.chars().count()
+}
+
+/// The column after writing `text` from column `col`.
+fn advance(col: usize, text: &str) -> usize {
+    match text.rfind('\n') {
+        Some(i) => width(&text[i + 1..]),
+        None => col + width(text),
+    }
+}
+
+fn indent(level: usize) -> String {
+    INDENT.repeat(level)
+}
+
+/// Whether an expression holds a block, `if`, `while` or function, which
+/// keeps the block around it from staying on one line.
+fn has_construct(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Block(_)
+        | ExprKind::If { .. }
+        | ExprKind::While { .. }
+        | ExprKind::Function(_) => true,
+        ExprKind::Unary { right, .. } => has_construct(right),
+        ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
+            has_construct(left) || has_construct(right)
+        }
+        ExprKind::Grouping(inner) | ExprKind::Print(inner) => has_construct(inner),
+        ExprKind::Declare { value, .. } | ExprKind::Assign { value, .. } => has_construct(value),
+        ExprKind::Return(value) => value.as_deref().is_some_and(has_construct),
+        ExprKind::Call { args, .. } => args.iter().any(has_construct),
+        _ => false,
+    }
+}
+
+fn binary_symbol(op: BinaryOp) -> &'static str {
+    match op {
+        BinaryOp::Add => "+",
+        BinaryOp::Sub => "-",
+        BinaryOp::Mul => "*",
+        BinaryOp::Div => "/",
+        BinaryOp::FloorDiv => "//",
+        BinaryOp::Equal => "==",
+        BinaryOp::NotEqual => "!=",
+        BinaryOp::Less => "<",
+        BinaryOp::LessEqual => "<=",
+        BinaryOp::Greater => ">",
+        BinaryOp::GreaterEqual => ">=",
+    }
+}
+
+fn logical_symbol(op: LogicalOp) -> &'static str {
+    match op {
+        LogicalOp::And => "and",
+        LogicalOp::Or => "or",
+    }
+}
+
+struct Formatter {
+    chars: Vec<char>,
+    line_starts: Vec<usize>,
+    lines: Vec<String>,
+    comments: Vec<Comment>,
+    /// The first comment not written yet. Comments are written in order.
+    next: usize,
+}
+
+impl Formatter {
+    // --- Comments and blank lines ---
+
+    fn next_comment(&self) -> Option<&Comment> {
+        self.comments.get(self.next)
+    }
+
+    /// The comment at the end of source line `line`, if it is the next one,
+    /// ready to append (`align` places it later).
+    fn trailing(&mut self, line: usize) -> String {
+        match self.next_comment() {
+            Some(c) if !c.own_line && c.span.start.line == line => {
+                let text = format!("{}{}", TRAILING, c.text);
+                self.next += 1;
+                text
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// Every comment before `pos`, each on its own line.
+    fn comments_before(&mut self, pos: Pos, level: usize) -> String {
+        let mut out = String::new();
+        while let Some(c) = self.next_comment() {
+            if c.span.start >= pos {
+                break;
+            }
+            out.push_str(&format!("{}{}\n", indent(level), c.text));
+            self.next += 1;
+        }
+        out
+    }
+
+    /// Whether a comment sits inside `span`, which keeps it from being
+    /// joined onto one line.
+    fn comment_in(&self, span: Span) -> bool {
+        self.comments[self.next..]
+            .iter()
+            .any(|c| c.span.start > span.start && c.span.start < span.end)
+    }
+
+    /// Whether the source has a blank line strictly between two lines.
+    fn blank_between(&self, after: usize, before: usize) -> bool {
+        (after + 1..before).any(|line| {
+            self.lines
+                .get(line - 1)
+                .is_some_and(|text| text.trim().is_empty())
+        })
+    }
+
+    fn text(&self, span: Span) -> String {
+        let offset = |pos: Pos| self.line_starts[pos.line - 1] + pos.column - 1;
+        self.chars[offset(span.start)..offset(span.end)]
+            .iter()
+            .collect()
+    }
+
+    // --- Items ---
+
+    /// The items of a block (or the file, when `end` is `None`), one per
+    /// line at `level`, with their comments and blank lines.
+    fn items(&mut self, items: &[Expr], level: usize, end: Option<Pos>) -> String {
+        let mut out = String::new();
+        let mut last_line: Option<usize> = None;
+        let mut after_function = false;
+
+        // Separates two elements: a blank line if the source had one, or
+        // always around a function.
+        let gap = |out: &mut String, this: &Self, last: Option<usize>, next: usize, force: bool| {
+            if let Some(last) = last
+                && (force || this.blank_between(last, next))
+            {
+                out.push('\n');
+            }
+        };
+
+        for item in items {
+            let is_function = matches!(item.kind, ExprKind::Function(_));
+            let mut force = is_function || after_function;
+            while let Some(c) = self.next_comment() {
+                if c.span.start >= item.span.start {
+                    break;
+                }
+                let (line, text) = (c.span.start.line, c.text.clone());
+                gap(&mut out, self, last_line, line, force);
+                force = false;
+                out.push_str(&format!("{}{}\n", indent(level), text));
+                last_line = Some(line);
+                self.next += 1;
+            }
+            gap(&mut out, self, last_line, item.span.start.line, force);
+            let text = self.expr(item, level, level * INDENT.len());
+            let trailing = self.trailing(item.span.end.line);
+            out.push_str(&format!("{}{}{}\n", indent(level), text, trailing));
+            last_line = Some(item.span.end.line);
+            after_function = is_function;
+        }
+
+        // Comments after the last item, up to the end of the block.
+        while let Some(c) = self.next_comment() {
+            if end.is_some_and(|end| c.span.start >= end) {
+                break;
+            }
+            let (line, text) = (c.span.start.line, c.text.clone());
+            gap(&mut out, self, last_line, line, after_function);
+            after_function = false;
+            out.push_str(&format!("{}{}\n", indent(level), text));
+            last_line = Some(line);
+            self.next += 1;
+        }
+        out
+    }
+
+    // --- Expressions ---
+
+    /// An expression starting at column `col`, inside a block at `level`.
+    /// Its first line continues the current one; later lines carry their
+    /// own indentation.
+    fn expr(&mut self, expr: &Expr, level: usize, col: usize) -> String {
+        match &expr.kind {
+            ExprKind::Block(_)
+            | ExprKind::If { .. }
+            | ExprKind::While { .. }
+            | ExprKind::Call { .. } => {
+                if let Some(flat) = self.flat(expr)
+                    && col + width(&flat) <= WIDTH
+                {
+                    return flat;
+                }
+                self.expanded(expr, level, col)
+            }
+            ExprKind::Function(function) => self.function(function, expr.span),
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) => self.text(expr.span),
+            ExprKind::Bool(b) => b.to_string(),
+            ExprKind::Nil => "nil".to_string(),
+            ExprKind::Variable(name) => name.clone(),
+            ExprKind::Break => "break".to_string(),
+            ExprKind::Continue => "continue".to_string(),
+            ExprKind::Grouping(inner) => format!("({})", self.expr(inner, level, col + 1)),
+            ExprKind::Unary { op, right } => {
+                let prefix = match op {
+                    UnaryOp::Negate => "-",
+                    UnaryOp::Not => "not ",
+                };
+                format!("{}{}", prefix, self.expr(right, level, col + prefix.len()))
+            }
+            ExprKind::Binary { left, op, right } => {
+                self.infix(left, binary_symbol(*op), right, level, col)
+            }
+            ExprKind::Logical { left, op, right } => {
+                self.infix(left, logical_symbol(*op), right, level, col)
+            }
+            ExprKind::Print(value) => self.prefixed("print ", value, level, col),
+            ExprKind::Declare {
+                name,
+                mutable,
+                value,
+            } => {
+                let keyword = if *mutable { "var" } else { "let" };
+                self.prefixed(&format!("{} {} = ", keyword, name), value, level, col)
+            }
+            ExprKind::Assign { name, value } => {
+                self.prefixed(&format!("{} = ", name), value, level, col)
+            }
+            ExprKind::Return(None) => "return".to_string(),
+            ExprKind::Return(Some(value)) => self.prefixed("return ", value, level, col),
+        }
+    }
+
+    fn prefixed(&mut self, prefix: &str, value: &Expr, level: usize, col: usize) -> String {
+        format!("{}{}", prefix, self.expr(value, level, col + width(prefix)))
+    }
+
+    fn infix(&mut self, left: &Expr, symbol: &str, right: &Expr, level: usize, col: usize) -> String {
+        let left = self.expr(left, level, col);
+        let right_col = advance(col, &left) + symbol.len() + 2;
+        let right = self.expr(right, level, right_col);
+        format!("{} {} {}", left, symbol, right)
+    }
+
+    /// The one-line form of an expression, if it may have one: no comment
+    /// inside and every block in it small enough. Writes no comments.
+    fn flat(&self, expr: &Expr) -> Option<String> {
+        let text = match &expr.kind {
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) => self.text(expr.span),
+            ExprKind::Bool(b) => b.to_string(),
+            ExprKind::Nil => "nil".to_string(),
+            ExprKind::Variable(name) => name.clone(),
+            ExprKind::Break => "break".to_string(),
+            ExprKind::Continue => "continue".to_string(),
+            ExprKind::Grouping(inner) => format!("({})", self.flat(inner)?),
+            ExprKind::Unary { op, right } => match op {
+                UnaryOp::Negate => format!("-{}", self.flat(right)?),
+                UnaryOp::Not => format!("not {}", self.flat(right)?),
+            },
+            ExprKind::Binary { left, op, right } => {
+                format!("{} {} {}", self.flat(left)?, binary_symbol(*op), self.flat(right)?)
+            }
+            ExprKind::Logical { left, op, right } => {
+                format!("{} {} {}", self.flat(left)?, logical_symbol(*op), self.flat(right)?)
+            }
+            ExprKind::Print(value) => format!("print {}", self.flat(value)?),
+            ExprKind::Declare {
+                name,
+                mutable,
+                value,
+            } => {
+                let keyword = if *mutable { "var" } else { "let" };
+                format!("{} {} = {}", keyword, name, self.flat(value)?)
+            }
+            ExprKind::Assign { name, value } => format!("{} = {}", name, self.flat(value)?),
+            ExprKind::Return(None) => "return".to_string(),
+            ExprKind::Return(Some(value)) => format!("return {}", self.flat(value)?),
+            ExprKind::Function(_) => return None,
+            ExprKind::Call { name, args } => {
+                if self.comment_in(expr.span) {
+                    return None;
+                }
+                let args: Option<Vec<String>> = args.iter().map(|arg| self.flat(arg)).collect();
+                format!("{}({})", name, args?.join(", "))
+            }
+            ExprKind::Block(items) => {
+                if self.comment_in(expr.span) {
+                    return None;
+                }
+                match items.as_slice() {
+                    [] => "{}".to_string(),
+                    [item] if !has_construct(item) => format!("{{ {} }}", self.flat(item)?),
+                    _ => return None,
+                }
+            }
+            ExprKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                if self.comment_in(expr.span) {
+                    return None;
+                }
+                let mut text = format!("if {} {}", self.flat(condition)?, self.flat(then_branch)?);
+                if let Some(else_branch) = else_branch {
+                    text.push_str(&format!(" else {}", self.flat(else_branch)?));
+                }
+                text
+            }
+            ExprKind::While {
+                condition,
+                invariant,
+                body,
+            } => {
+                if self.comment_in(expr.span) {
+                    return None;
+                }
+                let invariant = match invariant {
+                    Some(invariant) => format!(" invariant {}", self.flat(invariant)?),
+                    None => String::new(),
+                };
+                format!("while {}{} {}", self.flat(condition)?, invariant, self.flat(body)?)
+            }
+        };
+        Some(text)
+    }
+
+    /// The several-line form of a block, `if`, `while` or call.
+    fn expanded(&mut self, expr: &Expr, level: usize, col: usize) -> String {
+        match &expr.kind {
+            ExprKind::Block(_) => self.block(expr, level),
+            ExprKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                let condition = self.expr(condition, level, col + 3);
+                let mut text = format!("if {} {}", condition, self.block(then_branch, level));
+                if let Some(else_branch) = else_branch {
+                    text.push_str(" else ");
+                    let col = advance(col, &text);
+                    // Every branch of a chain takes several lines.
+                    let branch = match else_branch.kind {
+                        ExprKind::If { .. } => self.expanded(else_branch, level, col),
+                        _ => self.block(else_branch, level),
+                    };
+                    text.push_str(&branch);
+                }
+                text
+            }
+            ExprKind::While {
+                condition,
+                invariant,
+                body,
+            } => {
+                let mut text = format!("while {}", self.expr(condition, level, col + 6));
+                if let Some(invariant) = invariant {
+                    let col = advance(col, &text) + " invariant ".len();
+                    text.push_str(&format!(" invariant {}", self.expr(invariant, level, col)));
+                }
+                text.push_str(&format!(" {}", self.block(body, level)));
+                text
+            }
+            ExprKind::Call { name, args } => {
+                let elements: Vec<(&Expr, Span)> = args.iter().map(|arg| (arg, arg.span)).collect();
+                let close = expr.span.end;
+                format!("{}({}", name, self.list(&elements, level, close, |f, arg, level| {
+                    f.expr(arg, level, level * INDENT.len())
+                }))
+            }
+            _ => unreachable!("only blocks, if, while and calls expand"),
+        }
+    }
+
+    /// A block over several lines: `{`, its items one level in, `}`.
+    fn block(&mut self, block: &Expr, level: usize) -> String {
+        let ExprKind::Block(items) = &block.kind else {
+            unreachable!("branches and bodies are blocks");
+        };
+        if items.is_empty() && !self.comment_in(block.span) {
+            return "{}".to_string();
+        }
+        let mut text = format!("{{{}\n", self.trailing(block.span.start.line));
+        text.push_str(&self.items(items, level + 1, Some(block.span.end)));
+        text.push_str(&format!("{}}}", indent(level)));
+        text
+    }
+
+    /// The elements of a split list, one per line with a trailing comma,
+    /// then the closing `)`. The caller writes the opening `(`.
+    fn list<T>(
+        &mut self,
+        elements: &[(T, Span)],
+        level: usize,
+        close: Pos,
+        mut write: impl FnMut(&mut Self, &T, usize) -> String,
+    ) -> String {
+        let inner = level + 1;
+        let mut text = String::from("\n");
+        for (i, (element, span)) in elements.iter().enumerate() {
+            text.push_str(&self.comments_before(span.start, inner));
+            let written = write(self, element, inner);
+            text.push_str(&format!("{}{},", indent(inner), written));
+            // A comment on this line belongs to the last thing on it: the
+            // next element, or what closes the list (`)`, or a body's `{`).
+            let next_line = elements
+                .get(i + 1)
+                .map_or(close.line, |(_, next)| next.start.line);
+            if next_line > span.end.line {
+                text.push_str(&self.trailing(span.end.line));
+            }
+            text.push('\n');
+        }
+        text.push_str(&self.comments_before(close, inner));
+        text.push_str(&format!("{})", indent(level)));
+        text
+    }
+
+    fn function(&mut self, function: &Function, span: Span) -> String {
+        let return_type = match function.return_type {
+            crate::ast::Type::Nil => String::new(),
+            ty => format!(" -> {}", ty.name()),
+        };
+        let params: Vec<String> = function
+            .params
+            .iter()
+            .map(|p| format!("{}: {}", p.name, p.ty.name()))
+            .collect();
+        let header = Span {
+            start: span.start,
+            end: function.body.span.start,
+        };
+        let flat = format!("fn {}({}){}", function.name, params.join(", "), return_type);
+        let signature = if width(&flat) + " {".len() <= WIDTH && !self.comment_in(header) {
+            flat
+        } else {
+            let elements: Vec<(String, Span)> = function
+                .params
+                .iter()
+                .zip(params)
+                .map(|(param, text)| (text, param.span))
+                .collect();
+            let list = self.list(&elements, 0, function.body.span.start, |_, text, _| text.clone());
+            format!("fn {}({}{}", function.name, list, return_type)
+        };
+        // Function bodies always take several lines, unless empty.
+        format!("{} {}", signature, self.block(&function.body, 0))
+    }
+}

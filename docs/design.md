@@ -502,16 +502,28 @@ stop at the first one; type errors are all reported at once (D17).
 **`aura fmt`, with no style options.**
 
 - 2-space indentation, spaces around binary operators, `{` on the same line
-  (a `{` on the next line is moved up), `} else {` on one line.
-- At most one blank line in a row, and always one between functions.
+  (a function body's `{` on the next line is moved up; the grammar only
+  allows it there), `} else {` on one line.
+- A block with a single simple item (no block, `if` or `while` inside)
+  stays on one line if it fits: `if x < lo { return lo }`. Blocks with
+  several items, and function bodies, take several lines; an empty one is
+  `{}`.
+- At most one blank line in a row, none at the start or end of a block, and
+  always one around each function.
 - Comments are kept, both on their own line and at the end of a line.
+  Trailing comments on consecutive lines line up, two spaces after the
+  longest line's code.
 - A signature or a call stays on one line if it fits in 100 characters;
-  otherwise one element per line with a trailing comma.
-- Numbers, strings and parentheses stay as written.
+  otherwise one element per line with a trailing comma. A list with a
+  comment inside is always split, so the comment keeps its place.
+- Numbers, strings and parentheses stay as written. `-> Nil` is dropped,
+  since it is the default.
 - `--check` changes nothing and fails if the file isn't formatted. It is
   for CI, not a style option.
 - Formatting twice gives the same result as formatting once, and the
-  formatted program is the same program: two tests guard this.
+  formatted program is the same program: tests guard this, and `aura fmt`
+  itself re-parses its output and refuses to write a file whose program or
+  comments would change.
 - A file with a syntax error is left untouched and the error is reported.
 
 **The Agent Skill** lives in `skills/aura/SKILL.md` in the repository: the

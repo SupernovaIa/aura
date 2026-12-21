@@ -169,7 +169,14 @@ impl Parser {
             }
             self.expect(&Token::Colon, "Expected ':' and a type after the parameter name")?;
             let ty = self.type_name()?;
-            params.push(Param { name: param, ty });
+            params.push(Param {
+                name: param,
+                ty,
+                span: Span {
+                    start: span.start,
+                    end: self.prev_end,
+                },
+            });
             self.skip_newlines();
             if self.check(&Token::Comma) {
                 self.advance();

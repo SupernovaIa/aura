@@ -1,11 +1,11 @@
 //! Diagnostics (D18): every error carries a stable code, a span and an
 //! optional hint, and prints either for people or as JSON for agents.
 
-use std::fmt::Write;
+use std::fmt::{self, Write};
 
 /// A position in the source. Both line and column count from 1; a column
 /// counts characters, not bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Pos {
     pub line: usize,
     pub column: usize,
@@ -19,10 +19,22 @@ impl Default for Pos {
 
 /// Where something is in the source: `end` is the position just past its
 /// last character.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub struct Span {
     pub start: Pos,
     pub end: Pos,
+}
+
+/// Compact, and easy to strip when comparing two ASTs whatever their
+/// layout (the formatter does): `@1:9-1:16`.
+impl fmt::Debug for Span {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "@{}:{}-{}:{}",
+            self.start.line, self.start.column, self.end.line, self.end.column
+        )
+    }
 }
 
 impl Span {

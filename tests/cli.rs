@@ -97,3 +97,41 @@ fn misuse_exits_2() {
     assert_eq!(help.status.code(), Some(0));
     assert!(text(&help.stdout).contains("aura check"));
 }
+
+#[test]
+fn fmt_rewrites_files_in_place() {
+    let a = program("fmt_a.aura", "let x=1\n");
+    let b = program("fmt_b.aura", "print  2\n");
+    let out = aura(&["fmt", a.to_str().unwrap(), b.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "let x = 1\n");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "print 2\n");
+    assert_eq!(text(&out.stderr), "");
+}
+
+#[test]
+fn fmt_check_reports_without_touching() {
+    let messy = program("fmt_check.aura", "let x=1\n");
+    let out = aura(&["fmt", "--check", messy.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("is not formatted"));
+    assert_eq!(std::fs::read_to_string(&messy).unwrap(), "let x=1\n");
+
+    let clean = program("fmt_clean.aura", "let x = 1\n");
+    assert_eq!(aura(&["fmt", "--check", clean.to_str().unwrap()]).status.code(), Some(0));
+}
+
+#[test]
+fn fmt_leaves_a_broken_file_alone() {
+    let broken = program("fmt_broken.aura", "let x=)\n");
+    let out = aura(&["fmt", broken.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).starts_with("error[E104]"), "{}", text(&out.stderr));
+    assert_eq!(std::fs::read_to_string(&broken).unwrap(), "let x=)\n");
+}
+
+#[test]
+fn fmt_misuse_exits_2() {
+    assert_eq!(aura(&["fmt"]).status.code(), Some(2));
+    assert_eq!(aura(&["fmt", "--width", "x.aura"]).status.code(), Some(2));
+}

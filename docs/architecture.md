@@ -35,6 +35,7 @@ source text
 | `src/parser.rs`       | Recursive-descent parser: tokens → AST. Encodes operator precedence. |
 | `src/checker.rs`      | Static type checker (D17): infers the type of every expression and collects all type errors before anything runs. |
 | `src/diagnostic.rs`   | Positions and spans, the error codes, and how errors print: for people (Rust style) or as JSON. |
+| `src/fmt.rs`          | `aura fmt`: prints the AST back out in the one layout, putting the comments back in place. |
 | `src/interpreter.rs`  | Walks the AST and evaluates it. Owns the variable environment and the `Value` type. |
 | `src/main.rs`         | CLI entry point: file runner and REPL.                    |
 | `src/tests.rs`        | End-to-end tests: Aura source in, printed output or error out (`cargo test`). |
@@ -87,6 +88,22 @@ fails halfway at runtime.
 
 The interpreter keeps its own runtime type checks: it is the reference
 implementation, and a mismatch between the two would show up in its tests.
+
+### The formatter
+
+`aura fmt` lexes with `tokenize_with_comments`, which keeps the comments
+the parser never sees, parses, and prints the AST back out. Literals are
+copied from the source by their span, so `1e3` and `"\t"` stay as written.
+Each block, `if`, `while` and call first tries its one-line form and falls
+back to several lines when it doesn't fit in 100 columns or holds a comment.
+Comments are written in source order: those before an item go above it, the
+one at the end of its line after it, and any left at the end of a block
+before its `}`. Nothing is dropped.
+
+Before returning, it parses its own output and compares it with the
+original: the AST without positions (spans print as `@line:col-line:col`
+precisely so they are easy to strip) and the list of comments. If either
+differs, the file is left untouched and the error says it is a bug.
 
 ### Call depth
 

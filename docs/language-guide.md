@@ -9,6 +9,7 @@ Ruby: no semicolons, newlines separate statements, and `#` starts a comment.
 aura run program.aura          # check, then run
 aura check program.aura        # check only, never runs
 aura check --json program.aura # errors as JSON, for tools and agents
+aura fmt program.aura          # format in place (--check only reports)
 aura                           # start the REPL
 ```
 

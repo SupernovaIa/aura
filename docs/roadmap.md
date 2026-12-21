@@ -80,9 +80,10 @@ Part 1 — diagnostics and commands:
 
 Part 2 — the formatter:
 
-- [ ] `aura fmt` and `aura fmt --check`, with no style options
-- [ ] Comments kept; signatures and calls wrapped past 100 characters
-- [ ] Tests: formatting is idempotent and keeps the program the same
+- [x] `aura fmt` and `aura fmt --check`, with no style options
+- [x] Comments kept; signatures and calls wrapped past 100 characters
+- [x] Tests: formatting is idempotent and keeps the program the same
+- [x] The examples are formatted, and a test keeps them so
 
 Part 3 — the skill and program tests:
 

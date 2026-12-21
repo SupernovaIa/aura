@@ -20,6 +20,9 @@ cargo run -- run examples/hello.aura
 # Check a file without running it (add --json for machine-readable errors)
 cargo run -- check examples/hello.aura
 
+# Format files in place (--check only reports)
+cargo run -- fmt examples/*.aura
+
 # Open the interactive REPL
 cargo run
 ```

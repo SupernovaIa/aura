@@ -4,10 +4,12 @@
 //!   aura                       open the interactive REPL
 //!   aura run [--json] FILE     check a file, then run it
 //!   aura check [--json] FILE   check a file without running it
+//!   aura fmt [--check] FILE... format files in place, or only report
 
 mod ast;
 mod checker;
 mod diagnostic;
+mod fmt;
 mod interpreter;
 mod lexer;
 mod parser;
@@ -35,6 +37,8 @@ Usage:
   aura                       open the REPL
   aura run [--json] FILE     check a file, then run it
   aura check [--json] FILE   check a file without running it
+  aura fmt FILE...           format files in place
+  aura fmt --check FILE...   only report the files that aren't formatted
   aura help                  show this message
 
 Errors go to standard error; with --json, as one JSON document.";
@@ -59,6 +63,7 @@ fn cli(args: &[String]) -> ExitCode {
     };
     match command.as_str() {
         "run" | "check" => {}
+        "fmt" => return format_files(&args[1..]),
         "help" | "--help" | "-h" => {
             println!("{}", USAGE);
             return ExitCode::SUCCESS;
@@ -109,6 +114,63 @@ fn cli(args: &[String]) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(PROGRAM_ERRORS)
+    }
+}
+
+/// `aura fmt`: formats each file in place, or with `--check` only reports
+/// the ones that aren't formatted. A file with a syntax error is left as it
+/// is and its error reported.
+fn format_files(args: &[String]) -> ExitCode {
+    let mut check = false;
+    let mut files = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--check" => check = true,
+            flag if flag.starts_with('-') => {
+                return usage_error(&format!("Unknown flag '{}'", flag));
+            }
+            path => files.push(path),
+        }
+    }
+    if files.is_empty() {
+        return usage_error("`aura fmt` needs at least one file");
+    }
+
+    let mut failed = false;
+    for path in files {
+        let source = match std::fs::read_to_string(path) {
+            Ok(source) => source,
+            Err(e) => return usage_error(&format!("Could not read '{}': {}", path, e)),
+        };
+        match fmt::format(&source) {
+            Ok(formatted) if formatted == source => {}
+            Ok(_) if check => {
+                eprintln!("{} is not formatted (run `aura fmt {}`)", path, path);
+                failed = true;
+            }
+            Ok(formatted) => {
+                if let Err(e) = std::fs::write(path, formatted) {
+                    eprintln!("error: Could not write '{}': {}", path, e);
+                    failed = true;
+                }
+            }
+            Err(fmt::FormatError::Syntax(diagnostic)) => {
+                eprint!("{}", diagnostic::render(&[diagnostic], path, &source));
+                failed = true;
+            }
+            Err(fmt::FormatError::Internal(message)) => {
+                eprintln!(
+                    "error: {} left untouched: {} (this is a bug in Aura)",
+                    path, message
+                );
+                failed = true;
+            }
+        }
+    }
+    if failed {
+        ExitCode::from(PROGRAM_ERRORS)
+    } else {
+        ExitCode::SUCCESS
     }
 }
 

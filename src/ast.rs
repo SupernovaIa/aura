@@ -111,6 +111,7 @@ pub struct Function {
 pub struct Param {
     pub name: String,
     pub ty: Type,
+    pub span: Span,
 }
 
 /// The types a signature can name (D16).

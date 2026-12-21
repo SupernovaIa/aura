@@ -57,6 +57,15 @@ pub enum Token {
     Eof,
 }
 
+/// A `#` comment, kept by the lexer for the formatter (D18). `own_line` is
+/// true when nothing but whitespace comes before it on its line.
+#[derive(Debug, Clone)]
+pub struct Comment {
+    pub text: String,
+    pub span: Span,
+    pub own_line: bool,
+}
+
 /// A token and where it is in the source.
 #[derive(Debug, Clone)]
 pub struct Spanned {
