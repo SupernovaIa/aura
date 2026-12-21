@@ -435,8 +435,7 @@ nested calls.
 
 **The REPL** checks each input against what earlier inputs declared.
 
-Type errors carry no line numbers yet; they come with the agent toolkit
-(milestone 5).
+Since D18, every type error carries its line and column.
 
 *Why:*
 
@@ -476,10 +475,14 @@ error[E203]: Cannot add Int and String
   |         ^^^^^^^
 ```
 
-**`--json`.** One JSON document on standard output with the list of
-diagnostics. Each one has a code, severity, message, help, file, start, end
-and stage. Severity is always `error` for now; warnings (an unused variable,
-say) come later. The JSON is written by hand: Aura keeps no dependencies.
+**`--json`.** One JSON document with the list of diagnostics, on standard
+error like every diagnostic: standard output only ever carries the
+program's own output, so `aura run --json` keeps the two apart. Each
+diagnostic has a code, severity, message, help, file, start, end (the
+position just past the last character) and stage. Severity is always
+`error` for now; warnings (an unused variable, say) come later. With no
+errors the list is empty. The JSON is written by hand: Aura keeps no
+dependencies.
 
 **Commands.**
 

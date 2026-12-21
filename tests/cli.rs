@@ -1,0 +1,99 @@
+//! The `aura` command line (D18): commands, `--json` and exit codes.
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+fn aura(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_aura"))
+        .args(args)
+        .output()
+        .expect("could not run aura")
+}
+
+/// Write a program to a fresh file and return its path.
+fn program(name: &str, source: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("aura-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, source).unwrap();
+    path
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[test]
+fn run_prints_the_programs_output_and_exits_0() {
+    let path = program("hello.aura", "print \"hi\"\n");
+    let out = aura(&["run", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(text(&out.stdout), "hi\n");
+    assert_eq!(text(&out.stderr), "");
+}
+
+#[test]
+fn check_never_runs_the_program() {
+    let path = program("quiet.aura", "print \"hi\"\n");
+    let out = aura(&["check", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(text(&out.stdout), "");
+}
+
+#[test]
+fn program_errors_exit_1_on_standard_error() {
+    let path = program("bad.aura", "let x = 1 + \"a\"\n");
+    let out = aura(&["check", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = text(&out.stderr);
+    assert!(stderr.starts_with("error[E203]: Cannot add Int and String\n"), "{}", stderr);
+    assert!(stderr.contains("bad.aura:1:9"), "{}", stderr);
+    assert_eq!(text(&out.stdout), "");
+}
+
+#[test]
+fn runtime_errors_exit_1_after_the_output_so_far() {
+    let path = program("runtime.aura", "print 1\nprint 1 // 0\n");
+    let out = aura(&["run", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(text(&out.stdout), "1\n");
+    assert!(text(&out.stderr).starts_with("error[E302]: Division by zero"));
+}
+
+#[test]
+fn json_goes_to_standard_error_and_keeps_output_apart() {
+    let path = program("json.aura", "print 2\nprint 1 // 0\n");
+    let out = aura(&["run", "--json", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(text(&out.stdout), "2\n");
+    let stderr = text(&out.stderr);
+    assert!(stderr.starts_with("{\"diagnostics\":[{\"code\":\"E302\""), "{}", stderr);
+    assert!(stderr.contains("\"stage\":\"runtime\""), "{}", stderr);
+}
+
+#[test]
+fn json_with_no_errors_is_an_empty_list() {
+    let path = program("fine.aura", "let x = 1\n");
+    let out = aura(&["check", "--json", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(text(&out.stderr), "{\"diagnostics\":[]}\n");
+}
+
+#[test]
+fn a_bare_file_suggests_aura_run() {
+    let path = program("bare.aura", "print 1\n");
+    let out = aura(&[path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(text(&out.stderr).contains("use `aura run"), "{}", text(&out.stderr));
+}
+
+#[test]
+fn misuse_exits_2() {
+    assert_eq!(aura(&["run"]).status.code(), Some(2));
+    assert_eq!(aura(&["check", "--verbose", "x.aura"]).status.code(), Some(2));
+    assert_eq!(aura(&["run", "does-not-exist.aura"]).status.code(), Some(2));
+    assert_eq!(aura(&["frobnicate"]).status.code(), Some(2));
+    let help = aura(&["help"]);
+    assert_eq!(help.status.code(), Some(0));
+    assert!(text(&help.stdout).contains("aura check"));
+}

@@ -15,15 +15,23 @@
 //!   factor     *  /  //
 //!   unary      -
 //!   primary    literals, variables, calls, groupings, blocks, if, while
+//!
+//! Every node gets the span from its first token to its last (D18). The
+//! parser stops at the first syntax error.
 
 use std::rc::Rc;
 
-use crate::ast::{BinaryOp, Expr, Function, LogicalOp, Param, Type, UnaryOp};
-use crate::token::Token;
+use crate::ast::{BinaryOp, Expr, ExprKind, Function, LogicalOp, Param, Type, UnaryOp};
+use crate::diagnostic::{Code, Diagnostic, Pos, Span};
+use crate::token::{Spanned, Token};
+
+type Parsed<T> = Result<T, Diagnostic>;
 
 pub struct Parser {
-    tokens: Vec<Token>,
+    tokens: Vec<Spanned>,
     pos: usize,
+    /// Where the last consumed token ends: the end of the node being built.
+    prev_end: Pos,
     /// How many loops enclose the current position, to reject a stray
     /// `break` or `continue` before running anything.
     loop_depth: usize,
@@ -34,26 +42,30 @@ pub struct Parser {
 }
 
 impl Parser {
-    pub fn new(tokens: Vec<Token>) -> Self {
+    pub fn new(tokens: Vec<Spanned>) -> Self {
         Parser {
             tokens,
             pos: 0,
+            prev_end: Pos::default(),
             loop_depth: 0,
             block_depth: 0,
             in_function: false,
         }
     }
 
-    pub fn parse(&mut self) -> Result<Vec<Expr>, String> {
+    pub fn parse(&mut self) -> Parsed<Vec<Expr>> {
         let items = self.items()?;
         if !self.is_at_end() {
-            return Err(format!("Unexpected token: {:?}", self.peek()));
+            return Err(self.error(
+                Code::E104,
+                format!("Unexpected {}", self.peek().describe()),
+            ));
         }
         Ok(items)
     }
 
     /// Items up to the end of input or a closing `}` (not consumed).
-    fn items(&mut self) -> Result<Vec<Expr>, String> {
+    fn items(&mut self) -> Parsed<Vec<Expr>> {
         let mut items = Vec::new();
         self.skip_newlines();
         while !self.is_at_end() && !self.check(&Token::RBrace) {
@@ -64,58 +76,55 @@ impl Parser {
         Ok(items)
     }
 
-    fn item(&mut self) -> Result<Expr, String> {
+    fn item(&mut self) -> Parsed<Expr> {
+        let start = self.start();
         match self.peek().clone() {
             Token::Print => {
                 self.advance();
                 let value = self.expression()?;
-                Ok(Expr::Print(Box::new(value)))
+                Ok(self.node(ExprKind::Print(Box::new(value)), start))
             }
             Token::Let | Token::Var => {
                 let mutable = self.check(&Token::Var);
                 self.advance();
-                let name = match self.peek().clone() {
-                    Token::Ident(name) => name,
-                    other => {
-                        return Err(format!(
-                            "Expected a name after `{}`, found {:?}",
-                            if mutable { "var" } else { "let" },
-                            other
-                        ));
-                    }
-                };
-                self.advance();
+                let keyword = if mutable { "var" } else { "let" };
+                let (name, _) = self.ident(&format!("Expected a name after `{}`", keyword))?;
                 self.expect(&Token::Assign, "Expected '=' after the name")?;
                 let value = self.expression()?;
-                Ok(Expr::Declare {
+                let kind = ExprKind::Declare {
                     name,
                     mutable,
                     value: Box::new(value),
-                })
+                };
+                Ok(self.node(kind, start))
             }
             Token::Ident(name) if self.peek_at(1) == &Token::Assign => {
                 self.advance(); // ident
                 self.advance(); // '='
                 let value = self.expression()?;
-                Ok(Expr::Assign {
+                let kind = ExprKind::Assign {
                     name,
                     value: Box::new(value),
-                })
+                };
+                Ok(self.node(kind, start))
             }
             Token::Break | Token::Continue => {
                 let is_break = self.check(&Token::Break);
                 if self.loop_depth == 0 {
-                    return Err(format!(
-                        "`{}` outside a loop",
-                        if is_break { "break" } else { "continue" }
-                    ));
+                    let keyword = if is_break { "break" } else { "continue" };
+                    return Err(self.error(Code::E107, format!("`{}` outside a loop", keyword)));
                 }
                 self.advance();
-                Ok(if is_break { Expr::Break } else { Expr::Continue })
+                let kind = if is_break {
+                    ExprKind::Break
+                } else {
+                    ExprKind::Continue
+                };
+                Ok(self.node(kind, start))
             }
             Token::Return => {
                 if !self.in_function {
-                    return Err("`return` outside a function".to_string());
+                    return Err(self.error(Code::E108, "`return` outside a function"));
                 }
                 self.advance();
                 let value = if self.at_terminator() {
@@ -123,16 +132,18 @@ impl Parser {
                 } else {
                     Some(Box::new(self.expression()?))
                 };
-                Ok(Expr::Return(value))
+                Ok(self.node(ExprKind::Return(value), start))
             }
             Token::Fn => {
                 if self.block_depth > 0 {
-                    return Err(
-                        "Functions are declared at the top level, not inside a block or function"
-                            .to_string(),
-                    );
+                    return Err(self
+                        .error(
+                            Code::E109,
+                            "Functions are declared at the top level, not inside a block or function",
+                        )
+                        .with_help("move it out, to the top level of the file"));
                 }
-                self.function()
+                self.function(start)
             }
             _ => self.expression(),
         }
@@ -140,19 +151,20 @@ impl Parser {
 
     /// `fn name(a: T, b: T) -> T { body }`; `-> T` is optional (then `Nil`).
     /// Newlines are allowed inside the parameter list and before the body.
-    fn function(&mut self) -> Result<Expr, String> {
+    fn function(&mut self, start: Pos) -> Parsed<Expr> {
         self.advance(); // 'fn'
-        let name = self.ident("Expected a function name after `fn`")?;
+        let (name, name_span) = self.ident("Expected a function name after `fn`")?;
         self.expect(&Token::LParen, "Expected '(' after the function name")?;
 
         let mut params: Vec<Param> = Vec::new();
         self.skip_newlines();
         while !self.check(&Token::RParen) {
-            let param = self.ident("Expected a parameter name")?;
+            let (param, span) = self.ident("Expected a parameter name")?;
             if params.iter().any(|p| p.name == param) {
-                return Err(format!(
-                    "Parameter '{}' appears twice in function '{}'",
-                    param, name
+                return Err(Diagnostic::new(
+                    Code::E110,
+                    span,
+                    format!("Parameter '{}' appears twice in function '{}'", param, name),
                 ));
             }
             self.expect(&Token::Colon, "Expected ':' and a type after the parameter name")?;
@@ -163,10 +175,7 @@ impl Parser {
                 self.advance();
                 self.skip_newlines();
             } else if !self.check(&Token::RParen) {
-                return Err(format!(
-                    "Expected ',' or ')' in the parameters, found {:?}",
-                    self.peek()
-                ));
+                return Err(self.expected("Expected ',' or ')' in the parameters"));
             }
         }
         self.advance(); // ')'
@@ -184,26 +193,26 @@ impl Parser {
         let body = self.block();
         self.in_function = was_in_function;
 
-        Ok(Expr::Function(Rc::new(Function {
+        let function = Function {
             name,
+            name_span,
             params,
             return_type,
             body: body?,
-        })))
+        };
+        Ok(self.node(ExprKind::Function(Rc::new(function)), start))
     }
 
-    fn type_name(&mut self) -> Result<Type, String> {
-        let name = self.ident("Expected a type")?;
+    fn type_name(&mut self) -> Parsed<Type> {
+        let (name, span) = self.ident("Expected a type")?;
         Type::from_name(&name).ok_or_else(|| {
-            format!(
-                "Unknown type '{}' (types are Int, Float, Bool, String and Nil)",
-                name
-            )
+            Diagnostic::new(Code::E111, span, format!("Unknown type '{}'", name))
+                .with_help("the types are Int, Float, Bool, String and Nil")
         })
     }
 
     /// `( expr, expr, ... )`, with newlines allowed inside.
-    fn arguments(&mut self) -> Result<Vec<Expr>, String> {
+    fn arguments(&mut self) -> Parsed<Vec<Expr>> {
         self.expect(&Token::LParen, "Expected '('")?;
         let mut args = Vec::new();
         self.skip_newlines();
@@ -214,63 +223,54 @@ impl Parser {
                 self.advance();
                 self.skip_newlines();
             } else if !self.check(&Token::RParen) {
-                return Err(format!(
-                    "Expected ',' or ')' in the arguments, found {:?}",
-                    self.peek()
-                ));
+                return Err(self.expected("Expected ',' or ')' in the arguments"));
             }
         }
         self.advance(); // ')'
         Ok(args)
     }
 
-    fn expression(&mut self) -> Result<Expr, String> {
+    fn expression(&mut self) -> Parsed<Expr> {
         self.or()
     }
 
-    fn or(&mut self) -> Result<Expr, String> {
+    fn or(&mut self) -> Parsed<Expr> {
         let mut expr = self.and()?;
         while self.check(&Token::Or) {
             self.advance();
             let right = self.and()?;
-            expr = Expr::Logical {
-                left: Box::new(expr),
-                op: LogicalOp::Or,
-                right: Box::new(right),
-            };
+            expr = Self::logical(expr, LogicalOp::Or, right);
         }
         Ok(expr)
     }
 
-    fn and(&mut self) -> Result<Expr, String> {
+    fn and(&mut self) -> Parsed<Expr> {
         let mut expr = self.not()?;
         while self.check(&Token::And) {
             self.advance();
             let right = self.not()?;
-            expr = Expr::Logical {
-                left: Box::new(expr),
-                op: LogicalOp::And,
-                right: Box::new(right),
-            };
+            expr = Self::logical(expr, LogicalOp::And, right);
         }
         Ok(expr)
     }
 
     /// `not` binds looser than comparisons, as in Python:
     /// `not a == b` means `not (a == b)`.
-    fn not(&mut self) -> Result<Expr, String> {
+    fn not(&mut self) -> Parsed<Expr> {
         if self.check(&Token::Not) {
+            let start = self.start();
             self.advance();
             let right = self.not()?;
-            return Ok(Expr::Unary {
+            let kind = ExprKind::Unary {
                 op: UnaryOp::Not,
                 right: Box::new(right),
-            });
+            };
+            return Ok(self.node(kind, start));
         }
         self.equality()
     }
 
-    fn equality(&mut self) -> Result<Expr, String> {
+    fn equality(&mut self) -> Parsed<Expr> {
         let mut expr = self.comparison()?;
         loop {
             let op = match self.peek() {
@@ -285,7 +285,7 @@ impl Parser {
         Ok(expr)
     }
 
-    fn comparison(&mut self) -> Result<Expr, String> {
+    fn comparison(&mut self) -> Parsed<Expr> {
         let mut expr = self.term()?;
         loop {
             let op = match self.peek() {
@@ -302,7 +302,7 @@ impl Parser {
         Ok(expr)
     }
 
-    fn term(&mut self) -> Result<Expr, String> {
+    fn term(&mut self) -> Parsed<Expr> {
         let mut expr = self.factor()?;
         loop {
             let op = match self.peek() {
@@ -317,7 +317,7 @@ impl Parser {
         Ok(expr)
     }
 
-    fn factor(&mut self) -> Result<Expr, String> {
+    fn factor(&mut self) -> Parsed<Expr> {
         let mut expr = self.unary()?;
         loop {
             let op = match self.peek() {
@@ -333,66 +333,76 @@ impl Parser {
         Ok(expr)
     }
 
-    fn unary(&mut self) -> Result<Expr, String> {
+    fn unary(&mut self) -> Parsed<Expr> {
         if self.check(&Token::Minus) {
+            let start = self.start();
             self.advance();
             let right = self.unary()?;
-            return Ok(Expr::Unary {
+            let kind = ExprKind::Unary {
                 op: UnaryOp::Negate,
                 right: Box::new(right),
-            });
+            };
+            return Ok(self.node(kind, start));
         }
         self.primary()
     }
 
-    fn primary(&mut self) -> Result<Expr, String> {
-        let expr = match self.peek().clone() {
-            Token::Int(n) => Expr::Int(n),
-            Token::Float(x) => Expr::Float(x),
-            Token::Str(s) => Expr::Str(s),
-            Token::True => Expr::Bool(true),
-            Token::False => Expr::Bool(false),
-            Token::Nil => Expr::Nil,
+    fn primary(&mut self) -> Parsed<Expr> {
+        let start = self.start();
+        let kind = match self.peek().clone() {
+            Token::Int(n) => ExprKind::Int(n),
+            Token::Float(x) => ExprKind::Float(x),
+            Token::Str(s) => ExprKind::Str(s),
+            Token::True => ExprKind::Bool(true),
+            Token::False => ExprKind::Bool(false),
+            Token::Nil => ExprKind::Nil,
             Token::Ident(name) if self.peek_at(1) == &Token::LParen => {
                 self.advance(); // name
                 let args = self.arguments()?;
-                return Ok(Expr::Call { name, args });
+                return Ok(self.node(ExprKind::Call { name, args }, start));
             }
-            Token::Ident(name) => Expr::Variable(name),
+            Token::Ident(name) => ExprKind::Variable(name),
             Token::LParen => {
                 self.advance();
                 let inner = self.expression()?;
                 self.expect(&Token::RParen, "Expected ')' after expression")?;
-                return Ok(Expr::Grouping(Box::new(inner)));
+                return Ok(self.node(ExprKind::Grouping(Box::new(inner)), start));
             }
             Token::LBrace => return self.block(),
             Token::If => return self.if_expr(),
             Token::While => return self.while_expr(),
-            other => return Err(format!("Unexpected token: {:?}", other)),
+            other => {
+                return Err(self.error(
+                    Code::E104,
+                    format!("Expected an expression, found {}", other.describe()),
+                ));
+            }
         };
         self.advance();
-        Ok(expr)
+        Ok(self.node(kind, start))
     }
 
     /// `{ items }`
-    fn block(&mut self) -> Result<Expr, String> {
+    fn block(&mut self) -> Parsed<Expr> {
+        let start = self.start();
         self.expect(&Token::LBrace, "Expected '{'")?;
         self.block_depth += 1;
         let items = self.items();
         self.block_depth -= 1;
         let items = items?;
         self.expect(&Token::RBrace, "Expected '}' to close the block")?;
-        Ok(Expr::Block(items))
+        Ok(self.node(ExprKind::Block(items), start))
     }
 
     /// `if cond { ... } (else if ... | else { ... })?`
     /// `else` may start on the line after the closing `}`.
-    fn if_expr(&mut self) -> Result<Expr, String> {
+    fn if_expr(&mut self) -> Parsed<Expr> {
+        let start = self.start();
         self.advance(); // 'if'
         let condition = self.expression()?;
         let then_branch = self.block()?;
 
-        let before_newlines = self.pos;
+        let (before_newlines, end_before) = (self.pos, self.prev_end);
         self.skip_newlines();
         let else_branch = if self.check(&Token::Else) {
             self.advance();
@@ -405,18 +415,21 @@ impl Parser {
         } else {
             // No `else`: give the newlines back, they end this item.
             self.pos = before_newlines;
+            self.prev_end = end_before;
             None
         };
 
-        Ok(Expr::If {
+        let kind = ExprKind::If {
             condition: Box::new(condition),
             then_branch: Box::new(then_branch),
             else_branch,
-        })
+        };
+        Ok(self.node(kind, start))
     }
 
     /// `while cond (invariant expr)? { ... }`
-    fn while_expr(&mut self) -> Result<Expr, String> {
+    fn while_expr(&mut self) -> Parsed<Expr> {
+        let start = self.start();
         self.advance(); // 'while'
         let condition = self.expression()?;
         let invariant = if self.check(&Token::Invariant) {
@@ -430,30 +443,76 @@ impl Parser {
         let body = self.block();
         self.loop_depth -= 1;
 
-        Ok(Expr::While {
+        let kind = ExprKind::While {
             condition: Box::new(condition),
             invariant,
             body: Box::new(body?),
-        })
+        };
+        Ok(self.node(kind, start))
     }
 
     // --- Helpers ---
 
     fn binary(left: Expr, op: BinaryOp, right: Expr) -> Expr {
-        Expr::Binary {
+        let span = left.span.to(right.span);
+        let kind = ExprKind::Binary {
             left: Box::new(left),
             op,
             right: Box::new(right),
-        }
+        };
+        Expr::new(kind, span)
+    }
+
+    fn logical(left: Expr, op: LogicalOp, right: Expr) -> Expr {
+        let span = left.span.to(right.span);
+        let kind = ExprKind::Logical {
+            left: Box::new(left),
+            op,
+            right: Box::new(right),
+        };
+        Expr::new(kind, span)
+    }
+
+    /// A node from `start` to the end of the last consumed token.
+    fn node(&self, kind: ExprKind, start: Pos) -> Expr {
+        Expr::new(
+            kind,
+            Span {
+                start,
+                end: self.prev_end,
+            },
+        )
+    }
+
+    fn start(&self) -> Pos {
+        self.tokens[self.pos].span.start
+    }
+
+    /// An error at the current token.
+    fn error(&self, code: Code, message: impl Into<String>) -> Diagnostic {
+        Diagnostic::new(code, self.tokens[self.pos].span, message)
+    }
+
+    /// A missing token: "{message}, found {what is there}".
+    fn expected(&self, message: &str) -> Diagnostic {
+        self.error(
+            Code::E105,
+            format!("{}, found {}", message, self.peek().describe()),
+        )
     }
 
     /// An item ends at a newline, at the end of input, or right before the
     /// `}` that closes its block (so `{ a }` works on one line).
-    fn consume_terminator(&mut self) -> Result<(), String> {
+    fn consume_terminator(&mut self) -> Parsed<()> {
         if self.at_terminator() {
             Ok(())
         } else {
-            Err(format!("Expected end of line, found {:?}", self.peek()))
+            Err(self
+                .error(
+                    Code::E106,
+                    format!("Expected end of line, found {}", self.peek().describe()),
+                )
+                .with_help("put each item on its own line"))
         }
     }
 
@@ -461,22 +520,23 @@ impl Parser {
         self.is_at_end() || self.check(&Token::Newline) || self.check(&Token::RBrace)
     }
 
-    fn ident(&mut self, message: &str) -> Result<String, String> {
+    fn ident(&mut self, message: &str) -> Parsed<(String, Span)> {
         match self.peek().clone() {
             Token::Ident(name) => {
+                let span = self.tokens[self.pos].span;
                 self.advance();
-                Ok(name)
+                Ok((name, span))
             }
-            other => Err(format!("{}, found {:?}", message, other)),
+            _ => Err(self.expected(message)),
         }
     }
 
-    fn expect(&mut self, token: &Token, message: &str) -> Result<(), String> {
+    fn expect(&mut self, token: &Token, message: &str) -> Parsed<()> {
         if self.check(token) {
             self.advance();
             Ok(())
         } else {
-            Err(format!("{}, found {:?}", message, self.peek()))
+            Err(self.expected(message))
         }
     }
 
@@ -487,11 +547,13 @@ impl Parser {
     }
 
     fn peek(&self) -> &Token {
-        &self.tokens[self.pos]
+        &self.tokens[self.pos].token
     }
 
     fn peek_at(&self, offset: usize) -> &Token {
-        self.tokens.get(self.pos + offset).unwrap_or(&Token::Eof)
+        self.tokens
+            .get(self.pos + offset)
+            .map_or(&Token::Eof, |t| &t.token)
     }
 
     fn check(&self, token: &Token) -> bool {
@@ -500,6 +562,7 @@ impl Parser {
 
     fn advance(&mut self) {
         if !self.is_at_end() {
+            self.prev_end = self.tokens[self.pos].span.end;
             self.pos += 1;
         }
     }

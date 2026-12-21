@@ -70,12 +70,13 @@ D18. Three parts, one commit each.
 
 Part 1 — diagnostics and commands:
 
-- [ ] Line and column on every token and AST node
-- [ ] Stable error codes (`E1xx` syntax, `E2xx` types, `E3xx` runtime),
-      listed in `docs/errors.md` and checked by a test
-- [ ] Rust-style errors with the source line and a `help:` line
-- [ ] `--json` diagnostics
-- [ ] `aura run`, `aura check`, exit codes `0` / `1` / `2`
+- [x] Line and column on every token and AST node
+- [x] Stable error codes (`E1xx` syntax, `E2xx` types, `E3xx` runtime),
+      listed in [errors.md](errors.md); tests check every code is listed
+      and every example gives its code
+- [x] Rust-style errors with the source line and a `help:` line
+- [x] `--json` diagnostics
+- [x] `aura run`, `aura check`, exit codes `0` / `1` / `2`
 
 Part 2 — the formatter:
 

@@ -1,0 +1,359 @@
+# Errors
+
+Every error Aura reports has a stable code (D18): a code never changes
+meaning and is never reused. `E1xx` are syntax errors, `E2xx` type errors
+(found before anything runs), `E3xx` runtime errors. `E4xx` is kept for
+contracts.
+
+Each entry has an example that produces the error and how to fix it. A test
+runs every example and checks that it gives its code, so this page can't
+drift from the language.
+
+## E101 — Unexpected character
+
+A character that isn't part of Aura's syntax.
+
+```aura
+let price = 10 $
+```
+
+Remove it. Aura has no `$`, `%`, `&`, `[` or `;`.
+
+## E102 — `!` used for negation
+
+Negation is the word `not` (D15); `!` only appears in `!=`.
+
+```aura
+let ready = true
+print !ready
+```
+
+Write `not ready`.
+
+## E103 — Unterminated string
+
+A string opened with `"` that never closes.
+
+```aura
+print "hello
+```
+
+Close it with `"`. A string can't span lines; use `\n` for a line break.
+
+## E104 — Unexpected token
+
+The parser expected an expression (a value, a name, a call, `if`, `while`, a
+block…) and found something else, or found a stray token such as a `}`
+without its `{`.
+
+```aura
+let x = )
+```
+
+Check for a missing value or an extra closing bracket.
+
+## E105 — Expected token
+
+A specific token is missing: the message says which (`(`, `)`, `{`, `}`,
+`=`, `:`, `,` or a name).
+
+```aura
+fn half(x Float) -> Float { x / 2.0 }
+```
+
+Add what the message asks for: here, `x: Float`.
+
+## E106 — Expected end of line
+
+Two items on the same line. Items are separated by newlines; there are no
+semicolons.
+
+```aura
+print 1 print 2
+```
+
+Put each item on its own line.
+
+## E107 — `break` or `continue` outside a loop
+
+```aura
+print 1
+break
+```
+
+Use them inside a `while` body, or remove them.
+
+## E108 — `return` outside a function
+
+```aura
+return 1
+```
+
+`return` only works inside a function body. At the top level, the last item
+is the program's value.
+
+## E109 — Function inside a block or function
+
+Functions are declared at the top level only (D16).
+
+```aura
+if true {
+  fn helper() { }
+}
+```
+
+Move the function out, to the top level of the file. It can still be called
+from anywhere, even before its declaration.
+
+## E110 — Repeated parameter
+
+```aura
+fn add(a: Int, a: Int) -> Int { a }
+```
+
+Give each parameter its own name.
+
+## E111 — Unknown type
+
+The types are `Int`, `Float`, `Bool`, `String` and `Nil`.
+
+```aura
+fn f(x: Number) { }
+```
+
+Use one of them: here, `Int` or `Float`.
+
+## E201 — Undefined variable
+
+```aura
+print total
+```
+
+Declare it first with `let` (immutable) or `var` (mutable). A function only
+sees its parameters, never variables declared outside it (D16).
+
+## E202 — Function used as a value
+
+Functions are not values (D16): they can be called but not stored or
+passed.
+
+```aura
+fn one() -> Int { 1 }
+let f = one
+```
+
+Call it: `one()`.
+
+## E203 — Operator can't take these types
+
+Arithmetic takes numbers (`Int` and `Float` mix, giving a `Float`), and `+`
+also joins two strings. Nothing converts automatically.
+
+```aura
+let label = "total: " + 3
+```
+
+Make both sides the same kind. There is no number-to-string conversion yet.
+
+## E204 — Values can't be compared
+
+`==` and `!=` take two values of the same type, or two numbers. `<`, `<=`,
+`>` and `>=` take numbers only (D17).
+
+```aura
+print 1 == "1"
+```
+
+Compare values of the same type. Comparing different types would always be
+`false`, so it is reported as a mistake.
+
+## E205 — Expected a Bool
+
+Conditions and `and`, `or`, `not` take a `Bool`. There is no truthiness:
+`0`, `""` and `nil` are not `false` (D15).
+
+```aura
+let count = 3
+if count { print "some" }
+```
+
+Write the comparison you mean: `if count > 0`.
+
+## E206 — Already declared in this block
+
+```aura
+let x = 1
+let x = 2
+```
+
+Use another name, or declare it with `var` and assign to it. An inner block
+may hide an outer name; the same block can't declare it twice.
+
+## E207 — Assigning to a `let`
+
+```aura
+let total = 0
+total = 5
+```
+
+Declare it with `var` to make it mutable.
+
+## E208 — Assigning to a parameter
+
+Parameters are immutable, like `let` (D16).
+
+```aura
+fn inc(x: Int) -> Int {
+  x = x + 1
+  x
+}
+```
+
+Copy it into a `var` first: `var y = x`.
+
+## E209 — Assigning a value of another type
+
+A `var` keeps the type of the value it was declared with (D11).
+
+```aura
+var count = 0
+count = "none"
+```
+
+Assign a value of the same type, or use a new variable.
+
+## E210 — `if` branches with different types
+
+Both branches of an `if` with `else` must have the same type, even when the
+value isn't used (D17).
+
+```aura
+let size = if true { 1 } else { "big" }
+```
+
+Make both branches give the same type. `return`, `break` and `continue` fit
+any type, so `if c { return 1 } else { 2 }` is fine.
+
+## E211 — Using the value of an `if` without `else`
+
+An `if` without `else` has no value (D15).
+
+```aura
+let sign = if true { 1 }
+```
+
+Add an `else` branch.
+
+## E212 — Undefined function
+
+```aura
+print square(3)
+```
+
+Declare it with `fn`, at the top level of the file.
+
+## E213 — Function declared twice
+
+```aura
+fn f() { }
+fn f() { }
+```
+
+Give each function its own name. There is no overloading.
+
+## E214 — Wrong number of arguments
+
+```aura
+fn add(a: Int, b: Int) -> Int { a + b }
+print add(1)
+```
+
+Pass exactly the parameters the signature lists. There are no default
+values (D16).
+
+## E215 — Argument of the wrong type
+
+There is no promotion when calling: an `Int` doesn't fit a `Float`
+parameter (D16).
+
+```aura
+fn half(x: Float) -> Float { x / 2.0 }
+print half(3)
+```
+
+Pass a value of the parameter's type: `half(3.0)`.
+
+## E216 — Wrong return type
+
+The body's last expression and every `return` must match the return type. A
+function with no `-> Type` returns `Nil`.
+
+```aura
+fn answer() -> Int { "42" }
+```
+
+Return the declared type, or change the signature. If a function without a
+return type gives a value, add `-> Type` to its signature.
+
+## E300 — Internal type error
+
+The interpreter found a type error while running. The type checker should
+have caught it first, so this is a bug in Aura. It has no example.
+
+## E301 — Integer overflow
+
+`Int` arithmetic is checked: a result that doesn't fit in 64 bits is an
+error, never a silent wrap (D9).
+
+```aura
+let big = 9223372036854775807
+print big + 1
+```
+
+Keep values in range, or use a `Float` if precision isn't needed.
+
+## E302 — Division by zero
+
+```aura
+let parts = 0
+print 10 // parts
+```
+
+Check the divisor first: `if parts != 0 { … }`.
+
+## E303 — Loop invariant violated
+
+An `invariant` must hold every time the loop reaches its condition (D15).
+
+```aura
+var i = 0
+while i < 3 invariant i < 2 {
+  i = i + 1
+}
+```
+
+Fix the loop or the invariant: here, `i <= 3`.
+
+## E304 — Too many nested calls
+
+More than 10,000 calls in progress at once, almost always a recursion that
+never stops.
+
+```aura
+fn down(n: Int) -> Int { down(n + 1) }
+print down(0)
+```
+
+Make sure the recursion reaches a case that returns without calling again.
+
+## E305 — Comparing NaN
+
+A `Float` that is not a number (NaN) can't be ordered.
+
+```aura
+let huge = 1e308 * 10.0
+let nan = huge - huge
+print nan < 1.0
+```
+
+Avoid operations that give NaN, such as subtracting infinity from itself.

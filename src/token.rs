@@ -1,5 +1,7 @@
 //! Token definitions for the Aura language.
 
+use crate::diagnostic::Span;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
     // Literals
@@ -53,4 +55,62 @@ pub enum Token {
     // Structural
     Newline,
     Eof,
+}
+
+/// A token and where it is in the source.
+#[derive(Debug, Clone)]
+pub struct Spanned {
+    pub token: Token,
+    pub span: Span,
+}
+
+impl Token {
+    /// How a token is named in error messages: "`}`", "end of line".
+    pub fn describe(&self) -> String {
+        let symbol = match self {
+            Token::Int(n) => return format!("the number `{}`", n),
+            Token::Float(x) => return format!("the number `{}`", x),
+            Token::Str(_) => return "a string".to_string(),
+            Token::Ident(name) => return format!("the name `{}`", name),
+            Token::Newline => return "end of line".to_string(),
+            Token::Eof => return "end of input".to_string(),
+            Token::True => "true",
+            Token::False => "false",
+            Token::Nil => "nil",
+            Token::Print => "print",
+            Token::Let => "let",
+            Token::Var => "var",
+            Token::If => "if",
+            Token::Else => "else",
+            Token::While => "while",
+            Token::Invariant => "invariant",
+            Token::Break => "break",
+            Token::Continue => "continue",
+            Token::And => "and",
+            Token::Or => "or",
+            Token::Not => "not",
+            Token::Fn => "fn",
+            Token::Return => "return",
+            Token::Plus => "+",
+            Token::Minus => "-",
+            Token::Star => "*",
+            Token::Slash => "/",
+            Token::SlashSlash => "//",
+            Token::Assign => "=",
+            Token::EqEq => "==",
+            Token::BangEq => "!=",
+            Token::Less => "<",
+            Token::LessEq => "<=",
+            Token::Greater => ">",
+            Token::GreaterEq => ">=",
+            Token::Arrow => "->",
+            Token::Colon => ":",
+            Token::Comma => ",",
+            Token::LParen => "(",
+            Token::RParen => ")",
+            Token::LBrace => "{",
+            Token::RBrace => "}",
+        };
+        format!("`{}`", symbol)
+    }
 }

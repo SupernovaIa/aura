@@ -7,7 +7,8 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::ast::{BinaryOp, Expr, Function, LogicalOp, Type, UnaryOp};
+use crate::ast::{BinaryOp, Expr, ExprKind, Function, LogicalOp, Type, UnaryOp};
+use crate::diagnostic::{Code, Diagnostic, Span};
 
 /// A type as the checker sees it: the types a program can write, plus two
 /// that only exist inside the checker.
@@ -98,7 +99,7 @@ pub fn check(
     items: &[Expr],
     globals: Vec<Global>,
     functions: Vec<Rc<Function>>,
-) -> Result<(), Vec<String>> {
+) -> Result<(), Vec<Diagnostic>> {
     let global_scope = globals
         .into_iter()
         .map(|global| {
@@ -129,16 +130,20 @@ struct Checker {
     functions: HashMap<String, Rc<Function>>,
     /// The function whose body is being checked, for `return`.
     current: Option<Rc<Function>>,
-    errors: Vec<String>,
+    errors: Vec<Diagnostic>,
 }
 
 impl Checker {
     fn program(&mut self, items: &[Expr]) {
         // Functions first, so they can be called before their declaration.
         for item in items {
-            if let Expr::Function(function) = item {
+            if let ExprKind::Function(function) = &item.kind {
                 if self.functions.contains_key(&function.name) {
-                    self.error(format!("Function '{}' is already declared", function.name));
+                    self.error(Diagnostic::new(
+                        Code::E213,
+                        function.name_span,
+                        format!("Function '{}' is already declared", function.name),
+                    ));
                 } else {
                     self.functions
                         .insert(function.name.clone(), Rc::clone(function));
@@ -146,12 +151,12 @@ impl Checker {
             }
         }
         for item in items {
-            match item {
-                Expr::Function(function) => self.function(function),
+            match &item.kind {
+                ExprKind::Function(function) => self.function(function),
                 // A top-level item's value is never used (the REPL only
                 // echoes it).
-                other => {
-                    self.expr(other, false);
+                _ => {
+                    self.expr(item, false);
                 }
             }
         }
@@ -176,28 +181,36 @@ impl Checker {
         let expected = Ty::from(function.return_type);
         let body = self.expr(&function.body, expected != Ty::Nil);
         if !body.fits(expected) {
-            let message = self.wrong_result(function, body);
-            self.error(message);
+            let error = Self::wrong_result(function, body, function.body.value_span());
+            self.error(error);
         }
 
         self.current = outer_function;
         self.scopes = outer_scopes;
     }
 
-    fn wrong_result(&self, function: &Function, found: Ty) -> String {
+    fn wrong_result(function: &Function, found: Ty, span: Span) -> Diagnostic {
         if function.return_type == Type::Nil {
-            format!(
-                "'{}' has no return type but returns {}: add `-> {}` to its signature",
-                function.name,
-                found.a(),
-                found.name()
+            Diagnostic::new(
+                Code::E216,
+                span,
+                format!(
+                    "'{}' has no return type but returns {}",
+                    function.name,
+                    found.a()
+                ),
             )
+            .with_help(format!("add `-> {}` to its signature", found.name()))
         } else {
-            format!(
-                "'{}' must return {}, but returns {}",
-                function.name,
-                Ty::from(function.return_type).a(),
-                found.a()
+            Diagnostic::new(
+                Code::E216,
+                span,
+                format!(
+                    "'{}' must return {}, but returns {}",
+                    function.name,
+                    Ty::from(function.return_type).a(),
+                    found.a()
+                ),
             )
         }
     }
@@ -205,65 +218,73 @@ impl Checker {
     /// The type of an expression. `used` says whether its value is needed,
     /// which matters for an `if` without `else` (D15).
     fn expr(&mut self, expr: &Expr, used: bool) -> Ty {
-        match expr {
-            Expr::Int(_) => Ty::Int,
-            Expr::Float(_) => Ty::Float,
-            Expr::Str(_) => Ty::String,
-            Expr::Bool(_) => Ty::Bool,
-            Expr::Nil => Ty::Nil,
-            Expr::Variable(name) => match self.lookup(name) {
+        let span = expr.span;
+        match &expr.kind {
+            ExprKind::Int(_) => Ty::Int,
+            ExprKind::Float(_) => Ty::Float,
+            ExprKind::Str(_) => Ty::String,
+            ExprKind::Bool(_) => Ty::Bool,
+            ExprKind::Nil => Ty::Nil,
+            ExprKind::Variable(name) => match self.lookup(name) {
                 Some(binding) => binding.ty,
                 None => {
-                    if self.functions.contains_key(name) {
-                        self.error(format!(
-                            "'{}' is a function, not a value: call it with {}(...)",
-                            name, name
-                        ));
+                    let error = if self.functions.contains_key(name) {
+                        Diagnostic::new(
+                            Code::E202,
+                            span,
+                            format!("'{}' is a function, not a value", name),
+                        )
+                        .with_help(format!("call it with {}(...)", name))
                     } else {
-                        self.error(Self::undefined(name));
-                    }
+                        Self::undefined(name, span)
+                    };
+                    self.error(error);
                     Ty::Unknown
                 }
             },
-            Expr::Grouping(inner) => self.expr(inner, used),
-            Expr::Unary { op, right } => {
-                let right = self.expr(right, true);
-                if right.is_open() {
-                    return right;
+            ExprKind::Grouping(inner) => self.expr(inner, used),
+            ExprKind::Unary { op, right } => {
+                let right_ty = self.expr(right, true);
+                if right_ty.is_open() {
+                    return right_ty;
                 }
                 match op {
-                    UnaryOp::Negate if right.is_number() => right,
+                    UnaryOp::Negate if right_ty.is_number() => right_ty,
                     UnaryOp::Negate => {
-                        self.error(format!("Cannot negate {}", right.a()));
+                        self.error(Diagnostic::new(
+                            Code::E203,
+                            span,
+                            format!("Cannot negate {}", right_ty.a()),
+                        ));
                         Ty::Unknown
                     }
                     UnaryOp::Not => {
-                        self.expect_bool(right, "The operand of `not`");
+                        self.expect_bool(right_ty, right.span, "The operand of `not`");
                         Ty::Bool
                     }
                 }
             }
-            Expr::Binary { left, op, right } => {
+            ExprKind::Binary { left, op, right } => {
                 let left = self.expr(left, true);
                 let right = self.expr(right, true);
-                self.binary(left, *op, right)
+                self.binary(left, *op, right, span)
             }
-            Expr::Logical { left, op, right } => {
+            ExprKind::Logical { left, op, right } => {
                 let what = match op {
                     LogicalOp::And => "Each side of `and`",
                     LogicalOp::Or => "Each side of `or`",
                 };
-                let left = self.expr(left, true);
-                self.expect_bool(left, what);
-                let right = self.expr(right, true);
-                self.expect_bool(right, what);
+                let left_ty = self.expr(left, true);
+                self.expect_bool(left_ty, left.span, what);
+                let right_ty = self.expr(right, true);
+                self.expect_bool(right_ty, right.span, what);
                 Ty::Bool
             }
-            Expr::Print(value) => {
+            ExprKind::Print(value) => {
                 self.expr(value, true);
                 Ty::Nil
             }
-            Expr::Declare {
+            ExprKind::Declare {
                 name,
                 mutable,
                 value,
@@ -275,60 +296,85 @@ impl Checker {
                 };
                 let scope = self.scopes.last_mut().expect("there is always a scope");
                 if scope.contains_key(name) {
-                    self.error(format!("'{}' is already declared in this block", name));
+                    self.error(Diagnostic::new(
+                        Code::E206,
+                        span,
+                        format!("'{}' is already declared in this block", name),
+                    ));
                 } else {
                     let kind = if *mutable { Kind::Var } else { Kind::Let };
                     scope.insert(name.clone(), Binding { ty, kind });
                 }
                 Ty::Nil
             }
-            Expr::Assign { name, value } => {
-                let value = self.expr(value, true);
-                match self.lookup(name) {
-                    None => self.error(Self::undefined(name)),
-                    Some(Binding { kind: Kind::Let, .. }) => self.error(format!(
-                        "Cannot assign to '{}': it was declared with `let` (use `var` to make it mutable)",
-                        name
+            ExprKind::Assign { name, value } => {
+                let value_ty = self.expr(value, true);
+                let error = match self.lookup(name) {
+                    None => Some(Self::undefined(name, span)),
+                    Some(Binding { kind: Kind::Let, .. }) => Some(
+                        Diagnostic::new(
+                            Code::E207,
+                            span,
+                            format!("Cannot assign to '{}': it was declared with `let`", name),
+                        )
+                        .with_help("declare it with `var` to make it mutable"),
+                    ),
+                    Some(Binding {
+                        kind: Kind::Param, ..
+                    }) => Some(
+                        Diagnostic::new(
+                            Code::E208,
+                            span,
+                            format!("Cannot assign to '{}': parameters are immutable", name),
+                        )
+                        .with_help(format!("copy it into a `var` first: `var copy = {}`", name)),
+                    ),
+                    Some(Binding { ty, .. }) if !value_ty.fits(ty) => Some(Diagnostic::new(
+                        Code::E209,
+                        value.span,
+                        format!(
+                            "Cannot assign {} to '{}', which holds {}",
+                            value_ty.a(),
+                            name,
+                            ty.a()
+                        ),
                     )),
-                    Some(Binding { kind: Kind::Param, .. }) => self.error(format!(
-                        "Cannot assign to '{}': parameters are immutable (copy it with `var`)",
-                        name
-                    )),
-                    Some(Binding { ty, .. }) if !value.fits(ty) => self.error(format!(
-                        "Cannot assign {} to '{}', which holds {}",
-                        value.a(),
-                        name,
-                        ty.a()
-                    )),
-                    Some(_) => {}
+                    Some(_) => None,
+                };
+                if let Some(error) = error {
+                    self.error(error);
                 }
                 Ty::Nil
             }
-            Expr::Block(items) => {
+            ExprKind::Block(items) => {
                 self.scopes.push(HashMap::new());
                 let ty = self.block(items, used);
                 self.scopes.pop();
                 ty
             }
-            Expr::If {
+            ExprKind::If {
                 condition,
                 then_branch,
                 else_branch,
             } => {
-                let condition = self.expr(condition, true);
-                self.expect_bool(condition, "An `if` condition");
+                let condition_ty = self.expr(condition, true);
+                self.expect_bool(condition_ty, condition.span, "An `if` condition");
                 match else_branch {
                     Some(else_branch) => {
                         let then_ty = self.expr(then_branch, used);
                         let else_ty = self.expr(else_branch, used);
-                        self.join(then_ty, else_ty)
+                        self.join(then_ty, else_ty, else_branch.value_span())
                     }
                     None => {
                         self.expr(then_branch, false);
                         if used {
                             self.error(
-                                "This `if` has no `else`, so it has no value: add an `else` branch"
-                                    .to_string(),
+                                Diagnostic::new(
+                                    Code::E211,
+                                    span,
+                                    "This `if` has no `else`, so it has no value",
+                                )
+                                .with_help("add an `else` branch"),
                             );
                             return Ty::Unknown;
                         }
@@ -336,24 +382,24 @@ impl Checker {
                     }
                 }
             }
-            Expr::While {
+            ExprKind::While {
                 condition,
                 invariant,
                 body,
             } => {
-                let condition = self.expr(condition, true);
-                self.expect_bool(condition, "A `while` condition");
+                let condition_ty = self.expr(condition, true);
+                self.expect_bool(condition_ty, condition.span, "A `while` condition");
                 if let Some(invariant) = invariant {
-                    let invariant = self.expr(invariant, true);
-                    self.expect_bool(invariant, "A loop invariant");
+                    let invariant_ty = self.expr(invariant, true);
+                    self.expect_bool(invariant_ty, invariant.span, "A loop invariant");
                 }
                 self.expr(body, false);
                 Ty::Nil
             }
-            Expr::Break | Expr::Continue => Ty::Never,
+            ExprKind::Break | ExprKind::Continue => Ty::Never,
             // Checked by `program`; the parser keeps them at the top level.
-            Expr::Function(_) => Ty::Nil,
-            Expr::Return(value) => {
+            ExprKind::Function(_) => Ty::Nil,
+            ExprKind::Return(value) => {
                 let found = match value {
                     Some(value) => self.expr(value, true),
                     None => Ty::Nil,
@@ -361,21 +407,24 @@ impl Checker {
                 if let Some(function) = self.current.clone() {
                     let expected = Ty::from(function.return_type);
                     if !found.fits(expected) {
-                        let message = if value.is_none() {
-                            format!(
-                                "'{}' must return {}, but this `return` has no value",
-                                function.name,
-                                expected.a()
-                            )
-                        } else {
-                            self.wrong_result(&function, found)
+                        let error = match value {
+                            None => Diagnostic::new(
+                                Code::E216,
+                                span,
+                                format!(
+                                    "'{}' must return {}, but this `return` has no value",
+                                    function.name,
+                                    expected.a()
+                                ),
+                            ),
+                            Some(value) => Self::wrong_result(&function, found, value.span),
                         };
-                        self.error(message);
+                        self.error(error);
                     }
                 }
                 Ty::Never
             }
-            Expr::Call { name, args } => self.call(name, args),
+            ExprKind::Call { name, args } => self.call(name, args, span),
         }
     }
 
@@ -392,32 +441,44 @@ impl Checker {
         if jumps { Ty::Never } else { ty }
     }
 
-    fn call(&mut self, name: &str, args: &[Expr]) -> Ty {
+    fn call(&mut self, name: &str, args: &[Expr], span: Span) -> Ty {
         let arg_types: Vec<Ty> = args.iter().map(|arg| self.expr(arg, true)).collect();
         let function = match self.functions.get(name) {
             Some(function) => Rc::clone(function),
             None => {
-                self.error(format!("Undefined function '{}'", name));
+                self.error(Diagnostic::new(
+                    Code::E212,
+                    span,
+                    format!("Undefined function '{}'", name),
+                ));
                 return Ty::Unknown;
             }
         };
         if args.len() != function.params.len() {
-            self.error(format!(
-                "'{}' takes {} argument{}, got {}",
-                name,
-                function.params.len(),
-                if function.params.len() == 1 { "" } else { "s" },
-                args.len()
+            self.error(Diagnostic::new(
+                Code::E214,
+                span,
+                format!(
+                    "'{}' takes {} argument{}, got {}",
+                    name,
+                    function.params.len(),
+                    if function.params.len() == 1 { "" } else { "s" },
+                    args.len()
+                ),
             ));
         } else {
-            for (param, found) in function.params.iter().zip(arg_types) {
+            for ((param, found), arg) in function.params.iter().zip(arg_types).zip(args) {
                 if !found.fits(param.ty.into()) {
-                    self.error(format!(
-                        "Argument '{}' of '{}' must be {}, found {}",
-                        param.name,
-                        name,
-                        Ty::from(param.ty).a(),
-                        found.a()
+                    self.error(Diagnostic::new(
+                        Code::E215,
+                        arg.span,
+                        format!(
+                            "Argument '{}' of '{}' must be {}, found {}",
+                            param.name,
+                            name,
+                            Ty::from(param.ty).a(),
+                            found.a()
+                        ),
                     ));
                 }
             }
@@ -426,23 +487,27 @@ impl Checker {
     }
 
     /// The type of an `if` with both branches: they must agree (D17).
-    fn join(&mut self, a: Ty, b: Ty) -> Ty {
+    fn join(&mut self, a: Ty, b: Ty, else_span: Span) -> Ty {
         match (a, b) {
             (Ty::Never, other) | (other, Ty::Never) => other,
             (Ty::Unknown, _) | (_, Ty::Unknown) => Ty::Unknown,
             _ if a == b => a,
             _ => {
-                self.error(format!(
-                    "The branches of this `if` have different types: {} and {}",
-                    a.name(),
-                    b.name()
+                self.error(Diagnostic::new(
+                    Code::E210,
+                    else_span,
+                    format!(
+                        "The branches of this `if` have different types: {} and {}",
+                        a.name(),
+                        b.name()
+                    ),
                 ));
                 Ty::Unknown
             }
         }
     }
 
-    fn binary(&mut self, left: Ty, op: BinaryOp, right: Ty) -> Ty {
+    fn binary(&mut self, left: Ty, op: BinaryOp, right: Ty, span: Span) -> Ty {
         use BinaryOp::*;
         if left == Ty::Never || right == Ty::Never {
             return Ty::Never;
@@ -457,10 +522,6 @@ impl Checker {
         } else {
             Ty::Float
         };
-        let fail = |checker: &mut Self, message: String| {
-            checker.error(message);
-            Ty::Unknown
-        };
         match op {
             Add if left == Ty::String && right == Ty::String => Ty::String,
             Add | Sub | Mul | FloorDiv if numbers => promoted,
@@ -473,10 +534,12 @@ impl Checker {
                     Div => "divide",
                     _ => "floor-divide",
                 };
-                fail(
-                    self,
+                self.error(Diagnostic::new(
+                    Code::E203,
+                    span,
                     format!("Cannot {} {} and {}", verb, left.name(), right.name()),
-                )
+                ));
+                Ty::Unknown
             }
             Equal | NotEqual if left == right || numbers => Ty::Bool,
             Less | LessEqual | Greater | GreaterEqual if numbers => Ty::Bool,
@@ -489,29 +552,37 @@ impl Checker {
                     Greater => ">",
                     _ => ">=",
                 };
-                let hint = if matches!(op, Equal | NotEqual) {
-                    " (values of different types are never equal)"
+                let help = if matches!(op, Equal | NotEqual) {
+                    "values of different types are never equal"
                 } else {
-                    " (only numbers can be ordered)"
+                    "only numbers can be ordered"
                 };
-                fail(
-                    self,
-                    format!(
-                        "Cannot compare {} and {} with `{}`{}",
-                        left.name(),
-                        right.name(),
-                        symbol,
-                        hint
-                    ),
-                )
+                self.error(
+                    Diagnostic::new(
+                        Code::E204,
+                        span,
+                        format!(
+                            "Cannot compare {} and {} with `{}`",
+                            left.name(),
+                            right.name(),
+                            symbol
+                        ),
+                    )
+                    .with_help(help),
+                );
+                Ty::Unknown
             }
         }
     }
 
     /// Conditions and logical operators take a `Bool`: no truthiness (D15).
-    fn expect_bool(&mut self, ty: Ty, what: &str) {
+    fn expect_bool(&mut self, ty: Ty, span: Span, what: &str) {
         if !ty.fits(Ty::Bool) {
-            self.error(format!("{} must be a Bool, found {}", what, ty.a()));
+            self.error(Diagnostic::new(
+                Code::E205,
+                span,
+                format!("{} must be a Bool, found {}", what, ty.a()),
+            ));
         }
     }
 
@@ -523,14 +594,12 @@ impl Checker {
             .copied()
     }
 
-    fn undefined(name: &str) -> String {
-        format!(
-            "Undefined variable '{}' (declare it with `let` or `var`)",
-            name
-        )
+    fn undefined(name: &str, span: Span) -> Diagnostic {
+        Diagnostic::new(Code::E201, span, format!("Undefined variable '{}'", name))
+            .with_help("declare it with `let` or `var`")
     }
 
-    fn error(&mut self, message: String) {
-        self.errors.push(message);
+    fn error(&mut self, diagnostic: Diagnostic) {
+        self.errors.push(diagnostic);
     }
 }

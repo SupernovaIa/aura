@@ -1,11 +1,14 @@
-//! The lexer turns raw source text into a stream of tokens.
+//! The lexer turns raw source text into a stream of tokens, each with the
+//! span it covers (D18).
 
-use crate::token::Token;
+use crate::diagnostic::{Code, Diagnostic, Pos, Span};
+use crate::token::{Spanned, Token};
 
 pub struct Lexer {
     chars: Vec<char>,
     pos: usize,
     line: usize,
+    column: usize,
 }
 
 impl Lexer {
@@ -14,144 +17,108 @@ impl Lexer {
             chars: source.chars().collect(),
             pos: 0,
             line: 1,
+            column: 1,
         }
     }
 
     /// Scan the whole source and return the list of tokens (ending in `Eof`).
-    pub fn tokenize(&mut self) -> Result<Vec<Token>, String> {
-        let mut tokens = Vec::new();
+    pub fn tokenize(&mut self) -> Result<Vec<Spanned>, Diagnostic> {
+        let mut tokens: Vec<Spanned> = Vec::new();
 
         while let Some(c) = self.peek() {
-            match c {
+            let start = self.here();
+            let token = match c {
                 // Skip horizontal whitespace.
                 ' ' | '\t' | '\r' => {
                     self.advance();
+                    continue;
                 }
                 // Newlines are meaningful: they separate statements.
                 '\n' => {
                     self.advance();
-                    self.line += 1;
                     // Collapse runs of blank lines into a single Newline token.
-                    if !matches!(tokens.last(), Some(Token::Newline) | None) {
-                        tokens.push(Token::Newline);
+                    if matches!(
+                        tokens.last().map(|t| &t.token),
+                        Some(Token::Newline) | None
+                    ) {
+                        continue;
                     }
+                    Token::Newline
                 }
                 // Comments run to the end of the line.
                 '#' => {
-                    while let Some(c) = self.peek() {
-                        if c == '\n' {
-                            break;
-                        }
+                    while self.peek().is_some_and(|c| c != '\n') {
                         self.advance();
                     }
+                    continue;
                 }
-                '+' => {
-                    self.advance();
-                    tokens.push(Token::Plus);
-                }
-                '-' => {
-                    self.advance();
-                    if self.peek() == Some('>') {
-                        self.advance();
-                        tokens.push(Token::Arrow);
-                    } else {
-                        tokens.push(Token::Minus);
-                    }
-                }
-                ':' => {
-                    self.advance();
-                    tokens.push(Token::Colon);
-                }
-                ',' => {
-                    self.advance();
-                    tokens.push(Token::Comma);
-                }
-                '*' => {
-                    self.advance();
-                    tokens.push(Token::Star);
-                }
-                '/' => {
-                    self.advance();
-                    if self.peek() == Some('/') {
-                        self.advance();
-                        tokens.push(Token::SlashSlash);
-                    } else {
-                        tokens.push(Token::Slash);
-                    }
-                }
-                '(' => {
-                    self.advance();
-                    tokens.push(Token::LParen);
-                }
-                ')' => {
-                    self.advance();
-                    tokens.push(Token::RParen);
-                }
-                '{' => {
-                    self.advance();
-                    tokens.push(Token::LBrace);
-                }
-                '}' => {
-                    self.advance();
-                    tokens.push(Token::RBrace);
-                }
-                '=' => {
-                    self.advance();
-                    if self.peek() == Some('=') {
-                        self.advance();
-                        tokens.push(Token::EqEq);
-                    } else {
-                        tokens.push(Token::Assign);
-                    }
-                }
+                '+' => self.single(Token::Plus),
+                '-' => self.pair('>', Token::Arrow, Token::Minus),
+                ':' => self.single(Token::Colon),
+                ',' => self.single(Token::Comma),
+                '*' => self.single(Token::Star),
+                '/' => self.pair('/', Token::SlashSlash, Token::Slash),
+                '(' => self.single(Token::LParen),
+                ')' => self.single(Token::RParen),
+                '{' => self.single(Token::LBrace),
+                '}' => self.single(Token::RBrace),
+                '=' => self.pair('=', Token::EqEq, Token::Assign),
+                '<' => self.pair('=', Token::LessEq, Token::Less),
+                '>' => self.pair('=', Token::GreaterEq, Token::Greater),
                 '!' => {
                     self.advance();
                     if self.peek() == Some('=') {
                         self.advance();
-                        tokens.push(Token::BangEq);
+                        Token::BangEq
                     } else {
                         // D15: negation is the word `not`; only `!=` uses `!`.
-                        return Err(format!(
-                            "Unexpected '!' on line {}: use `not` to negate",
-                            self.line
-                        ));
+                        return Err(Diagnostic::new(Code::E102, self.since(start), "Unexpected '!'")
+                            .with_help("use `not` to negate; `!` only appears in `!=`"));
                     }
                 }
-                '<' => {
-                    self.advance();
-                    if self.peek() == Some('=') {
-                        self.advance();
-                        tokens.push(Token::LessEq);
-                    } else {
-                        tokens.push(Token::Less);
-                    }
-                }
-                '>' => {
-                    self.advance();
-                    if self.peek() == Some('=') {
-                        self.advance();
-                        tokens.push(Token::GreaterEq);
-                    } else {
-                        tokens.push(Token::Greater);
-                    }
-                }
-                '"' => tokens.push(self.string()?),
-                c if c.is_ascii_digit() => tokens.push(self.number()),
-                c if c.is_alphabetic() || c == '_' => tokens.push(self.identifier()),
+                '"' => self.string(start)?,
+                c if c.is_ascii_digit() => self.number(),
+                c if c.is_alphabetic() || c == '_' => self.identifier(),
                 other => {
-                    return Err(format!(
-                        "Unexpected character '{}' on line {}",
-                        other, self.line
+                    self.advance();
+                    return Err(Diagnostic::new(
+                        Code::E101,
+                        self.since(start),
+                        format!("Unexpected character '{}'", other),
                     ));
                 }
-            }
+            };
+            tokens.push(Spanned {
+                token,
+                span: self.since(start),
+            });
         }
 
-        tokens.push(Token::Eof);
+        let end = self.here();
+        tokens.push(Spanned {
+            token: Token::Eof,
+            span: Span { start: end, end },
+        });
         Ok(tokens)
     }
 
-    fn string(&mut self) -> Result<Token, String> {
+    fn single(&mut self, token: Token) -> Token {
+        self.advance();
+        token
+    }
+
+    /// A one-character token, or a two-character one if `next` follows.
+    fn pair(&mut self, next: char, two: Token, one: Token) -> Token {
+        self.advance();
+        if self.peek() == Some(next) {
+            self.advance();
+            two
+        } else {
+            one
+        }
+    }
+
+    fn string(&mut self, start: Pos) -> Result<Token, Diagnostic> {
         self.advance(); // consume opening quote
         let mut value = String::new();
         loop {
@@ -168,20 +135,27 @@ impl Lexer {
                         Some('"') => value.push('"'),
                         Some('\\') => value.push('\\'),
                         Some(other) => value.push(other),
-                        None => return Err("Unterminated string".to_string()),
+                        None => break,
                     }
                     self.advance();
                 }
                 Some(c) => {
-                    if c == '\n' {
-                        self.line += 1;
-                    }
                     value.push(c);
                     self.advance();
                 }
-                None => return Err(format!("Unterminated string on line {}", self.line)),
+                None => break,
             }
         }
+        // Point at the opening quote: that is where the string begins.
+        let quote = Span {
+            start,
+            end: Pos {
+                line: start.line,
+                column: start.column + 1,
+            },
+        };
+        Err(Diagnostic::new(Code::E103, quote, "Unterminated string")
+            .with_help("close it with a `\"`"))
     }
 
     fn number(&mut self) -> Token {
@@ -256,6 +230,20 @@ impl Lexer {
         }
     }
 
+    fn here(&self) -> Pos {
+        Pos {
+            line: self.line,
+            column: self.column,
+        }
+    }
+
+    fn since(&self, start: Pos) -> Span {
+        Span {
+            start,
+            end: self.here(),
+        }
+    }
+
     fn peek(&self) -> Option<char> {
         self.chars.get(self.pos).copied()
     }
@@ -265,6 +253,12 @@ impl Lexer {
     }
 
     fn advance(&mut self) {
+        if self.peek() == Some('\n') {
+            self.line += 1;
+            self.column = 1;
+        } else {
+            self.column += 1;
+        }
         self.pos += 1;
     }
 }

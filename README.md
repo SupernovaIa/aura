@@ -15,7 +15,10 @@ agents, with a Python/Ruby-flavored syntax, implemented in Rust.
 
 ```sh
 # Run a file
-cargo run -- examples/hello.aura
+cargo run -- run examples/hello.aura
+
+# Check a file without running it (add --json for machine-readable errors)
+cargo run -- check examples/hello.aura
 
 # Open the interactive REPL
 cargo run
@@ -61,6 +64,7 @@ Full documentation lives in [`docs/`](docs/):
 - [Design](docs/design.md) — goals and design decisions
 - [Language Guide](docs/language-guide.md) — a tour of the language
 - [Grammar](docs/grammar.md) — syntax reference and grammar
+- [Errors](docs/errors.md) — every error code, with an example and a fix
 - [Architecture](docs/architecture.md) — how the interpreter is built
 - [Roadmap](docs/roadmap.md) — what's done and what's next
 

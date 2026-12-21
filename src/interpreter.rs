@@ -9,8 +9,9 @@ use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
-use crate::ast::{BinaryOp, Expr, Function, LogicalOp, Type, UnaryOp};
+use crate::ast::{BinaryOp, Expr, ExprKind, Function, LogicalOp, Type, UnaryOp};
 use crate::checker::Global;
+use crate::diagnostic::{Code, Diagnostic, Span};
 
 /// How deep calls may nest before it is reported as an error instead of
 /// overflowing the native stack. `main` runs the interpreter on a thread with
@@ -104,16 +105,28 @@ enum Signal {
     Break,
     Continue,
     Return(Value),
-    Error(String),
+    Error(Diagnostic),
 }
 
-impl From<String> for Signal {
-    fn from(message: String) -> Self {
-        Signal::Error(message)
+impl From<Diagnostic> for Signal {
+    fn from(diagnostic: Diagnostic) -> Self {
+        Signal::Error(diagnostic)
     }
 }
 
 type Eval = Result<Value, Signal>;
+
+/// What an operator helper reports, before it knows where it is.
+type Op = Result<Value, (Code, String)>;
+
+/// A type error at runtime. The checker should have caught it first (D17),
+/// so reaching one is a bug in Aura.
+fn internal(span: Span, message: impl Into<String>) -> Signal {
+    Signal::Error(
+        Diagnostic::new(Code::E300, span, message)
+            .with_help("this is a bug in Aura: the type checker should have caught it"),
+    )
+}
 
 struct Binding {
     value: Value,
@@ -183,13 +196,14 @@ impl Interpreter {
     /// Run top-level items in the global scope and return the last value.
     /// Functions are registered first, so they can be called before their
     /// declaration (D16).
-    pub fn run(&mut self, items: &[Expr]) -> Result<Value, String> {
+    pub fn run(&mut self, items: &[Expr]) -> Result<Value, Diagnostic> {
         for item in items {
-            if let Expr::Function(function) = item {
+            if let ExprKind::Function(function) = &item.kind {
                 if self.functions.contains_key(&function.name) {
-                    return Err(format!(
-                        "Function '{}' is already declared",
-                        function.name
+                    return Err(Diagnostic::new(
+                        Code::E213,
+                        function.name_span,
+                        format!("Function '{}' is already declared", function.name),
                     ));
                 }
                 self.functions
@@ -200,65 +214,67 @@ impl Interpreter {
         let mut last = Value::Nil;
         for item in items {
             last = self.evaluate(item).map_err(|signal| match signal {
-                Signal::Error(message) => message,
-                // The parser rejects these outside loops; kept for safety.
-                Signal::Break => "`break` outside a loop".to_string(),
-                Signal::Continue => "`continue` outside a loop".to_string(),
-                Signal::Return(_) => "`return` outside a function".to_string(),
+                Signal::Error(diagnostic) => diagnostic,
+                // The parser rejects these outside loops and functions.
+                Signal::Break => Diagnostic::new(Code::E107, item.span, "`break` outside a loop"),
+                Signal::Continue => {
+                    Diagnostic::new(Code::E107, item.span, "`continue` outside a loop")
+                }
+                Signal::Return(_) => {
+                    Diagnostic::new(Code::E108, item.span, "`return` outside a function")
+                }
             })?;
         }
         Ok(last)
     }
 
     fn evaluate(&mut self, expr: &Expr) -> Eval {
-        match expr {
-            Expr::Int(n) => Ok(Value::Int(*n)),
-            Expr::Float(x) => Ok(Value::Float(*x)),
-            Expr::Str(s) => Ok(Value::Str(s.clone())),
-            Expr::Bool(b) => Ok(Value::Bool(*b)),
-            Expr::Nil => Ok(Value::Nil),
-            Expr::Variable(name) => match self.lookup(name) {
-                Ok(binding) => Ok(binding.value.clone()),
-                Err(_) if self.functions.contains_key(name) => Err(format!(
-                    "'{}' is a function, not a value: call it with {}(...)",
-                    name, name
-                )
-                .into()),
-                Err(e) => Err(e.into()),
+        let span = expr.span;
+        match &expr.kind {
+            ExprKind::Int(n) => Ok(Value::Int(*n)),
+            ExprKind::Float(x) => Ok(Value::Float(*x)),
+            ExprKind::Str(s) => Ok(Value::Str(s.clone())),
+            ExprKind::Bool(b) => Ok(Value::Bool(*b)),
+            ExprKind::Nil => Ok(Value::Nil),
+            ExprKind::Variable(name) => match self.lookup(name) {
+                Some(binding) => Ok(binding.value.clone()),
+                None => Err(internal(span, format!("Undefined variable '{}'", name))),
             },
-            Expr::Grouping(inner) => self.evaluate(inner),
-            Expr::Unary { op, right } => {
+            ExprKind::Grouping(inner) => self.evaluate(inner),
+            ExprKind::Unary { op, right } => {
                 let right = self.evaluate(right)?;
                 match op {
                     UnaryOp::Negate => match right {
-                        Value::Int(n) => n
-                            .checked_neg()
-                            .map(Value::Int)
-                            .ok_or_else(|| "integer overflow".to_string().into()),
+                        Value::Int(n) => n.checked_neg().map(Value::Int).ok_or_else(|| {
+                            Diagnostic::new(Code::E301, span, "Integer overflow").into()
+                        }),
                         Value::Float(x) => Ok(Value::Float(-x)),
-                        other => Err(format!("Cannot negate {}", other.type_name()).into()),
+                        other => Err(internal(span, format!("Cannot negate {}", other.type_name()))),
                     },
-                    UnaryOp::Not => Ok(Value::Bool(!Self::expect_bool(&right, "`not`")?)),
+                    UnaryOp::Not => Ok(Value::Bool(!Self::expect_bool(&right, span, "`not`")?)),
                 }
             }
-            Expr::Binary { left, op, right } => {
+            ExprKind::Binary { left, op, right } => {
                 let left = self.evaluate(left)?;
                 let right = self.evaluate(right)?;
-                Ok(Self::binary(&left, *op, &right)?)
+                Self::binary(&left, *op, &right).map_err(|(code, message)| match code {
+                    Code::E300 => internal(span, message),
+                    code => Diagnostic::new(code, span, message).into(),
+                })
             }
-            Expr::Logical { left, op, right } => {
+            ExprKind::Logical { left, op, right } => {
                 let (name, short_circuit_on) = match op {
                     LogicalOp::And => ("`and`", false),
                     LogicalOp::Or => ("`or`", true),
                 };
-                let left = Self::expect_bool(&self.evaluate(left)?, name)?;
+                let left = Self::expect_bool(&self.evaluate(left)?, span, name)?;
                 if left == short_circuit_on {
                     return Ok(Value::Bool(left));
                 }
-                let right = Self::expect_bool(&self.evaluate(right)?, name)?;
+                let right = Self::expect_bool(&self.evaluate(right)?, span, name)?;
                 Ok(Value::Bool(right))
             }
-            Expr::Print(value) => {
+            ExprKind::Print(value) => {
                 let value = self.evaluate(value)?;
                 match &mut self.captured {
                     Some(buffer) => {
@@ -269,7 +285,7 @@ impl Interpreter {
                 }
                 Ok(Value::Nil)
             }
-            Expr::Declare {
+            ExprKind::Declare {
                 name,
                 mutable,
                 value,
@@ -277,7 +293,7 @@ impl Interpreter {
                 let value = self.evaluate(value)?;
                 let scope = self.scopes.last_mut().expect("there is always a scope");
                 if scope.contains_key(name) {
-                    return Err(format!("'{}' is already declared in this block", name).into());
+                    return Err(internal(span, format!("'{}' is already declared in this block", name)));
                 }
                 scope.insert(
                     name.clone(),
@@ -288,42 +304,41 @@ impl Interpreter {
                 );
                 Ok(Value::Nil)
             }
-            Expr::Assign { name, value } => {
+            ExprKind::Assign { name, value } => {
                 let value = self.evaluate(value)?;
-                let binding = self.lookup_mut(name)?;
+                let Some(binding) = self.lookup_mut(name) else {
+                    return Err(internal(span, format!("Undefined variable '{}'", name)));
+                };
                 if !binding.mutable {
-                    return Err(format!(
-                        "Cannot assign to '{}': it was declared with `let` (use `var` to make it mutable)",
-                        name
-                    )
-                    .into());
+                    return Err(internal(span, format!("Cannot assign to '{}': it is immutable", name)));
                 }
                 // A binding keeps its type (D11). The checker enforces it
                 // first; this is the reference interpreter's own check.
                 if binding.value.type_name() != value.type_name() {
-                    return Err(format!(
+                    let message = format!(
                         "Cannot assign a {} to '{}', which holds a {}",
                         value.type_name(),
                         name,
                         binding.value.type_name()
-                    )
-                    .into());
+                    );
+                    return Err(internal(span, message));
                 }
                 binding.value = value;
                 Ok(Value::Nil)
             }
-            Expr::Block(items) => {
+            ExprKind::Block(items) => {
                 self.scopes.push(HashMap::new());
                 let result = self.block_items(items);
                 self.scopes.pop();
                 result
             }
-            Expr::If {
+            ExprKind::If {
                 condition,
                 then_branch,
                 else_branch,
             } => {
-                let condition = Self::expect_bool(&self.evaluate(condition)?, "An `if` condition")?;
+                let condition =
+                    Self::expect_bool(&self.evaluate(condition)?, condition.span, "An `if` condition")?;
                 match else_branch {
                     Some(else_branch) => {
                         if condition {
@@ -341,7 +356,7 @@ impl Interpreter {
                     }
                 }
             }
-            Expr::While {
+            ExprKind::While {
                 condition,
                 invariant,
                 body,
@@ -350,14 +365,25 @@ impl Interpreter {
                     // The invariant must hold every time the loop reaches its
                     // condition: before the first iteration and after each one.
                     if let Some(invariant) = invariant {
-                        let holds =
-                            Self::expect_bool(&self.evaluate(invariant)?, "A loop invariant")?;
+                        let holds = Self::expect_bool(
+                            &self.evaluate(invariant)?,
+                            invariant.span,
+                            "A loop invariant",
+                        )?;
                         if !holds {
-                            return Err("Loop invariant violated".to_string().into());
+                            return Err(Diagnostic::new(
+                                Code::E303,
+                                invariant.span,
+                                "Loop invariant violated",
+                            )
+                            .into());
                         }
                     }
-                    let keep_going =
-                        Self::expect_bool(&self.evaluate(condition)?, "A `while` condition")?;
+                    let keep_going = Self::expect_bool(
+                        &self.evaluate(condition)?,
+                        condition.span,
+                        "A `while` condition",
+                    )?;
                     if !keep_going {
                         break;
                     }
@@ -369,36 +395,35 @@ impl Interpreter {
                 }
                 Ok(Value::Nil)
             }
-            Expr::Break => Err(Signal::Break),
-            Expr::Continue => Err(Signal::Continue),
+            ExprKind::Break => Err(Signal::Break),
+            ExprKind::Continue => Err(Signal::Continue),
             // Registered by `run` before anything executes.
-            Expr::Function(_) => Ok(Value::Nil),
-            Expr::Return(value) => {
+            ExprKind::Function(_) => Ok(Value::Nil),
+            ExprKind::Return(value) => {
                 let value = match value {
                     Some(value) => self.evaluate(value)?,
                     None => Value::Nil,
                 };
                 Err(Signal::Return(value))
             }
-            Expr::Call { name, args } => self.call(name, args),
+            ExprKind::Call { name, args } => self.call(name, args, span),
         }
     }
 
-    fn call(&mut self, name: &str, args: &[Expr]) -> Eval {
+    fn call(&mut self, name: &str, args: &[Expr], span: Span) -> Eval {
         let function = match self.functions.get(name) {
             Some(function) => Rc::clone(function),
-            None => return Err(format!("Undefined function '{}'", name).into()),
+            None => return Err(internal(span, format!("Undefined function '{}'", name))),
         };
 
         if args.len() != function.params.len() {
-            return Err(format!(
-                "'{}' takes {} argument{}, got {}",
+            let message = format!(
+                "'{}' takes {} arguments, got {}",
                 name,
                 function.params.len(),
-                if function.params.len() == 1 { "" } else { "s" },
                 args.len()
-            )
-            .into());
+            );
+            return Err(internal(span, message));
         }
 
         // Arguments are evaluated in the caller's scope, left to right.
@@ -406,14 +431,14 @@ impl Interpreter {
         for (param, arg) in function.params.iter().zip(args) {
             let value = self.evaluate(arg)?;
             if !value.has_type(param.ty) {
-                return Err(format!(
+                let message = format!(
                     "Argument '{}' of '{}' must be {}, found {}",
                     param.name,
                     name,
                     param.ty.name(),
                     value.type_name()
-                )
-                .into());
+                );
+                return Err(internal(arg.span, message));
             }
             // Parameters are immutable, like `let` (D16).
             frame.insert(
@@ -426,10 +451,15 @@ impl Interpreter {
         }
 
         if self.depth >= MAX_CALL_DEPTH {
-            return Err(format!(
-                "Too many nested calls (more than {}) while calling '{}'",
-                MAX_CALL_DEPTH, name
+            return Err(Diagnostic::new(
+                Code::E304,
+                span,
+                format!(
+                    "Too many nested calls (more than {}) while calling '{}'",
+                    MAX_CALL_DEPTH, name
+                ),
             )
+            .with_help("check that the recursion reaches a case that stops it")
             .into());
         }
 
@@ -446,22 +476,13 @@ impl Interpreter {
             Err(error) => return Err(error),
         };
         if !value.has_type(function.return_type) {
-            return Err(if function.return_type == Type::Nil {
-                format!(
-                    "'{}' has no return type but returns {}: add `-> {}` to its signature",
-                    name,
-                    value.type_name(),
-                    value.type_name()
-                )
-            } else {
-                format!(
-                    "'{}' must return {}, but returned {}",
-                    name,
-                    function.return_type.name(),
-                    value.type_name()
-                )
-            }
-            .into());
+            let message = format!(
+                "'{}' must return {}, but returned {}",
+                name,
+                function.return_type.name(),
+                value.type_name()
+            );
+            return Err(internal(span, message));
         }
         Ok(value)
     }
@@ -475,39 +496,30 @@ impl Interpreter {
         Ok(last)
     }
 
-    fn lookup(&self, name: &str) -> Result<&Binding, String> {
-        self.scopes
-            .iter()
-            .rev()
-            .find_map(|scope| scope.get(name))
-            .ok_or_else(|| Self::undefined(name))
+    fn lookup(&self, name: &str) -> Option<&Binding> {
+        self.scopes.iter().rev().find_map(|scope| scope.get(name))
     }
 
-    fn lookup_mut(&mut self, name: &str) -> Result<&mut Binding, String> {
+    fn lookup_mut(&mut self, name: &str) -> Option<&mut Binding> {
         self.scopes
             .iter_mut()
             .rev()
             .find_map(|scope| scope.get_mut(name))
-            .ok_or_else(|| Self::undefined(name))
-    }
-
-    fn undefined(name: &str) -> String {
-        format!(
-            "Undefined variable '{}' (declare it with `let` or `var`)",
-            name
-        )
     }
 
     /// Conditions and logical operators take a `Bool`: there is no
     /// truthiness (D15).
-    fn expect_bool(value: &Value, what: &str) -> Result<bool, String> {
+    fn expect_bool(value: &Value, span: Span, what: &str) -> Result<bool, Signal> {
         match value {
             Value::Bool(b) => Ok(*b),
-            other => Err(format!("{} must be a Bool, found {}", what, other.type_name())),
+            other => Err(internal(
+                span,
+                format!("{} must be a Bool, found {}", what, other.type_name()),
+            )),
         }
     }
 
-    fn binary(left: &Value, op: BinaryOp, right: &Value) -> Result<Value, String> {
+    fn binary(left: &Value, op: BinaryOp, right: &Value) -> Op {
         use BinaryOp::*;
         match op {
             Add => Self::add(left, right),
@@ -524,15 +536,26 @@ impl Interpreter {
         }
     }
 
+    fn overflow() -> (Code, String) {
+        (Code::E301, "Integer overflow".to_string())
+    }
+
+    fn division_by_zero() -> (Code, String) {
+        (Code::E302, "Division by zero".to_string())
+    }
+
+    fn mismatch(verb: &str, left: &Value, right: &Value) -> (Code, String) {
+        (
+            Code::E300,
+            format!("Cannot {} {} and {}", verb, left.type_name(), right.type_name()),
+        )
+    }
+
     /// `+`: numeric addition (with Int→Float promotion) or string concatenation.
-    fn add(left: &Value, right: &Value) -> Result<Value, String> {
+    fn add(left: &Value, right: &Value) -> Op {
         match (left, right) {
             (Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{}{}", a, b))),
-            (Value::Str(_), _) | (_, Value::Str(_)) => Err(format!(
-                "Cannot add {} and {}",
-                left.type_name(),
-                right.type_name()
-            )),
+            (Value::Str(_), _) | (_, Value::Str(_)) => Err(Self::mismatch("add", left, right)),
             _ => Self::arithmetic(left, right, i64::checked_add, |a, b| a + b, "add"),
         }
     }
@@ -545,47 +568,36 @@ impl Interpreter {
         int_op: fn(i64, i64) -> Option<i64>,
         float_op: impl Fn(f64, f64) -> f64,
         verb: &str,
-    ) -> Result<Value, String> {
+    ) -> Op {
         match (left, right) {
-            (Value::Int(a), Value::Int(b)) => int_op(*a, *b)
-                .map(Value::Int)
-                .ok_or_else(|| "integer overflow".to_string()),
+            (Value::Int(a), Value::Int(b)) => {
+                int_op(*a, *b).map(Value::Int).ok_or_else(Self::overflow)
+            }
             _ => match (left.as_f64(), right.as_f64()) {
                 (Some(a), Some(b)) => Ok(Value::Float(float_op(a, b))),
-                _ => Err(format!(
-                    "Cannot {} {} and {}",
-                    verb,
-                    left.type_name(),
-                    right.type_name()
-                )),
+                _ => Err(Self::mismatch(verb, left, right)),
             },
         }
     }
 
     /// `/`: always true division, always yields a Float (Python model).
-    fn true_div(left: &Value, right: &Value) -> Result<Value, String> {
+    fn true_div(left: &Value, right: &Value) -> Op {
         match (left.as_f64(), right.as_f64()) {
-            (Some(_), Some(b)) if b == 0.0 => Err("Division by zero".to_string()),
+            (Some(_), Some(0.0)) => Err(Self::division_by_zero()),
             (Some(a), Some(b)) => Ok(Value::Float(a / b)),
-            _ => Err(format!(
-                "Cannot divide {} and {}",
-                left.type_name(),
-                right.type_name()
-            )),
+            _ => Err(Self::mismatch("divide", left, right)),
         }
     }
 
     /// `//`: floor division. Int // Int → Int; any Float operand → floored Float.
-    fn floor_div(left: &Value, right: &Value) -> Result<Value, String> {
+    fn floor_div(left: &Value, right: &Value) -> Op {
         match (left, right) {
             (Value::Int(a), Value::Int(b)) => {
                 if *b == 0 {
-                    return Err("Division by zero".to_string());
+                    return Err(Self::division_by_zero());
                 }
                 // checked_div rejects i64::MIN / -1; after it succeeds, `%` is safe.
-                let q = a
-                    .checked_div(*b)
-                    .ok_or_else(|| "integer overflow".to_string())?;
+                let q = a.checked_div(*b).ok_or_else(Self::overflow)?;
                 let r = a % b;
                 // Adjust toward negative infinity when the remainder's sign
                 // differs from the divisor's (that's what "floor" requires).
@@ -597,33 +609,21 @@ impl Interpreter {
                 Ok(Value::Int(q))
             }
             _ => match (left.as_f64(), right.as_f64()) {
-                (Some(_), Some(b)) if b == 0.0 => Err("Division by zero".to_string()),
+                (Some(_), Some(0.0)) => Err(Self::division_by_zero()),
                 (Some(a), Some(b)) => Ok(Value::Float((a / b).floor())),
-                _ => Err(format!(
-                    "Cannot floor-divide {} and {}",
-                    left.type_name(),
-                    right.type_name()
-                )),
+                _ => Err(Self::mismatch("floor-divide", left, right)),
             },
         }
     }
 
     /// Ordering comparisons (`< <= > >=`) are numeric only, with promotion.
-    fn compare(
-        left: &Value,
-        right: &Value,
-        pred: impl Fn(Ordering) -> bool,
-    ) -> Result<Value, String> {
+    fn compare(left: &Value, right: &Value, pred: impl Fn(Ordering) -> bool) -> Op {
         match (left.as_f64(), right.as_f64()) {
             (Some(a), Some(b)) => match a.partial_cmp(&b) {
                 Some(ord) => Ok(Value::Bool(pred(ord))),
-                None => Err("Cannot compare NaN".to_string()),
+                None => Err((Code::E305, "Cannot compare NaN".to_string())),
             },
-            _ => Err(format!(
-                "Cannot compare {} and {}",
-                left.type_name(),
-                right.type_name()
-            )),
+            _ => Err(Self::mismatch("compare", left, right)),
         }
     }
 }

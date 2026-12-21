@@ -34,9 +34,11 @@ source text
 | `src/ast.rs`          | The `Expr` node type, plus `Function`, `Param` and `Type`. Everything is an expression (D2), so there is no statement type. |
 | `src/parser.rs`       | Recursive-descent parser: tokens → AST. Encodes operator precedence. |
 | `src/checker.rs`      | Static type checker (D17): infers the type of every expression and collects all type errors before anything runs. |
+| `src/diagnostic.rs`   | Positions and spans, the error codes, and how errors print: for people (Rust style) or as JSON. |
 | `src/interpreter.rs`  | Walks the AST and evaluates it. Owns the variable environment and the `Value` type. |
 | `src/main.rs`         | CLI entry point: file runner and REPL.                    |
 | `src/tests.rs`        | End-to-end tests: Aura source in, printed output or error out (`cargo test`). |
+| `tests/cli.rs`        | Tests of the `aura` command: subcommands, `--json` and exit codes. |
 
 ## Key design points
 
@@ -94,15 +96,29 @@ interpreter stops at 10,000 nested calls with a clear error.
 
 ### Errors
 
-Every stage returns `Result<_, String>`. An error anywhere short-circuits and
-is printed by `main`. The checker is the exception: it collects every type
-error and returns them together, one per line. Inside the interpreter, `break` and `continue` travel the
-same way: evaluation returns a `Signal` (`Break`, `Continue`, `Return` or `Error`)
-that passes up through blocks and `if`s until a loop (or, for `Return`, the
+Every error is a `Diagnostic` (D18): a stable code, a span, a message and an
+optional hint. The lexer records the span of every token and the parser
+gives every AST node the span from its first token to its last, so any stage
+can point at the exact source it is complaining about. Errors about a value
+point at where the value comes from (`Expr::value_span`): the last item of a
+block, not the whole block.
+
+The lexer and the parser stop at their first error, the checker collects all
+of them, and the interpreter stops at the first runtime error. `main` prints
+them all to standard error, either in Rust's style (`diagnostic::render`) or
+as one JSON document (`diagnostic::to_json`), and exits with `1`; a misused
+command exits with `2`. Standard output only carries what the program
+prints.
+
+Inside the interpreter, `break` and `continue` travel the same way as errors:
+evaluation returns a `Signal` (`Break`, `Continue`, `Return` or `Error`) that
+passes up through blocks and `if`s until a loop (or, for `Return`, the
 function call) catches it. The parser rejects a `break` or `continue` outside
 a loop, a `return` outside a function and a `fn` inside a block before
-anything runs. Errors are currently plain messages without line numbers;
-richer diagnostics are a planned improvement.
+anything runs.
+
+The interpreter's own type checks report `E300`, an internal error: the
+checker should have caught them first, so reaching one is a bug.
 
 ## Why this shape?
 

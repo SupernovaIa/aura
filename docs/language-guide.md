@@ -6,9 +6,27 @@ Ruby: no semicolons, newlines separate statements, and `#` starts a comment.
 ## Running code
 
 ```sh
-cargo run -- path/to/program.aura   # run a file
-cargo run                           # start the REPL
+aura run program.aura          # check, then run
+aura check program.aura        # check only, never runs
+aura check --json program.aura # errors as JSON, for tools and agents
+aura                           # start the REPL
 ```
+
+From the repository, put `cargo run --` in front of `aura`'s arguments
+(`cargo run -- run program.aura`).
+
+Errors give a code, the place and the line, and often a hint:
+
+```
+error[E207]: Cannot assign to 'total': it was declared with `let`
+ --> program.aura:2:1
+  |
+2 | total = 5
+  | ^^^^^^^^^
+  = help: declare it with `var` to make it mutable
+```
+
+Every code is explained, with an example, in [errors.md](errors.md).
 
 In the REPL, type one item per line; a block left open with `{` keeps reading
 lines until its braces close. The value of a bare expression is echoed back.

@@ -1,12 +1,25 @@
 //! End-to-end tests: Aura source in, printed output (or error) out.
 
+use crate::diagnostic::{self, Code, Diagnostic, Pos, Span};
 use crate::interpreter::{Interpreter, Value};
+
+/// One line per diagnostic: "E203: message (help: hint)".
+fn describe(diagnostics: &[Diagnostic]) -> String {
+    diagnostics
+        .iter()
+        .map(|d| match &d.help {
+            Some(help) => format!("{}: {} (help: {})", d.code.as_str(), d.message, help),
+            None => format!("{}: {}", d.code.as_str(), d.message),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
 /// Run a program and return what it printed.
 fn output(source: &str) -> String {
     let mut interpreter = Interpreter::capturing();
     if let Err(e) = crate::run(source, &mut interpreter) {
-        panic!("program failed: {}\n--- source ---\n{}", e, source);
+        panic!("program failed: {}\n--- source ---\n{}", describe(&e), source);
     }
     interpreter.output().to_string()
 }
@@ -17,13 +30,26 @@ fn value(source: &str) -> Value {
     crate::run(source, &mut interpreter).expect("program failed")
 }
 
-/// Run a program that must fail and return the error message.
-fn error(source: &str) -> String {
+/// Run a program that must fail and return its diagnostics.
+fn diagnostics(source: &str) -> Vec<Diagnostic> {
     let mut interpreter = Interpreter::capturing();
     match crate::run(source, &mut interpreter) {
         Ok(_) => panic!("program should have failed:\n{}", source),
         Err(e) => e,
     }
+}
+
+/// Run a program that must fail and return its errors, one per line.
+fn error(source: &str) -> String {
+    describe(&diagnostics(source))
+}
+
+/// The code and the start of the only error a program gives.
+fn located(source: &str) -> (Code, usize, usize) {
+    let found = diagnostics(source);
+    assert_eq!(found.len(), 1, "{}", describe(&found));
+    let start = found[0].span.start;
+    (found[0].code, start.line, start.column)
 }
 
 // --- Bindings (D4) and scopes (D15) ---
@@ -280,7 +306,7 @@ fn signatures_and_calls_can_span_lines() {
 fn nothing_runs_when_there_is_a_type_error() {
     let mut interpreter = Interpreter::capturing();
     let result = crate::run("print 1\nlet x = 1 + \"a\"", &mut interpreter);
-    assert!(result.unwrap_err().contains("Cannot add Int and String"));
+    assert!(describe(&result.unwrap_err()).contains("Cannot add Int and String"));
     assert_eq!(interpreter.output(), "");
 }
 
@@ -377,13 +403,173 @@ fn later_inputs_are_checked_against_earlier_ones() {
     // The same interpreter across calls, as the REPL does.
     let mut interpreter = Interpreter::capturing();
     crate::run("var n = 1\nfn twice(x: Int) -> Int { x * 2 }", &mut interpreter).unwrap();
-    let err = crate::run("n = \"one\"", &mut interpreter).unwrap_err();
+    let err = describe(&crate::run("n = \"one\"", &mut interpreter).unwrap_err());
     assert!(err.contains("Cannot assign a String to 'n'"));
-    let err = crate::run("print twice(1.5)", &mut interpreter).unwrap_err();
+    let err = describe(&crate::run("print twice(1.5)", &mut interpreter).unwrap_err());
     assert!(err.contains("must be an Int, found a Float"));
     // A failed input leaves nothing declared.
     assert!(crate::run("let m = 2\nlet bad = m + \"x\"", &mut interpreter).is_err());
-    assert!(crate::run("print m", &mut interpreter).unwrap_err().contains("Undefined variable 'm'"));
+    let err = describe(&crate::run("print m", &mut interpreter).unwrap_err());
+    assert!(err.contains("Undefined variable 'm'"));
     crate::run("print twice(n)", &mut interpreter).unwrap();
     assert_eq!(interpreter.output(), "2\n");
+}
+
+// --- Diagnostics (D18) ---
+
+#[test]
+fn syntax_errors_have_a_code_and_a_position() {
+    assert_eq!(located("print 1\nlet x = $"), (Code::E101, 2, 9));
+    assert_eq!(located("let ok = true\nprint !ok"), (Code::E102, 2, 7));
+    assert_eq!(located("print \"open"), (Code::E103, 1, 7));
+    assert_eq!(located("print )"), (Code::E104, 1, 7));
+    assert_eq!(located("fn f(x Int) { }"), (Code::E105, 1, 8));
+    assert_eq!(located("print 1 print 2"), (Code::E106, 1, 9));
+    assert_eq!(located("\n  break"), (Code::E107, 2, 3));
+    assert_eq!(located("return 1"), (Code::E108, 1, 1));
+    assert_eq!(located("if true {\n  fn f() { }\n}"), (Code::E109, 2, 3));
+    assert_eq!(located("fn f(a: Int, a: Int) { }"), (Code::E110, 1, 14));
+    assert_eq!(located("fn f() -> Number { }"), (Code::E111, 1, 11));
+}
+
+#[test]
+fn type_errors_have_a_code_and_a_position() {
+    assert_eq!(located("print missing"), (Code::E201, 1, 7));
+    assert_eq!(located("fn f() { }\nlet g = f"), (Code::E202, 2, 9));
+    assert_eq!(located("let x = 1 + \"a\""), (Code::E203, 1, 9));
+    assert_eq!(located("print 1 == \"a\""), (Code::E204, 1, 7));
+    assert_eq!(located("if 1 { }"), (Code::E205, 1, 4));
+    assert_eq!(located("let a = 1\nlet a = 2"), (Code::E206, 2, 1));
+    assert_eq!(located("let a = 1\na = 2"), (Code::E207, 2, 1));
+    assert_eq!(located("fn f(a: Int) {\n  a = 2\n}"), (Code::E208, 2, 3));
+    assert_eq!(located("var a = 1\na = \"x\""), (Code::E209, 2, 5));
+    assert_eq!(located("let v = if true { 1 } else {\n  \"one\"\n}"), (Code::E210, 2, 3));
+    assert_eq!(located("let v = if true { 1 }"), (Code::E211, 1, 9));
+    assert_eq!(located("missing()"), (Code::E212, 1, 1));
+    assert_eq!(located("fn f() { }\nfn f() { }"), (Code::E213, 2, 4));
+    assert_eq!(located("fn f(a: Int) { }\nf()"), (Code::E214, 2, 1));
+    assert_eq!(located("fn f(a: Int) { }\nf(1.5)"), (Code::E215, 2, 3));
+    assert_eq!(located("fn f() -> Int {\n  print 1\n  \"x\"\n}"), (Code::E216, 3, 3));
+}
+
+#[test]
+fn runtime_errors_have_a_code_and_a_position() {
+    assert_eq!(located("let big = 9223372036854775807\nprint big + 1"), (Code::E301, 2, 7));
+    assert_eq!(located("print 1 // 0"), (Code::E302, 1, 7));
+    assert_eq!(located("var i = 0\nwhile i < 3 invariant i < 2 { i = i + 1 }"), (Code::E303, 2, 23));
+}
+
+#[test]
+fn the_deepest_call_is_located() {
+    let program = "fn down(n: Int) -> Int {\n  down(n + 1)\n}\ndown(0)";
+    let found = std::thread::Builder::new()
+        .stack_size(crate::INTERPRETER_STACK)
+        .spawn(move || located(program))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(found, (Code::E304, 2, 3));
+}
+
+#[test]
+fn spans_cover_the_whole_expression() {
+    let found = diagnostics("let x = 1 + \"a\"");
+    let expected = Span {
+        start: Pos { line: 1, column: 9 },
+        end: Pos { line: 1, column: 16 },
+    };
+    assert_eq!(found[0].span, expected);
+}
+
+#[test]
+fn hints_go_in_help() {
+    let found = diagnostics("let a = 1\na = 2");
+    assert_eq!(found[0].message, "Cannot assign to 'a': it was declared with `let`");
+    assert_eq!(found[0].help.as_deref(), Some("declare it with `var` to make it mutable"));
+}
+
+#[test]
+fn errors_render_in_rusts_style() {
+    let source = "let a = 1\nlet x = a + \"a\"\na = 2";
+    let rendered = diagnostic::render(&diagnostics(source), "prog.aura", source);
+    let expected = "\
+error[E203]: Cannot add Int and String
+ --> prog.aura:2:9
+  |
+2 | let x = a + \"a\"
+  |         ^^^^^^^
+
+error[E207]: Cannot assign to 'a': it was declared with `let`
+ --> prog.aura:3:1
+  |
+3 | a = 2
+  | ^^^^^
+  = help: declare it with `var` to make it mutable
+";
+    assert_eq!(rendered, expected);
+}
+
+#[test]
+fn a_multi_line_span_is_marked_to_the_end_of_its_first_line() {
+    let source = "let v = if true {\n  1\n}";
+    let rendered = diagnostic::render(&diagnostics(source), "f.aura", source);
+    assert!(rendered.contains("1 | let v = if true {\n  |         ^^^^^^^^^\n"), "{}", rendered);
+}
+
+#[test]
+fn errors_as_json() {
+    let source = "let x = 1 + \"a\"";
+    let json = diagnostic::to_json(&diagnostics(source), "dir/prog \"1\".aura");
+    let expected = concat!(
+        "{\"diagnostics\":[{\"code\":\"E203\",\"severity\":\"error\",\"stage\":\"types\",",
+        "\"message\":\"Cannot add Int and String\",\"help\":null,",
+        "\"file\":\"dir/prog \\\"1\\\".aura\",",
+        "\"start\":{\"line\":1,\"column\":9},\"end\":{\"line\":1,\"column\":16}}]}"
+    );
+    assert_eq!(json, expected);
+    assert_eq!(diagnostic::to_json(&[], "f.aura"), "{\"diagnostics\":[]}");
+}
+
+#[test]
+fn every_code_is_documented() {
+    let doc = include_str!("../docs/errors.md");
+    let documented: Vec<&str> = doc
+        .lines()
+        .filter_map(|line| line.strip_prefix("## "))
+        .filter_map(|heading| heading.split_whitespace().next())
+        .collect();
+    let codes: Vec<String> = Code::ALL.iter().map(|code| code.as_str()).collect();
+    for code in &codes {
+        assert!(documented.contains(&code.as_str()), "{} is missing from docs/errors.md", code);
+    }
+    for code in &documented {
+        assert!(codes.iter().any(|c| c == code), "docs/errors.md lists {}, which Aura doesn't have", code);
+    }
+}
+
+#[test]
+fn every_documented_example_gives_its_code() {
+    let doc = include_str!("../docs/errors.md");
+    // Deep recursion (E304) needs the interpreter's big stack.
+    let checked = std::thread::Builder::new()
+        .stack_size(crate::INTERPRETER_STACK)
+        .spawn(move || {
+            let mut checked = 0;
+            for section in doc.split("\n## ").skip(1) {
+                let code = section.split_whitespace().next().unwrap().to_string();
+                let Some(example) = section.split("```aura\n").nth(1) else {
+                    assert_eq!(code, "E300", "{} has no example", code);
+                    continue;
+                };
+                let example = example.split("```").next().unwrap();
+                let found = diagnostics(example);
+                assert_eq!(found[0].code.as_str(), code, "example:\n{}", example);
+                checked += 1;
+            }
+            checked
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(checked, Code::ALL.len() - 1);
 }

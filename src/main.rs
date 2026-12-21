@@ -1,11 +1,13 @@
 //! Aura — a small, fast, verified language designed to be written by agents.
 //!
-//! Usage:
-//!   aura            open the interactive REPL
-//!   aura <file>     run an .aura source file
+//! Usage (D18):
+//!   aura                       open the interactive REPL
+//!   aura run [--json] FILE     check a file, then run it
+//!   aura check [--json] FILE   check a file without running it
 
 mod ast;
 mod checker;
+mod diagnostic;
 mod interpreter;
 mod lexer;
 mod parser;
@@ -17,6 +19,8 @@ mod tests;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
+use ast::Expr;
+use diagnostic::Diagnostic;
 use interpreter::{Interpreter, Value};
 use lexer::Lexer;
 use parser::Parser;
@@ -26,38 +30,91 @@ use token::Token;
 /// calls in the tree-walker. It is reserved, not used, until calls need it.
 pub const INTERPRETER_STACK: usize = 1024 * 1024 * 1024;
 
+const USAGE: &str = "\
+Usage:
+  aura                       open the REPL
+  aura run [--json] FILE     check a file, then run it
+  aura check [--json] FILE   check a file without running it
+  aura help                  show this message
+
+Errors go to standard error; with --json, as one JSON document.";
+
+/// Exit codes (D18): the program has errors, or the command was misused.
+const PROGRAM_ERRORS: u8 = 1;
+const USAGE_ERROR: u8 = 2;
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = std::env::args().skip(1).collect();
     let worker = std::thread::Builder::new()
         .stack_size(INTERPRETER_STACK)
-        .spawn(move || match args.get(1) {
-            Some(path) => run_file(path),
-            None => {
-                run_repl();
-                ExitCode::SUCCESS
-            }
-        })
+        .spawn(move || cli(&args))
         .expect("could not start the interpreter thread");
     worker.join().unwrap_or(ExitCode::FAILURE)
 }
 
-fn run_file(path: &str) -> ExitCode {
-    let source = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("Could not read '{}': {}", path, e);
-            return ExitCode::FAILURE;
+fn cli(args: &[String]) -> ExitCode {
+    let Some(command) = args.first() else {
+        run_repl();
+        return ExitCode::SUCCESS;
+    };
+    match command.as_str() {
+        "run" | "check" => {}
+        "help" | "--help" | "-h" => {
+            println!("{}", USAGE);
+            return ExitCode::SUCCESS;
         }
+        other => {
+            let hint = if other.ends_with(".aura") || std::path::Path::new(other).is_file() {
+                format!(": to run a file, use `aura run {}`", other)
+            } else {
+                String::new()
+            };
+            return usage_error(&format!("Unknown command '{}'{}", other, hint));
+        }
+    }
+
+    let mut json = false;
+    let mut file = None;
+    for arg in &args[1..] {
+        match arg.as_str() {
+            "--json" => json = true,
+            flag if flag.starts_with('-') => {
+                return usage_error(&format!("Unknown flag '{}'", flag));
+            }
+            path if file.is_none() => file = Some(path),
+            extra => return usage_error(&format!("Unexpected argument '{}'", extra)),
+        }
+    }
+    let Some(path) = file else {
+        return usage_error(&format!("`aura {}` needs a file", command));
+    };
+    let source = match std::fs::read_to_string(path) {
+        Ok(source) => source,
+        Err(e) => return usage_error(&format!("Could not read '{}': {}", path, e)),
     };
 
     let mut interpreter = Interpreter::new();
-    match run(&source, &mut interpreter) {
-        Ok(_) => ExitCode::SUCCESS,
-        Err(e) => {
-            report(&e);
-            ExitCode::FAILURE
-        }
+    let result = if command == "run" {
+        run(&source, &mut interpreter).map(|_| ())
+    } else {
+        compile(&source, &interpreter).map(|_| ())
+    };
+    let diagnostics = result.err().unwrap_or_default();
+    if json {
+        eprintln!("{}", diagnostic::to_json(&diagnostics, path));
+    } else if !diagnostics.is_empty() {
+        eprint!("{}", diagnostic::render(&diagnostics, path, &source));
     }
+    if diagnostics.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(PROGRAM_ERRORS)
+    }
+}
+
+fn usage_error(message: &str) -> ExitCode {
+    eprintln!("error: {}\n\n{}", message, USAGE);
+    ExitCode::from(USAGE_ERROR)
 }
 
 fn run_repl() {
@@ -100,7 +157,7 @@ fn run_repl() {
             // like evaluate to nil and stay quiet.
             Ok(Value::Nil) => {}
             Ok(value) => println!("{}", value),
-            Err(e) => report(&e),
+            Err(diagnostics) => eprint!("{}", diagnostic::render(&diagnostics, "<repl>", &source)),
         }
         source.clear();
     }
@@ -110,7 +167,7 @@ fn run_repl() {
 /// the error is reported instead of waiting for more lines.
 fn open_braces(source: &str) -> i64 {
     match Lexer::new(source).tokenize() {
-        Ok(tokens) => tokens.iter().fold(0, |depth, token| match token {
+        Ok(tokens) => tokens.iter().fold(0, |depth, spanned| match spanned.token {
             Token::LBrace => depth + 1,
             Token::RBrace => depth - 1,
             _ => depth,
@@ -123,28 +180,26 @@ fn open_braces(source: &str) -> i64 {
 fn needs_more(source: &str) -> bool {
     match Lexer::new(source).tokenize() {
         Ok(tokens) => match Parser::new(tokens).parse() {
-            Err(e) => e.ends_with("found Eof"),
+            Err(e) => e.message.ends_with("found end of input"),
             Ok(_) => false,
         },
         Err(_) => false,
     }
 }
 
-/// Print an error; type errors come several at once, one per line.
-fn report(errors: &str) {
-    for line in errors.lines() {
-        eprintln!("Error: {}", line);
-    }
+/// Lex, parse and type-check a chunk of source without running it. Nothing
+/// runs if the checker finds any error (D17). The checker sees what earlier
+/// REPL inputs declared, taken from the interpreter, so a failed input never
+/// leaves half its declarations behind.
+fn compile(source: &str, interpreter: &Interpreter) -> Result<Vec<Expr>, Vec<Diagnostic>> {
+    let tokens = Lexer::new(source).tokenize().map_err(|e| vec![e])?;
+    let items = Parser::new(tokens).parse().map_err(|e| vec![e])?;
+    checker::check(&items, interpreter.globals(), interpreter.functions())?;
+    Ok(items)
 }
 
-/// Lex, parse, type-check and run a chunk of source; returns the value of
-/// its last item. Nothing runs if the checker finds any error (D17). The
-/// checker sees what earlier REPL inputs declared, taken from the
-/// interpreter, so a failed input never leaves half its declarations behind.
-fn run(source: &str, interpreter: &mut Interpreter) -> Result<Value, String> {
-    let tokens = Lexer::new(source).tokenize()?;
-    let items = Parser::new(tokens).parse()?;
-    checker::check(&items, interpreter.globals(), interpreter.functions())
-        .map_err(|errors| errors.join("\n"))?;
-    interpreter.run(&items)
+/// Compile a chunk of source, then run it; returns the value of its last item.
+fn run(source: &str, interpreter: &mut Interpreter) -> Result<Value, Vec<Diagnostic>> {
+    let items = compile(source, interpreter)?;
+    interpreter.run(&items).map_err(|e| vec![e])
 }

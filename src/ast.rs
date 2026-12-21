@@ -3,11 +3,37 @@
 //! Everything is an expression (D2): there is no separate statement type.
 //! Constructs with nothing useful to return (`print`, `let`, assignment,
 //! loops) evaluate to `nil`.
+//!
+//! Every node records the span of source it came from (D18).
 
 use std::rc::Rc;
 
+use crate::diagnostic::Span;
+
 #[derive(Debug, Clone)]
-pub enum Expr {
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+impl Expr {
+    pub fn new(kind: ExprKind, span: Span) -> Self {
+        Expr { kind, span }
+    }
+
+    /// Where the value of this expression comes from: for a block, its last
+    /// item, recursively. Errors about a value point here, not at a whole
+    /// multi-line block.
+    pub fn value_span(&self) -> Span {
+        match &self.kind {
+            ExprKind::Block(items) => items.last().map_or(self.span, Expr::value_span),
+            _ => self.span,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ExprKind {
     Int(i64),
     Float(f64),
     Str(String),
@@ -74,6 +100,7 @@ pub enum Expr {
 #[derive(Debug)]
 pub struct Function {
     pub name: String,
+    pub name_span: Span,
     pub params: Vec<Param>,
     /// `Nil` when the signature has no `-> Type`.
     pub return_type: Type,
