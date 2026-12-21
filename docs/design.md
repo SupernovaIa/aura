@@ -449,6 +449,97 @@ Type errors carry no line numbers yet; they come with the agent toolkit
 - **All errors at once:** an agent fixes them in one pass instead of one run
   per error.
 
+### D18 — The agent toolkit *(2026-12-21)*
+
+How D14 works in its first cut (milestone 5).
+
+**Positions.** Every token and every AST node records where it starts and
+ends, as line and column, both counted from 1. Every error carries one:
+syntax, type and runtime errors alike.
+
+**Error codes.** A letter and three digits, grouped by stage: `E1xx` syntax
+(lexer and parser), `E2xx` types (the checker), `E3xx` runtime. `E4xx` is
+kept for contracts (D12). A code never changes meaning and is never reused.
+Every code is listed in `docs/errors.md` with an example and how to fix it,
+and a test fails if the code raises one that isn't listed there.
+
+**What an error looks like.** In the terminal, in Rust's style: the code and
+message, the file with line and column, the source line with the span
+marked, and an optional `help:` line. Hints that today sit inside the message
+(such as "use `var` to make it mutable") move to `help:`.
+
+```
+error[E203]: Cannot add Int and String
+ --> prog.aura:3:9
+  |
+3 | let x = 1 + "a"
+  |         ^^^^^^^
+```
+
+**`--json`.** One JSON document on standard output with the list of
+diagnostics. Each one has a code, severity, message, help, file, start, end
+and stage. Severity is always `error` for now; warnings (an unused variable,
+say) come later. The JSON is written by hand: Aura keeps no dependencies.
+
+**Commands.**
+
+```
+aura run file.aura      # check, then run
+aura check file.aura    # check only, never runs
+aura fmt file.aura      # format in place
+aura fmt --check file   # only report whether it is formatted
+aura                    # the REPL
+```
+
+`aura file.aura` stops working and answers with an error suggesting
+`aura run`. Exit codes: `0` success, `1` the program has errors, `2` the
+command was misused (a missing file, an unknown flag). Syntax errors still
+stop at the first one; type errors are all reported at once (D17).
+
+**`aura fmt`, with no style options.**
+
+- 2-space indentation, spaces around binary operators, `{` on the same line
+  (a `{` on the next line is moved up), `} else {` on one line.
+- At most one blank line in a row, and always one between functions.
+- Comments are kept, both on their own line and at the end of a line.
+- A signature or a call stays on one line if it fits in 100 characters;
+  otherwise one element per line with a trailing comma.
+- Numbers, strings and parentheses stay as written.
+- `--check` changes nothing and fails if the file isn't formatted. It is
+  for CI, not a style option.
+- Formatting twice gives the same result as formatting once, and the
+  formatted program is the same program: two tests guard this.
+- A file with a syntax error is left untouched and the error is reported.
+
+**The Agent Skill** lives in `skills/aura/SKILL.md` in the repository: the
+language in short, the mistakes agents tend to make (no truthiness, `not`
+instead of `!`, `let` versus `var`, an `if` without `else`), and the loop:
+write, `aura check --json`, fix, `aura run`. A test runs `aura check` on
+every code example in the skill and the language guide, so neither drifts
+from the language.
+
+**Program tests.** `tests/programs/` holds whole programs. Each `.aura` file
+sits next to its expected output (`.out`) or its expected diagnostics
+(`.err.json`).
+
+**Out of scope for now:** warnings, a call trace in runtime errors,
+`aura explain` (`docs/errors.md` covers it) and recovering after a syntax
+error to report more than one.
+
+*Why:*
+
+- **Positions everywhere:** an agent can only fix what it can locate, and
+  with several type errors at once a message without a line is little use.
+- **Stable codes:** an agent (and the skill) can rely on what a code means
+  across versions, and search the error list for it.
+- **Rust's format:** agents already know how to read it.
+- **Subcommands only:** one way to run a file (D13), and `check` must exist
+  without running anything.
+- **A formatter with no options:** all Aura code looks the same, so agents
+  learn one style and diffs show only real changes.
+- **Examples checked by a test:** a skill that teaches wrong syntax is worse
+  than none.
+
 ## Values (current)
 
 | Type    | Notes                                   |
@@ -491,5 +582,5 @@ Type errors carry no line numbers yet; they come with the agent toolkit
 ## Milestone alignment
 
 Design decisions gate implementation. Milestones 2 (control flow, D15),
-3 (functions, D16) and 4 (the type checker, D17) are done. See
-[roadmap.md](roadmap.md).
+3 (functions, D16) and 4 (the type checker, D17) are done; milestone 5
+(the agent toolkit) is unblocked by D18. See [roadmap.md](roadmap.md).

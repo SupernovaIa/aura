@@ -65,13 +65,29 @@ A new pass between the parser and the backend (D11), designed in D17.
 
 ## Milestone 5 — Agent toolkit, first cut (next)
 
-Early, so agents can write Aura while the rest is built (D14).
+Early, so agents can write Aura while the rest is built (D14), designed in
+D18. Three parts, one commit each.
 
-- [ ] Error messages with stable codes, line and column
+Part 1 — diagnostics and commands:
+
+- [ ] Line and column on every token and AST node
+- [ ] Stable error codes (`E1xx` syntax, `E2xx` types, `E3xx` runtime),
+      listed in `docs/errors.md` and checked by a test
+- [ ] Rust-style errors with the source line and a `help:` line
 - [ ] `--json` diagnostics
-- [ ] `aura fmt`, with no options
-- [ ] The Aura Agent Skill, in sync with the language guide
-- [ ] Integration tests over `.aura` example programs
+- [ ] `aura run`, `aura check`, exit codes `0` / `1` / `2`
+
+Part 2 — the formatter:
+
+- [ ] `aura fmt` and `aura fmt --check`, with no style options
+- [ ] Comments kept; signatures and calls wrapped past 100 characters
+- [ ] Tests: formatting is idempotent and keeps the program the same
+
+Part 3 — the skill and program tests:
+
+- [ ] The Aura Agent Skill in `skills/aura/SKILL.md`
+- [ ] A test that checks every code example in the skill and the guide
+- [ ] Program tests in `tests/programs/` (`.out` and `.err.json`)
 
 ## Milestone 6 — Contracts at runtime
 
