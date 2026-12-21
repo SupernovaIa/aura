@@ -8,8 +8,8 @@ agents, with a Python/Ruby-flavored syntax, implemented in Rust.
 > [Rattle](https://github.com/anthropics/rattle), at a much smaller scale.
 > See the [design](docs/design.md) for the goals and the decisions behind them.
 >
-> Today Aura is still a tree-walking interpreter (milestone 3); the compiler,
-> the type checker and the verifier are on the [roadmap](docs/roadmap.md).
+> Today Aura is a type-checked tree-walking interpreter (milestone 4); the
+> compiler and the verifier are on the [roadmap](docs/roadmap.md).
 
 ## Quick start
 
@@ -66,10 +66,11 @@ Full documentation lives in [`docs/`](docs/):
 
 ## Status
 
-Milestones 1 to 3 are complete: numbers, strings, booleans, `let` / `var`
+Milestones 1 to 4 are complete: numbers, strings, booleans, `let` / `var`
 bindings, `if` / `else` and `while` as expressions, loop invariants checked at
-runtime, typed functions with recursion, a REPL and file execution. Next is
-the static type checker. See the [roadmap](docs/roadmap.md) for details.
+runtime, typed functions with recursion, a static type checker that reports
+every type error before running, a REPL and file execution. Next is the agent
+toolkit (error codes, `--json` diagnostics, `aura fmt`). See the [roadmap](docs/roadmap.md) for details.
 Run the tests with `cargo test`.
 
 ## License

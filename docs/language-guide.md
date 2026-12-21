@@ -14,6 +14,22 @@ In the REPL, type one item per line; a block left open with `{` keeps reading
 lines until its braces close. The value of a bare expression is echoed back.
 Press `Ctrl-D` to exit.
 
+## Types are checked before running
+
+Every value has a type, and Aura checks all of them before a program starts.
+If anything doesn't fit, nothing runs and you get every type error at once.
+You only write types on function signatures; everywhere else Aura works them
+out (`let pi = 3.14159` is a `Float`).
+
+```
+let x = 1 + "a"      # error: Cannot add Int and String
+let y = not 3        # error: The operand of `not` must be a Bool, found an Int
+```
+
+This also covers code that never runs, like the branch of an `if false`.
+Errors that depend on values (dividing by zero, `Int` overflow, a broken loop
+invariant) still happen while running.
+
 ## Comments
 
 Comments start with `#` and run to the end of the line.
@@ -51,7 +67,7 @@ var count = 10        # mutable
 count = count + 1     # ok
 ```
 
-These are runtime errors: reassigning a `let`, assigning to a name that was
+These are errors: reassigning a `let`, assigning to a name that was
 never declared, giving a `var` a value of another type, and declaring the
 same name twice in the same block.
 
@@ -94,7 +110,7 @@ print greeting          # Hello, world
 ```
 
 `+` requires both operands to be the same kind (two numbers or two strings);
-mixing them is a runtime error.
+mixing them is an error.
 
 ## Comparisons and booleans
 
@@ -106,6 +122,10 @@ print 5 <= 5            # true
 print 2 + 2 == 4        # true
 print "a" != "b"        # true
 ```
+
+`==` and `!=` compare two values of the same type, or two numbers
+(`1 == 1.0` is true). Comparing different types, like `1 == "a"`, is an error,
+since the answer would always be `false`. `< <= > >=` take numbers only.
 
 The logical operators are words: `and`, `or` and `not`. They take `Bool`
 values only (there is no truthiness: `not 0` is an error), and `and` / `or`

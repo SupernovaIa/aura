@@ -1,6 +1,8 @@
 //! Tree-walking interpreter: evaluates the AST directly.
 //!
-//! It stays as Aura's reference implementation once the compiler exists (D10).
+//! It stays as Aura's reference implementation once the compiler exists (D10),
+//! so it keeps its own runtime type checks even though the checker runs first
+//! (D17).
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -8,6 +10,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use crate::ast::{BinaryOp, Expr, Function, LogicalOp, Type, UnaryOp};
+use crate::checker::Global;
 
 /// How deep calls may nest before it is reported as an error instead of
 /// overflowing the native stack. `main` runs the interpreter on a thread with
@@ -25,7 +28,7 @@ pub enum Value {
 
 /// Equality promotes across the numeric types (`1 == 1.0` is true), matching
 /// the promotion used by ordering comparisons. Values of unrelated types are
-/// simply unequal rather than an error. (Provisional until Q8 is decided.)
+/// simply unequal; the checker rejects comparing them before running (D17).
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -69,12 +72,16 @@ impl Value {
     }
 
     fn type_name(&self) -> &'static str {
+        self.ty().name()
+    }
+
+    pub fn ty(&self) -> Type {
         match self {
-            Value::Int(_) => "Int",
-            Value::Float(_) => "Float",
-            Value::Str(_) => "String",
-            Value::Bool(_) => "Bool",
-            Value::Nil => "Nil",
+            Value::Int(_) => Type::Int,
+            Value::Float(_) => Type::Float,
+            Value::Str(_) => Type::String,
+            Value::Bool(_) => Type::Bool,
+            Value::Nil => Type::Nil,
         }
     }
 
@@ -154,6 +161,23 @@ impl Interpreter {
     #[cfg(test)]
     pub fn output(&self) -> &str {
         self.captured.as_deref().unwrap_or("")
+    }
+
+    /// The global bindings, for checking the next REPL input against them.
+    pub fn globals(&self) -> Vec<Global> {
+        self.scopes[0]
+            .iter()
+            .map(|(name, binding)| Global {
+                name: name.clone(),
+                ty: binding.value.ty(),
+                mutable: binding.mutable,
+            })
+            .collect()
+    }
+
+    /// The declared functions, for the same reason.
+    pub fn functions(&self) -> Vec<Rc<Function>> {
+        self.functions.values().cloned().collect()
     }
 
     /// Run top-level items in the global scope and return the last value.
@@ -274,8 +298,8 @@ impl Interpreter {
                     )
                     .into());
                 }
-                // A binding keeps its type (D11); checked at runtime until
-                // the static checker exists.
+                // A binding keeps its type (D11). The checker enforces it
+                // first; this is the reference interpreter's own check.
                 if binding.value.type_name() != value.type_name() {
                     return Err(format!(
                         "Cannot assign a {} to '{}', which holds a {}",

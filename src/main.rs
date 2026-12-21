@@ -5,6 +5,7 @@
 //!   aura <file>     run an .aura source file
 
 mod ast;
+mod checker;
 mod interpreter;
 mod lexer;
 mod parser;
@@ -53,7 +54,7 @@ fn run_file(path: &str) -> ExitCode {
     match run(&source, &mut interpreter) {
         Ok(_) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("Error: {}", e);
+            report(&e);
             ExitCode::FAILURE
         }
     }
@@ -99,7 +100,7 @@ fn run_repl() {
             // like evaluate to nil and stay quiet.
             Ok(Value::Nil) => {}
             Ok(value) => println!("{}", value),
-            Err(e) => eprintln!("Error: {}", e),
+            Err(e) => report(&e),
         }
         source.clear();
     }
@@ -129,9 +130,21 @@ fn needs_more(source: &str) -> bool {
     }
 }
 
-/// Lex, parse, and run a chunk of source; returns the value of its last item.
+/// Print an error; type errors come several at once, one per line.
+fn report(errors: &str) {
+    for line in errors.lines() {
+        eprintln!("Error: {}", line);
+    }
+}
+
+/// Lex, parse, type-check and run a chunk of source; returns the value of
+/// its last item. Nothing runs if the checker finds any error (D17). The
+/// checker sees what earlier REPL inputs declared, taken from the
+/// interpreter, so a failed input never leaves half its declarations behind.
 fn run(source: &str, interpreter: &mut Interpreter) -> Result<Value, String> {
     let tokens = Lexer::new(source).tokenize()?;
     let items = Parser::new(tokens).parse()?;
+    checker::check(&items, interpreter.globals(), interpreter.functions())
+        .map_err(|errors| errors.join("\n"))?;
     interpreter.run(&items)
 }

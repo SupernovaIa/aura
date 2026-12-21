@@ -50,15 +50,20 @@ Designed in D16.
 - [x] Update the language guide and grammar
 - [x] End-to-end tests and `examples/functions.aura`
 
-## Milestone 4 — Static type checker (next)
+## Milestone 4 — Static type checker ✅ (done)
 
-A new pass between the parser and the backend (D11).
+A new pass between the parser and the backend (D11), designed in D17.
 
-- [ ] Type inference inside function bodies
-- [ ] Move the milestone 1 dynamic core to static types
-- [ ] Type-error diagnostics
+- [x] Type inference inside function bodies
+- [x] Move the milestone 1 dynamic core to static types
+- [x] Type-error diagnostics, every error in one run
+- [x] Both `if` branches agree; an `if` without `else` has no usable value
+- [x] `return`, `break` and `continue` fit any type
+- [x] Comparing different types is an error (except numbers)
+- [x] The REPL checks each input against earlier ones
+- [x] Update the language guide and the architecture
 
-## Milestone 5 — Agent toolkit, first cut
+## Milestone 5 — Agent toolkit, first cut (next)
 
 Early, so agents can write Aura while the rest is built (D14).
 

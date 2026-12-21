@@ -6,9 +6,8 @@ directly. There is no bytecode and no compilation step — this is the simplest
 design that runs real programs, which makes it ideal for learning.
 
 > **Where this is heading.** This page describes the code as it is today.
-> Aura is moving to a compiled, statically typed and verified design: a type
-> checker (D11) and a contract verifier (D12) between the parser and the
-> backend, and a bytecode VM (D10) as the backend. The tree-walker stays as the
+> Aura is moving to a compiled and verified design: a contract verifier (D12)
+> next to the type checker, and a bytecode VM (D10) as the backend. The tree-walker stays as the
 > reference implementation. See [design.md](design.md).
 
 ## The pipeline
@@ -17,13 +16,13 @@ design that runs real programs, which makes it ideal for learning.
 source text
     │
     ▼
-┌─────────┐   Vec<Token>    ┌──────────┐   Vec<Expr>    ┌──────────────┐
-│  Lexer  │ ──────────────▶ │  Parser  │ ─────────────▶ │ Interpreter  │
-└─────────┘                 └──────────┘                └──────────────┘
-                                                               │
-                                                               ▼
-                                                          side effects
-                                                        (print, state)
+┌───────┐ Vec<Token> ┌────────┐ Vec<Expr> ┌─────────┐   ok   ┌─────────────┐
+│ Lexer │ ─────────▶ │ Parser │ ────────▶ │ Checker │ ─────▶ │ Interpreter │
+└───────┘            └────────┘           └─────────┘        └─────────────┘
+                                               │                    │
+                                               ▼                    ▼
+                                          type errors          side effects
+                                         (all at once)       (print, state)
 ```
 
 ## Modules
@@ -34,6 +33,7 @@ source text
 | `src/lexer.rs`        | Scans characters into tokens. Handles numbers, strings, identifiers, operators, comments, and newlines. |
 | `src/ast.rs`          | The `Expr` node type, plus `Function`, `Param` and `Type`. Everything is an expression (D2), so there is no statement type. |
 | `src/parser.rs`       | Recursive-descent parser: tokens → AST. Encodes operator precedence. |
+| `src/checker.rs`      | Static type checker (D17): infers the type of every expression and collects all type errors before anything runs. |
 | `src/interpreter.rs`  | Walks the AST and evaluates it. Owns the variable environment and the `Value` type. |
 | `src/main.rs`         | CLI entry point: file runner and REPL.                    |
 | `src/tests.rs`        | End-to-end tests: Aura source in, printed output or error out (`cargo test`). |
@@ -67,6 +67,25 @@ in the caller's scope, then swaps the whole scope stack for a single frame
 holding the parameters, so the body can't see the caller's variables. The
 caller's scopes come back when the call ends, whatever happens.
 
+### The type checker
+
+The checker walks the whole AST once, with the same scope stack and function
+table as the interpreter, but it holds types instead of values. Besides the
+five types a program can write, it has two of its own: `Never`, the type of
+`return`, `break` and `continue` (they fit anywhere, because nothing comes
+out of them), and `Unknown`, the type of something that already failed, which
+is accepted everywhere so one mistake is reported once.
+
+It also tracks whether each expression's value is used, which is what makes
+an `if` without `else` fine as a statement and an error as a value.
+
+In the REPL, the checker starts from the interpreter's global bindings and
+functions, so it always agrees with what actually ran, even after an input
+fails halfway at runtime.
+
+The interpreter keeps its own runtime type checks: it is the reference
+implementation, and a mismatch between the two would show up in its tests.
+
 ### Call depth
 
 The tree-walker uses the native stack for every nested call, so `main` runs it
@@ -76,7 +95,8 @@ interpreter stops at 10,000 nested calls with a clear error.
 ### Errors
 
 Every stage returns `Result<_, String>`. An error anywhere short-circuits and
-is printed by `main`. Inside the interpreter, `break` and `continue` travel the
+is printed by `main`. The checker is the exception: it collects every type
+error and returns them together, one per line. Inside the interpreter, `break` and `continue` travel the
 same way: evaluation returns a `Signal` (`Break`, `Continue`, `Return` or `Error`)
 that passes up through blocks and `if`s until a loop (or, for `Return`, the
 function call) catches it. The parser rejects a `break` or `continue` outside

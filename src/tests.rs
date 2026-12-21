@@ -41,7 +41,7 @@ fn assignment_needs_a_declaration() {
 
 #[test]
 fn a_binding_keeps_its_type() {
-    assert!(error("var n = 1\nn = \"one\"").contains("Cannot assign a String to 'n'"));
+    assert!(error("var n = 1\nn = \"one\"").contains("Cannot assign a String to 'n', which holds an Int"));
 }
 
 #[test]
@@ -95,8 +95,8 @@ fn if_without_else_is_nil() {
 
 #[test]
 fn conditions_must_be_bool() {
-    assert!(error("if 1 { print 1 }").contains("must be a Bool, found Int"));
-    assert!(error("while \"yes\" { break }").contains("must be a Bool, found String"));
+    assert!(error("if 1 { print 1 }").contains("must be a Bool, found an Int"));
+    assert!(error("while \"yes\" { break }").contains("must be a Bool, found a String"));
 }
 
 // --- while, break, continue, invariant ---
@@ -218,19 +218,19 @@ fn too_deep_recursion_is_a_clear_error() {
 fn arguments_are_checked() {
     let program = "fn half(x: Float) -> Float { x / 2.0 }\n";
     assert!(error(&format!("{}half(1.0, 2.0)", program)).contains("'half' takes 1 argument, got 2"));
-    assert!(error(&format!("{}half(4)", program)).contains("Argument 'x' of 'half' must be Float, found Int"));
+    assert!(error(&format!("{}half(4)", program)).contains("Argument 'x' of 'half' must be a Float, found an Int"));
 }
 
 #[test]
 fn the_return_value_is_checked() {
-    assert!(error("fn f() -> Int { \"no\" }\nf()").contains("'f' must return Int, but returned String"));
+    assert!(error("fn f() -> Int { \"no\" }\nf()").contains("'f' must return an Int, but returns a String"));
     assert!(error("fn f() { 5 }\nf()").contains("add `-> Int`"));
 }
 
 #[test]
 fn parameters_are_immutable() {
     let program = "fn inc(x: Int) -> Int {\n  x = x + 1\n  x\n}\ninc(1)";
-    assert!(error(program).contains("declared with `let`"));
+    assert!(error(program).contains("parameters are immutable"));
     let copy = "fn inc(x: Int) -> Int {\n  var y = x\n  y = y + 1\n  y\n}\nprint inc(1)";
     assert_eq!(output(copy), "2\n");
 }
@@ -272,4 +272,118 @@ fn signature_errors() {
 fn signatures_and_calls_can_span_lines() {
     let program = "fn add3(\n  a: Int,\n  b: Int,\n  c: Int,\n) -> Int\n{\n  a + b + c\n}\nprint add3(\n  1,\n  2,\n  3,\n)";
     assert_eq!(output(program), "6\n");
+}
+
+// --- The type checker (D17) ---
+
+#[test]
+fn nothing_runs_when_there_is_a_type_error() {
+    let mut interpreter = Interpreter::capturing();
+    let result = crate::run("print 1\nlet x = 1 + \"a\"", &mut interpreter);
+    assert!(result.unwrap_err().contains("Cannot add Int and String"));
+    assert_eq!(interpreter.output(), "");
+}
+
+#[test]
+fn every_type_error_is_reported_at_once() {
+    let message = error("let a = 1 + \"x\"\nlet b = not 5\nprint -\"y\"");
+    let lines: Vec<&str> = message.lines().collect();
+    assert_eq!(lines.len(), 3, "{}", message);
+    assert!(lines[0].contains("Cannot add Int and String"));
+    assert!(lines[1].contains("`not` must be a Bool"));
+    assert!(lines[2].contains("Cannot negate a String"));
+}
+
+#[test]
+fn a_failed_name_is_reported_once() {
+    let message = error("let a = missing\nprint a + 1\nprint a * 2");
+    assert_eq!(message.lines().count(), 1, "{}", message);
+    assert!(message.contains("Undefined variable 'missing'"));
+}
+
+#[test]
+fn types_are_checked_even_in_code_that_never_runs() {
+    assert!(error("if false { print 1 + true }").contains("Cannot add Int and Bool"));
+    let program = "fn never_called() -> Int { \"text\" }\nprint 1";
+    assert!(error(program).contains("must return an Int, but returns a String"));
+}
+
+#[test]
+fn arithmetic_types_follow_d9() {
+    assert!(error("var f = 1.5\nf = 1 + 2").contains("Cannot assign an Int to 'f', which holds a Float"));
+    assert_eq!(output("var f = 1.5\nf = 1 + 2.0\nf = 10 / 4\nprint f"), "2.5\n");
+    assert!(error("var n = 1\nn = 10 / 2").contains("Cannot assign a Float to 'n'"));
+    assert_eq!(output("var n = 1\nn = 10 // 3\nprint n"), "3\n");
+    assert_eq!(output("print \"a\" + \"b\""), "ab\n");
+}
+
+#[test]
+fn both_branches_of_an_if_must_agree() {
+    assert!(error("let x = if true { 1 } else { \"one\" }").contains("different types: Int and String"));
+    assert!(error("let x = if true { 1 } else { 1.0 }").contains("different types: Int and Float"));
+    // Even when the value isn't used (D17).
+    assert!(error("if true { 1 } else { print 2 }").contains("different types: Int and Nil"));
+}
+
+#[test]
+fn the_value_of_an_if_without_else_cant_be_used() {
+    assert!(error("let x = if true { 5 }").contains("has no `else`"));
+    assert!(error("print if true { 5 }").contains("has no `else`"));
+    assert!(error("fn f(c: Bool) -> Int {\n  if c { 1 }\n}").contains("has no `else`"));
+    // As a statement it is fine, whatever its branch holds.
+    assert_eq!(output("if true { 5 }\nif true { print 6 }"), "6\n");
+}
+
+#[test]
+fn jumps_fit_any_type() {
+    let program = "fn pick(c: Bool) -> Int {\n  if c { return 1 } else { 2 }\n}\nprint pick(true)\nprint pick(false)";
+    assert_eq!(output(program), "1\n2\n");
+    let always_returns = "fn f(c: Bool) -> Int {\n  if c { return 1 }\n  return 2\n}\nprint f(false)";
+    assert_eq!(output(always_returns), "2\n");
+    let in_loop = "var i = 0\nwhile true {\n  let step = if i < 3 { i } else { break }\n  i = step + 1\n}\nprint i";
+    assert_eq!(output(in_loop), "3\n");
+}
+
+#[test]
+fn return_values_are_checked_before_running() {
+    assert!(error("fn f() -> Int { return \"x\" }").contains("must return an Int, but returns a String"));
+    assert!(error("fn f() -> Int { return }").contains("this `return` has no value"));
+    assert!(error("fn f() { return 3 }").contains("add `-> Int`"));
+}
+
+#[test]
+fn comparing_different_types_is_an_error() {
+    assert!(error("print 1 == \"a\"").contains("Cannot compare Int and String with `==`"));
+    assert!(error("print nil != false").contains("Cannot compare Nil and Bool with `!=`"));
+    assert!(error("print \"a\" < \"b\"").contains("only numbers can be ordered"));
+    assert_eq!(output("print 1 == 1.0\nprint nil == nil\nprint \"a\" != \"b\""), "true\ntrue\ntrue\n");
+}
+
+#[test]
+fn calls_are_checked_before_running() {
+    let program = "fn half(x: Float) -> Float { x / 2.0 }\n";
+    assert!(error(&format!("{}print 1\nhalf(1)", program)).contains("must be a Float, found an Int"));
+    assert!(error("fn f() -> Int { 1 }\nlet s = f() + \"a\"").contains("Cannot add Int and String"));
+}
+
+#[test]
+fn values_from_values_dont_need_annotations() {
+    let program = "fn area(radius: Float) -> Float {\n  let pi = 3.14159\n  pi * radius * radius\n}\nprint area(1.0)";
+    assert_eq!(output(program), "3.14159\n");
+}
+
+#[test]
+fn later_inputs_are_checked_against_earlier_ones() {
+    // The same interpreter across calls, as the REPL does.
+    let mut interpreter = Interpreter::capturing();
+    crate::run("var n = 1\nfn twice(x: Int) -> Int { x * 2 }", &mut interpreter).unwrap();
+    let err = crate::run("n = \"one\"", &mut interpreter).unwrap_err();
+    assert!(err.contains("Cannot assign a String to 'n'"));
+    let err = crate::run("print twice(1.5)", &mut interpreter).unwrap_err();
+    assert!(err.contains("must be an Int, found a Float"));
+    // A failed input leaves nothing declared.
+    assert!(crate::run("let m = 2\nlet bad = m + \"x\"", &mut interpreter).is_err());
+    assert!(crate::run("print m", &mut interpreter).unwrap_err().contains("Undefined variable 'm'"));
+    crate::run("print twice(n)", &mut interpreter).unwrap();
+    assert_eq!(interpreter.output(), "2\n");
 }
