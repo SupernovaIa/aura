@@ -40,9 +40,9 @@ If anything doesn't fit, nothing runs and you get every type error at once.
 You only write types on function signatures; everywhere else Aura works them
 out (`let pi = 3.14159` is a `Float`).
 
-```
-let x = 1 + "a"      # error: Cannot add Int and String
-let y = not 3        # error: The operand of `not` must be a Bool, found an Int
+```aura error
+let x = 1 + "a"  # error: Cannot add Int and String
+let y = not 3    # error: The operand of `not` must be a Bool, found an Int
 ```
 
 This also covers code that never runs, like the branch of an `if false`.
@@ -53,9 +53,9 @@ invariant) still happen while running.
 
 Comments start with `#` and run to the end of the line.
 
-```
+```aura
 # This is a comment
-print "hi"   # trailing comments work too
+print "hi"  # trailing comments work too
 ```
 
 ## Values
@@ -80,10 +80,10 @@ escapes `\n`, `\t`, `\"`, and `\\`.
 Declare a binding with `let` (immutable) or `var` (mutable). Only a `var` can
 be reassigned with `=`, and it keeps the type of its first value.
 
-```
-let name = "Aura"     # immutable
-var count = 10        # mutable
-count = count + 1     # ok
+```aura
+let name = "Aura"  # immutable
+var count = 10     # mutable
+count = count + 1  # ok
 ```
 
 These are errors: reassigning a `let`, assigning to a name that was
@@ -94,26 +94,26 @@ same name twice in the same block.
 
 The usual operators, with standard precedence, plus parentheses for grouping:
 
-```
-print 2 + 3 * 4        # 14
-print (2 + 3) * 4      # 20
-print -5 + 2           # -3
+```aura
+print 2 + 3 * 4    # 14
+print (2 + 3) * 4  # 20
+print -5 + 2       # -3
 ```
 
 Arithmetic between two `Int`s produces an `Int`. If either operand is a `Float`,
 the `Int` is promoted and the result is a `Float`:
 
-```
-print 2 + 3            # 5     (Int)
-print 2 + 3.0          # 5.0   (Float)
+```aura
+print 2 + 3    # 5     (Int)
+print 2 + 3.0  # 5.0   (Float)
 ```
 
 There are two division operators:
 
-```
-print 10 / 4           # 2.5   -> / is always true division (Float)
-print 10 // 4          # 2     -> // is floor division (Int here)
-print 7.0 // 2         # 3.0   -> // on Floats floors to a Float
+```aura
+print 10 / 4    # 2.5   -> / is always true division (Float)
+print 10 // 4   # 2     -> // is floor division (Int here)
+print 7.0 // 2  # 3.0   -> // on Floats floors to a Float
 ```
 
 Dividing by zero is a runtime error, and `Int` overflow is a runtime error too
@@ -123,9 +123,9 @@ Dividing by zero is a runtime error, and `Int` overflow is a runtime error too
 
 The `+` operator concatenates strings:
 
-```
+```aura
 let greeting = "Hello" + ", " + "world"
-print greeting          # Hello, world
+print greeting  # Hello, world
 ```
 
 `+` requires both operands to be the same kind (two numbers or two strings);
@@ -135,11 +135,11 @@ mixing them is an error.
 
 Comparison operators return a boolean:
 
-```
-print 10 > 3            # true
-print 5 <= 5            # true
-print 2 + 2 == 4        # true
-print "a" != "b"        # true
+```aura
+print 10 > 3      # true
+print 5 <= 5      # true
+print 2 + 2 == 4  # true
+print "a" != "b"  # true
 ```
 
 `==` and `!=` compare two values of the same type, or two numbers
@@ -150,11 +150,11 @@ The logical operators are words: `and`, `or` and `not`. They take `Bool`
 values only (there is no truthiness: `not 0` is an error), and `and` / `or`
 short-circuit, so the right side only runs when it is needed.
 
-```
-print not false               # true
-print 1 < 2 and 2 < 3         # true
-print false and 1 // 0 == 0   # false, the division never runs
-print not 1 == 2              # true: `not` applies to the whole comparison
+```aura
+print not false              # true
+print 1 < 2 and 2 < 3        # true
+print false and 1 // 0 == 0  # false, the division never runs
+print not 1 == 2             # true: `not` applies to the whole comparison
 ```
 
 ## Printing
@@ -162,7 +162,9 @@ print not 1 == 2              # true: `not` applies to the whole comparison
 `print` evaluates an expression and writes it to standard output, followed by a
 newline.
 
-```
+```aura
+let pi = 3.14159
+let r = 2.0
 print "Area:"
 print pi * r * r
 ```
@@ -173,12 +175,12 @@ Braces make a block. A block is a scope: bindings declared inside end at the
 closing brace, and an inner block may declare a name that already exists
 outside, hiding it until the block ends. A block evaluates to its last item.
 
-```
+```aura
 let y = {
   let t = 4
   t * 2
 }
-print y                 # 8
+print y  # 8
 ```
 
 ## if / else
@@ -186,23 +188,25 @@ print y                 # 8
 No parentheses around the condition, and the braces are always required.
 The condition must be a `Bool`.
 
-```
-if x > 0 {
-  print "positive"
-} else if x < 0 {
-  print "negative"
-} else {
-  print "zero"
-}
+```aura
+let x = -3
+if x > 0 { print "positive" } else if x < 0 { print "negative" } else { print "zero" }
 ```
 
 `if` is an expression, so it can produce a value:
 
-```
+```aura
+let a = 3
+let b = 7
 let larger = if a > b { a } else { b }
 ```
 
-An `if` without `else` evaluates to `nil`.
+An `if` without `else` evaluates to `nil`, and its value can't be used:
+
+```aura error
+let a = 5
+let sign = if a > 0 { 1 }  # error: this `if` has no `else`
+```
 
 ## while
 
@@ -210,13 +214,13 @@ An `if` without `else` evaluates to `nil`.
 leaves the innermost loop and `continue` jumps to its next turn. A loop
 evaluates to `nil`. There is no `loop` keyword: write `while true`.
 
-```
+```aura
 var i = 0
 while true {
   i = i + 1
   if i == 2 { continue }
   if i > 4 { break }
-  print i               # 1, 3, 4
+  print i  # 1, 3, 4
 }
 ```
 
@@ -224,11 +228,10 @@ A loop can state an **invariant**: something true every time the loop
 reaches its condition. It goes between the condition and the block, and is
 checked at runtime for now (the verifier will prove it later, D12).
 
-```
+```aura
+let n = 3
 var k = 0
-while k < n invariant 0 <= k and k <= n {
-  k = k + 1
-}
+while k < n invariant 0 <= k and k <= n { k = k + 1 }
 ```
 
 ## Functions
@@ -237,18 +240,18 @@ Declare a function with `fn`, a type on every parameter and, after `->`, the
 type it returns. The result is the body's last expression; `return` leaves
 early.
 
-```
+```aura
 fn clamp(x: Int, lo: Int, hi: Int) -> Int {
   if x < lo { return lo }
   if x > hi { hi } else { x }
 }
 
-print clamp(42, 0, 10)   # 10
+print clamp(42, 0, 10)  # 10
 ```
 
 A function that returns nothing omits `-> Type`:
 
-```
+```aura
 fn greet(name: String) {
   print "Hello, " + name
 }
@@ -271,12 +274,8 @@ rules:
 
 Signatures and calls may span several lines, with a trailing comma:
 
-```
-fn add3(
-  a: Int,
-  b: Int,
-  c: Int,
-) -> Int {
+```aura
+fn add3(a: Int, b: Int, c: Int) -> Int {
   a + b + c
 }
 ```

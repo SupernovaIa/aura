@@ -1,0 +1,14 @@
+# FizzBuzz from 1 to 15
+var i = 0
+while i < 15 {
+  i = i + 1
+  if i // 15 * 15 == i {
+    print "FizzBuzz"
+  } else if i // 3 * 3 == i {
+    print "Fizz"
+  } else if i // 5 * 5 == i {
+    print "Buzz"
+  } else {
+    print i
+  }
+}

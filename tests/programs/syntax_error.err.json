@@ -1,0 +1,1 @@
+{"diagnostics":[{"code":"E102","severity":"error","stage":"syntax","message":"Unexpected '!'","help":"use `not` to negate; `!` only appears in `!=`","file":"syntax_error.aura","start":{"line":2,"column":7},"end":{"line":2,"column":8}}]}

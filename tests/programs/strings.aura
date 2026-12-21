@@ -1,0 +1,7 @@
+# Strings: joining and escapes
+let name = "Aura"
+print "Hello, " + name + "!"
+print "tab:\tend"
+print "quote: \"hi\""
+print "two\nlines"
+print "a" == "a"

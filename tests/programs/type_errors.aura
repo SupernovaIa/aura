@@ -1,0 +1,12 @@
+# Every type error is reported at once, and nothing runs
+print "this never prints"
+let count = 3
+if count { print count }
+let label = "total: " + count
+
+fn half(x: Float) -> Float {
+  x / 2.0
+}
+
+print half(count)
+count = 4

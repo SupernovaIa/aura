@@ -8,8 +8,9 @@ agents, with a Python/Ruby-flavored syntax, implemented in Rust.
 > [Rattle](https://github.com/anthropics/rattle), at a much smaller scale.
 > See the [design](docs/design.md) for the goals and the decisions behind them.
 >
-> Today Aura is a type-checked tree-walking interpreter (milestone 4); the
-> compiler and the verifier are on the [roadmap](docs/roadmap.md).
+> Today Aura is a type-checked tree-walking interpreter with tooling for
+> agents (milestone 5); the contracts, the compiler and the verifier are on
+> the [roadmap](docs/roadmap.md).
 
 ## Quick start
 
@@ -29,7 +30,7 @@ cargo run
 
 ## A taste of Aura
 
-```
+```aura
 print "Hello, Aura!"
 
 let radius = 3
@@ -40,12 +41,13 @@ print pi * radius * radius
 fn larger(a: Int, b: Int) -> Int {
   if a > b { a } else { b }
 }
-print larger(3, 7)                  # 7
+
+print larger(3, 7)  # 7
 
 # `if` is an expression
 let a = 3
 let b = 7
-print if a > b { a } else { b }     # 7
+print if a > b { a } else { b }  # 7
 
 # `while`, with an invariant checked on every turn
 let n = 5
@@ -55,7 +57,7 @@ while i < n invariant 0 <= i and i <= n {
   i = i + 1
   total = total + i
 }
-print total                         # 15
+print total  # 15
 ```
 
 Source files use the `.aura` extension.
@@ -73,12 +75,22 @@ Full documentation lives in [`docs/`](docs/):
 
 ## Status
 
-Milestones 1 to 4 are complete: numbers, strings, booleans, `let` / `var`
+Milestones 1 to 5 are complete: numbers, strings, booleans, `let` / `var`
 bindings, `if` / `else` and `while` as expressions, loop invariants checked at
 runtime, typed functions with recursion, a static type checker that reports
-every type error before running, a REPL and file execution. Next is the agent
-toolkit (error codes, `--json` diagnostics, `aura fmt`). See the [roadmap](docs/roadmap.md) for details.
-Run the tests with `cargo test`.
+every type error before running, errors with stable codes and positions
+(also as JSON), `aura check`, `aura fmt`, an Agent Skill, a REPL and file
+execution. Next are contracts (`requires` / `ensures`) checked at runtime.
+See the [roadmap](docs/roadmap.md) for details. Run the tests with
+`cargo test`.
+
+## For agents
+
+[`skills/aura/SKILL.md`](skills/aura/SKILL.md) is an
+[Agent Skill](https://agentskills.io) that teaches the language and the
+write, check, fix loop. To use it with Claude Code, copy or link the
+`skills/aura` folder into `~/.claude/skills/` (or a project's
+`.claude/skills/`).
 
 ## License
 

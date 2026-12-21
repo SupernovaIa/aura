@@ -1,0 +1,1 @@
+{"diagnostics":[{"code":"E302","severity":"error","stage":"runtime","message":"Division by zero","help":null,"file":"runtime_error.aura","start":{"line":3,"column":3},"end":{"line":3,"column":9}}]}

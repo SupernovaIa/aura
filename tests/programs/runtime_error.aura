@@ -1,0 +1,8 @@
+# Output before a runtime error is kept
+fn ratio(a: Int, b: Int) -> Int {
+  a // b
+}
+
+print ratio(10, 2)
+print ratio(1, 0)
+print "never"

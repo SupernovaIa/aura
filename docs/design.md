@@ -531,11 +531,15 @@ language in short, the mistakes agents tend to make (no truthiness, `not`
 instead of `!`, `let` versus `var`, an `if` without `else`), and the loop:
 write, `aura check --json`, fix, `aura run`. A test runs `aura check` on
 every code example in the skill and the language guide, so neither drifts
-from the language.
+from the language. Examples are marked ```` ```aura ```` (must pass) or
+```` ```aura error ```` (must fail, to show a mistake), and must also be
+formatted. The README's sample is checked the same way.
 
 **Program tests.** `tests/programs/` holds whole programs. Each `.aura` file
 sits next to its expected output (`.out`) or its expected diagnostics
-(`.err.json`).
+(`.err.json`), or both when a program prints and then fails at runtime.
+`AURA_BLESS=1 cargo test --test programs` writes them from the current
+behaviour, to review in the diff.
 
 **Out of scope for now:** warnings, a call trace in runtime errors,
 `aura explain` (`docs/errors.md` covers it) and recovering after a syntax
@@ -597,5 +601,6 @@ error to report more than one.
 ## Milestone alignment
 
 Design decisions gate implementation. Milestones 2 (control flow, D15),
-3 (functions, D16) and 4 (the type checker, D17) are done; milestone 5
-(the agent toolkit) is unblocked by D18. See [roadmap.md](roadmap.md).
+3 (functions, D16), 4 (the type checker, D17) and 5 (the agent toolkit,
+D18) are done. Milestone 6 (contracts at runtime) needs Q11 decided first.
+See [roadmap.md](roadmap.md).

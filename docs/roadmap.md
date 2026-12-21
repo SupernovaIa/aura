@@ -63,7 +63,7 @@ A new pass between the parser and the backend (D11), designed in D17.
 - [x] The REPL checks each input against earlier ones
 - [x] Update the language guide and the architecture
 
-## Milestone 5 — Agent toolkit, first cut (next)
+## Milestone 5 — Agent toolkit, first cut ✅ (done)
 
 Early, so agents can write Aura while the rest is built (D14), designed in
 D18. Three parts, one commit each.
@@ -87,11 +87,13 @@ Part 2 — the formatter:
 
 Part 3 — the skill and program tests:
 
-- [ ] The Aura Agent Skill in `skills/aura/SKILL.md`
-- [ ] A test that checks every code example in the skill and the guide
-- [ ] Program tests in `tests/programs/` (`.out` and `.err.json`)
+- [x] The Aura Agent Skill in `skills/aura/SKILL.md`
+- [x] A test that checks every code example in the skill, the guide and the
+      README, and that they are formatted
+- [x] Program tests in `tests/programs/` (`.out` and `.err.json`), plus the
+      examples running cleanly
 
-## Milestone 6 — Contracts at runtime
+## Milestone 6 — Contracts at runtime (next)
 
 Stage 1 of D12.
 

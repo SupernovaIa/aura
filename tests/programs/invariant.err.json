@@ -1,0 +1,1 @@
+{"diagnostics":[{"code":"E303","severity":"error","stage":"runtime","message":"Loop invariant violated","help":null,"file":"invariant.aura","start":{"line":3,"column":23},"end":{"line":3,"column":28}}]}

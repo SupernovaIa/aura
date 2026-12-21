@@ -1,0 +1,6 @@
+# A loop invariant is checked every time the loop reaches its condition
+var i = 0
+while i < 5 invariant i < 3 {
+  print i
+  i = i + 1
+}

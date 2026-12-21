@@ -714,3 +714,45 @@ fn the_examples_are_formatted() {
         assert_eq!(formatted(example), example);
     }
 }
+
+// --- Documentation examples (D18) ---
+
+/// The Aura code blocks of a Markdown document: (info string, code).
+fn code_blocks(doc: &str) -> Vec<(String, String)> {
+    let mut blocks = Vec::new();
+    let mut lines = doc.lines();
+    while let Some(line) = lines.next() {
+        let Some(info) = line.strip_prefix("```") else { continue };
+        let code: Vec<&str> = lines.by_ref().take_while(|l| !l.starts_with("```")).collect();
+        if info.starts_with("aura") {
+            blocks.push((info.to_string(), format!("{}\n", code.join("\n"))));
+        }
+    }
+    blocks
+}
+
+#[test]
+fn documentation_examples_check_and_are_formatted() {
+    let docs = [
+        ("skills/aura/SKILL.md", include_str!("../skills/aura/SKILL.md")),
+        ("docs/language-guide.md", include_str!("../docs/language-guide.md")),
+        ("README.md", include_str!("../README.md")),
+    ];
+    for (name, doc) in docs {
+        let blocks = code_blocks(doc);
+        assert!(!blocks.is_empty(), "{} has no ```aura blocks", name);
+        for (info, code) in blocks {
+            let result = crate::compile(&code, &Interpreter::new());
+            match info.as_str() {
+                "aura" => {
+                    if let Err(errors) = result {
+                        panic!("{}: this example fails:\n{}\n{}", name, code, describe(&errors));
+                    }
+                }
+                "aura error" => assert!(result.is_err(), "{}: this example should fail:\n{}", name, code),
+                other => panic!("{}: unknown block type ```{}", name, other),
+            }
+            assert_eq!(formatted(&code), code, "{}: run `aura fmt` on this example", name);
+        }
+    }
+}

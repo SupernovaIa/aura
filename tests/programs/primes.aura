@@ -1,0 +1,21 @@
+# Primes below 30, by trial division
+fn is_prime(n: Int) -> Bool {
+  if n < 2 { return false }
+  var d = 2
+  while d * d <= n {
+    if n // d * d == n { return false }
+    d = d + 1
+  }
+  true
+}
+
+var n = 0
+var count = 0
+while n < 30 invariant count <= n {
+  if is_prime(n) {
+    print n
+    count = count + 1
+  }
+  n = n + 1
+}
+print count

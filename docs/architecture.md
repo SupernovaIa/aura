@@ -40,6 +40,8 @@ source text
 | `src/main.rs`         | CLI entry point: file runner and REPL.                    |
 | `src/tests.rs`        | End-to-end tests: Aura source in, printed output or error out (`cargo test`). |
 | `tests/cli.rs`        | Tests of the `aura` command: subcommands, `--json` and exit codes. |
+| `tests/programs.rs`   | Runs every program in `tests/programs/` and compares its output and diagnostics with the `.out` and `.err.json` next to it. |
+| `skills/aura/`        | The Aura Agent Skill. Its examples are checked by `src/tests.rs`. |
 
 ## Key design points
 
