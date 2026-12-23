@@ -104,29 +104,31 @@ Stage 1 of D12, designed in D19.
 - [x] Errors with the broken clause and its values
 - [x] `aura fmt` lays out contracts
 
-## Milestone 7 — Contracts proven at compile time (next)
+## Milestone 7 — Contracts proven at compile time ✅ (done)
 
-Stage 2 of D12, designed in D19.
+Stage 2 of D12, designed in D19 and D20.
 
-- [ ] Translate functions and contracts to Z3 (first subset: `Int`, `Bool`, `if`, calls)
-- [ ] Modular verification: calls use the callee's contract
-- [ ] `assert` as a hint for the solver
-- [ ] Loops with invariants
-- [ ] Counterexamples in diagnostics, and a different error when the solver
+- [x] Translate functions and contracts to Z3: `Int`, `Bool`, `Float`,
+      `String`, `if`, calls, `return`
+- [x] Modular verification: calls use the callee's contract
+- [x] `assert` as a hint for the solver
+- [x] Loops with invariants, `break` and `continue`
+- [x] Counterexamples in diagnostics, and a different error when the solver
       gives up
-- [ ] `aura check` verifies
-- [ ] Overflow and division by zero as implicit obligations; drop the runtime
-      check when proven
-- [ ] Broken versions of the test programs, which must not prove
-- [ ] A page on what Aura guarantees and what it trusts
+- [x] `aura check` and `aura run` verify
+- [x] Broken versions of the test programs, which must not prove
+- [x] Random programs, to compare the verifier with the interpreter
+- [x] [A page](guarantees.md) on what Aura guarantees and what it trusts
 
-## Milestone 8 — Bytecode compiler and VM
+## Milestone 8 — Bytecode compiler and VM (next)
 
 Stage 1 of D10. The tree-walker stays as the reference implementation.
 
 - [ ] Bytecode format and VM in Rust
 - [ ] Compiler from the typed AST to bytecode
 - [ ] Differential tests: VM output must match the tree-walker
+- [ ] Overflow and division by zero as implicit obligations (D12); drop the
+      runtime check when proven
 - [ ] Benchmarks, to measure the speed-up
 
 ## Milestone 9 — Richer data
@@ -158,4 +160,5 @@ Things worth considering later, no commitment:
 - Pattern matching
 - A module / import system
 - Recursion with termination proofs
+- Several `invariant` clauses in a loop, one per line, as in a contract
 - Quantifiers over collections in contracts (`forall`)

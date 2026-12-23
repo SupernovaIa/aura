@@ -1,4 +1,4 @@
-# D19 — contracts, checked every time a function is called
+# D19 — contracts, proven before the program runs (D20)
 
 # `requires` is the caller's job; `ensures` is the function's
 fn mid(lo: Int, hi: Int) -> Int
@@ -34,3 +34,21 @@ fn saturating_add(a: Int, b: Int, max: Int) -> Int
 
 print saturating_add(2, 3, 9223372036854775807)                    # 5
 print saturating_add(9223372036854775807, 1, 9223372036854775807)  # 9223372036854775807
+
+# A loop is seen through its invariant: it says what `i` and `total` mean
+fn sum_to(n: Int) -> Int
+  requires n >= 0
+  ensures result == n * (n + 1) // 2
+{
+  var i = 0
+  var total = 0
+  while i < n invariant i <= n and total == i * (i + 1) // 2 {
+    i = i + 1
+    total = total + i
+  }
+  total
+}
+
+let total = sum_to(100)
+assert total == 5050
+print total  # 5050

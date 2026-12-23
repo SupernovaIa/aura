@@ -562,7 +562,13 @@ fn every_documented_example_gives_its_code() {
                     continue;
                 };
                 let example = example.split("```").next().unwrap();
-                let found = diagnostics(example);
+                // As `aura run` does, but E303 is only for the REPL.
+                let items = crate::compile(example, &Interpreter::new());
+                let found = match items.map(|items| crate::verifier::verify(&items)) {
+                    Ok(Err(crate::verifier::Failure::Program(found))) if code != "E303" => found,
+                    Ok(Err(crate::verifier::Failure::Solver(message))) => panic!("{}", message),
+                    _ => diagnostics(example),
+                };
                 assert_eq!(found[0].code.as_str(), code, "example:\n{}", example);
                 checked += 1;
             }
@@ -905,4 +911,13 @@ fn large_ints_compare_exactly() {
     // As Floats these two are equal.
     let (max, below) = (i64::MAX, i64::MAX - 1);
     assert_eq!(output(&format!("print {max} > {below}\nprint {max} <= {below}\nprint {max} == {below}")), "true\nfalse\nfalse\n");
+}
+
+#[test]
+fn assert_is_checked_at_runtime_too() {
+    assert_eq!(output("let x = 1\nassert x + 1 == 2\nprint x"), "1\n");
+    assert_eq!(located("let x = 1\nassert x == 2"), (Code::E407, 2, 8));
+    assert!(error("let x = 1\nassert x == 2").contains("This `assert x == 2` failed (x = 1)"));
+    assert_eq!(located("assert 1").0, Code::E205);
+    assert_eq!(formatted("if c { assert   x>0 }"), "if c { assert x > 0 }\n");
 }

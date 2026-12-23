@@ -6,8 +6,8 @@ Ruby: no semicolons, newlines separate statements, and `#` starts a comment.
 ## Running code
 
 ```sh
-aura run program.aura          # check, then run
-aura check program.aura        # check only, never runs
+aura run program.aura          # check and prove, then run
+aura check program.aura        # the same, without running
 aura check --json program.aura # errors as JSON, for tools and agents
 aura fmt program.aura          # format in place (--check only reports)
 aura                           # start the REPL
@@ -46,8 +46,8 @@ let y = not 3    # error: The operand of `not` must be a Bool, found an Int
 ```
 
 This also covers code that never runs, like the branch of an `if false`.
-Errors that depend on values (dividing by zero, `Int` overflow, a broken
-contract or loop invariant) still happen while running.
+Errors that depend on values (dividing by zero, `Int` overflow) still
+happen while running.
 
 ## Comments
 
@@ -226,7 +226,7 @@ while true {
 
 A loop can state an **invariant**: something true every time the loop
 reaches its condition. It goes between the condition and the block, and is
-checked at runtime for now (the verifier will prove it later, D12).
+proven before running, like the contracts below.
 
 ```aura
 let n = 3
@@ -297,13 +297,17 @@ fn mid(lo: Int, hi: Int) -> Int
 print mid(10, 20)  # 15
 ```
 
-Contracts are checked at runtime for now: `requires` on every call, before
-the body runs, and `ensures` on every way out. A broken one stops the program
-and shows the values:
+Aura **proves** contracts before the program runs, for every possible input.
+If one can't be proven, nothing runs, and the error shows values that break
+it:
 
 ```
-error[E403]: This call breaks `requires 0 <= lo and lo <= hi` of 'mid' (lo = 9, hi = 3)
+error[E403]: This call can break `requires 0 <= lo and lo <= hi` of 'mid' (lo = 9, hi = 3)
 ```
+
+Proving needs [Z3](https://github.com/Z3Prover/z3) installed (`brew install
+z3`, `apt install z3`); a program without contracts runs without it. The REPL
+doesn't prove anything: it checks contracts as it runs.
 
 - Several clauses of each kind are fine, and all must hold. Every `requires`
   goes before the first `ensures`.
@@ -314,7 +318,46 @@ error[E403]: This call breaks `requires 0 <= lo and lo <= hi` of 'mid' (lo = 9, 
 - Integers in a contract are exact: `a + b <= max` never overflows.
 - A function that never returns never breaks its `ensures`.
 
+Each function is proven on its own. A call is seen only through the
+function's contract, and a loop only through its invariant. So a function
+that others rely on needs an `ensures`, and a loop needs an invariant that
+says enough about the variables it changes:
+
+```aura
+fn sum_to(n: Int) -> Int
+  requires n >= 0
+  ensures result == n * (n + 1) // 2
+{
+  var i = 0
+  var total = 0
+  while i < n invariant i <= n and total == i * (i + 1) // 2 {
+    i = i + 1
+    total = total + i
+  }
+  total
+}
+```
+
+When the loop ends, `i < n` is false and `i <= n` is true, so `i` is `n`, and
+the invariant about `total` becomes the `ensures`.
+
+`assert` states something that must be true at that point. It is proven too,
+and helps the solver with a step in between:
+
+```aura
+fn f(x: Int) -> Int
+  requires x > 2
+  ensures result > 4
+{
+  let y = x * x
+  assert y > 8
+  y - 4
+}
+```
+
+See [what Aura guarantees](guarantees.md), and what it doesn't.
+
 ## What's not here yet
 
-Proving contracts before running, collections and `for` loops are on the
+Collections and `for` loops are on the
 [roadmap](roadmap.md) but not implemented yet.

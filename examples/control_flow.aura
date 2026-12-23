@@ -30,7 +30,7 @@ while true {
 }
 print odd_sum  # 1 + 3 + 5 + 7 + 9 = 25
 
-# A loop invariant is checked every time the loop reaches its condition
+# A loop invariant is true every time the loop reaches its condition
 let n = 5
 var k = 0
 var total = 0

@@ -14,10 +14,14 @@ mod fmt;
 mod interpreter;
 mod lexer;
 mod parser;
+mod solver;
 mod token;
+mod verifier;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod verifier_tests;
 
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -36,15 +40,16 @@ pub const INTERPRETER_STACK: usize = 1024 * 1024 * 1024;
 const USAGE: &str = "\
 Usage:
   aura                       open the REPL
-  aura run [--json] FILE     check a file, then run it
-  aura check [--json] FILE   check a file without running it
+  aura run [--json] FILE     check a file and prove its contracts, then run it
+  aura check [--json] FILE   the same, without running it
   aura fmt FILE...           format files in place
   aura fmt --check FILE...   only report the files that aren't formatted
   aura help                  show this message
 
 Errors go to standard error; with --json, as one JSON document.";
 
-/// Exit codes (D18): the program has errors, or the command was misused.
+/// Exit codes (D18): the program has errors, or the command couldn't do its
+/// job (it was misused, or Z3 is missing).
 const PROGRAM_ERRORS: u8 = 1;
 const USAGE_ERROR: u8 = 2;
 
@@ -100,12 +105,26 @@ fn cli(args: &[String]) -> ExitCode {
     };
 
     let mut interpreter = Interpreter::new();
-    let result = if command == "run" {
-        run(&source, &mut interpreter).map(|_| ())
-    } else {
-        compile(&source, &interpreter).map(|_| ())
+    let result = compile(&source, &interpreter)
+        .map_err(verifier::Failure::Program)
+        .and_then(|items| verifier::verify(&items).map(|()| items))
+        .and_then(|items| {
+            if command == "run" {
+                interpreter
+                    .run(&items)
+                    .map_err(|e| verifier::Failure::Program(vec![e]))?;
+            }
+            Ok(())
+        });
+    let diagnostics = match result {
+        Ok(()) => Vec::new(),
+        Err(verifier::Failure::Program(diagnostics)) => diagnostics,
+        // Nothing is wrong with the program, so there is no diagnostic.
+        Err(verifier::Failure::Solver(message)) => {
+            eprintln!("error: {}", message);
+            return ExitCode::from(USAGE_ERROR);
+        }
     };
-    let diagnostics = result.err().unwrap_or_default();
     if json {
         eprintln!("{}", diagnostic::to_json(&diagnostics, path));
     } else if !diagnostics.is_empty() {
@@ -262,6 +281,7 @@ fn compile(source: &str, interpreter: &Interpreter) -> Result<Vec<Expr>, Vec<Dia
 }
 
 /// Compile a chunk of source, then run it; returns the value of its last item.
+/// The REPL doesn't prove contracts: the interpreter checks them (D20).
 fn run(source: &str, interpreter: &mut Interpreter) -> Result<Value, Vec<Diagnostic>> {
     let items = compile(source, interpreter)?;
     interpreter.run(&items).map_err(|e| vec![e])

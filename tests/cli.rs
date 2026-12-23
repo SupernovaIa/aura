@@ -135,3 +135,30 @@ fn fmt_misuse_exits_2() {
     assert_eq!(aura(&["fmt"]).status.code(), Some(2));
     assert_eq!(aura(&["fmt", "--width", "x.aura"]).status.code(), Some(2));
 }
+
+#[test]
+fn run_and_check_prove_contracts_before_running() {
+    let path = program("broken.aura", "print \"hi\"\nlet x = 1\nassert x == 2\n");
+    for command in ["run", "check"] {
+        let out = aura(&[command, "--json", path.to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(text(&out.stdout), "");
+        assert!(text(&out.stderr).contains("\"code\":\"E407\""), "{}", text(&out.stderr));
+    }
+}
+
+#[test]
+fn only_programs_with_contracts_need_z3() {
+    let without_z3 = |path: &PathBuf| {
+        Command::new(env!("CARGO_BIN_EXE_aura"))
+            .args(["run", path.to_str().unwrap()])
+            .env("PATH", "")
+            .output()
+            .unwrap()
+    };
+    let plain = without_z3(&program("plain.aura", "print \"hi\"\n"));
+    assert_eq!((plain.status.code(), text(&plain.stdout)), (Some(0), "hi\n".to_string()));
+    let contract = without_z3(&program("contract.aura", "print \"hi\"\nassert true\n"));
+    assert_eq!((contract.status.code(), text(&contract.stdout)), (Some(2), String::new()));
+    assert!(text(&contract.stderr).contains("brew install z3"), "{}", text(&contract.stderr));
+}

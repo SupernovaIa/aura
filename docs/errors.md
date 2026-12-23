@@ -5,6 +5,10 @@ meaning and is never reused. `E1xx` are syntax errors, `E2xx` type errors
 (found before anything runs), `E3xx` runtime errors and `E4xx` contract
 errors.
 
+`aura check` and `aura run` find `E403`, `E404`, `E406` and `E407` before
+running, with values that break the clause (D20). The REPL finds them as it
+runs, and a false invariant is `E303` there.
+
 Each entry has an example that produces the error and how to fix it. A test
 runs every example and checks that it gives its code, so this page can't
 drift from the language.
@@ -324,6 +328,8 @@ Check the divisor first: `if parts != 0 { … }`.
 ## E303 — Loop invariant violated
 
 An `invariant` must hold every time the loop reaches its condition (D15).
+Only the REPL gives this error: `aura run` and `aura check` prove invariants
+first, and report `E406`.
 
 ```aura
 var i = 0
@@ -392,8 +398,8 @@ Rename the parameter.
 
 ## E403 — Broken `requires`
 
-A call doesn't meet what the function requires. The error points at the call
-and shows the values; the function's body didn't run.
+A call can fail to meet what the function requires. The error points at the
+call and shows values that break it.
 
 ```aura
 fn divide(a: Int, b: Int) -> Int
@@ -409,7 +415,7 @@ the function that makes the call.
 
 ## E404 — Broken `ensures`
 
-A function returned something its contract rules out.
+A function can return something its contract rules out.
 
 ```aura
 fn larger(a: Int, b: Int) -> Int
@@ -435,3 +441,46 @@ cube(9223372036854775807)
 ```
 
 Bound the values in an earlier clause: `requires x < 1000000`.
+
+## E406 — Invariant can't be proven
+
+A loop's `invariant` can be false when the loop starts, or after one turn. The
+message says which.
+
+```aura
+var i = 0
+while i < 3 invariant i < 3 {
+  i = i + 1
+}
+```
+
+Fix the loop or the invariant: here, `i <= 3`. If the values shown can't
+happen, the invariant leaves something out. The verifier only knows what the
+invariant says about the variables the loop changes, so add the missing fact.
+
+## E407 — `assert` can fail
+
+```aura
+fn f(x: Int) {
+  let y = x * 2
+  assert y > x
+}
+```
+
+Fix the code before it, or the `assert`. Here it fails when `x` is 0 or less.
+
+## E408 — The solver gave up
+
+Z3 could neither prove the clause nor find a case where it fails. It usually
+means multiplying variables together.
+
+```aura
+fn f(a: Int, b: Int, c: Int)
+  requires a > 1 and b > 1 and c > 1
+{
+  assert a * a * a + b * b * b != c * c * c
+}
+```
+
+Add an `assert` with a simpler step before it, or write a simpler clause. The
+clause may still be true, or false.

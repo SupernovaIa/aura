@@ -232,7 +232,7 @@ impl Checker {
         self.in_contract = false;
     }
 
-    /// A clause of a contract, or a loop invariant: a `Bool` made only of
+    /// A clause of a contract, a loop invariant or an `assert`: a `Bool` made only of
     /// what a contract can contain.
     fn clause(&mut self, clause: &Expr, what: &str) {
         let violations = contract::violations(clause);
@@ -337,6 +337,10 @@ impl Checker {
             }
             ExprKind::Print(value) => {
                 self.expr(value, true);
+                Ty::Nil
+            }
+            ExprKind::Assert(clause) => {
+                self.clause(clause, "An `assert`");
                 Ty::Nil
             }
             ExprKind::Declare {

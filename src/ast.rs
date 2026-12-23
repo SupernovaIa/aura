@@ -58,6 +58,9 @@ pub enum ExprKind {
     Grouping(Box<Expr>),
     /// `print <expr>`
     Print(Box<Expr>),
+    /// `assert <clause>`: something that must be true here, and that the
+    /// verifier may use from here on (D20).
+    Assert(Box<Expr>),
     /// `let name = <expr>` (immutable) or `var name = <expr>` (mutable).
     Declare {
         name: String,

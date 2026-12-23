@@ -1,6 +1,6 @@
 ---
 name: aura
-description: Write, check, run and format programs in Aura, a small statically typed language with Python/Ruby-flavored syntax (`.aura` files). Use when creating or editing `.aura` files, running the `aura` command, or fixing Aura errors (codes E101 to E405).
+description: Write, check, run and format programs in Aura, a small statically typed language with Python/Ruby-flavored syntax (`.aura` files). Use when creating or editing `.aura` files, running the `aura` command, or fixing Aura errors (codes E101 to E408).
 ---
 
 # Writing Aura
@@ -11,8 +11,10 @@ error has a stable code.
 
 ## The loop
 
-1. Write the program.
-2. Run `aura check --json prog.aura`. It never runs the program. The
+1. Write the program, with a contract on every function that has something
+   to promise.
+2. Run `aura check --json prog.aura`. It checks types and proves every
+   contract, without running the program. It needs `z3` installed. The
    diagnostics come on **standard error** as one JSON document,
    `{"diagnostics":[...]}`; each has `code`, `message`, `help` (or `null`),
    `stage` and `start` / `end` (line and column, from 1; `end` is just past
@@ -21,7 +23,7 @@ error has a stable code.
    at the first one, so check again after fixing it. Follow `help` when it is
    there.
 4. Run `aura run prog.aura`. Standard output carries only what the program
-   prints; runtime errors (`E3xx`, `E403` to `E405`) go to standard error.
+   prints; runtime errors (`E3xx`, `E405`) go to standard error.
 5. Run `aura fmt prog.aura` before handing the file over. There are no style
    options.
 
@@ -99,14 +101,31 @@ The rules that matter:
 ## Contracts
 
 - Every `requires` goes before the first `ensures`, one clause per line.
-  Several clauses must all hold. They are checked at runtime on every call.
+  Several clauses must all hold. They are proven before the program runs, for
+  every input.
 - A clause, like a loop `invariant`, is a `Bool` formula: values, names,
   arithmetic, comparisons, `and`, `or`, `not`. No calls, `if` or blocks. For
   "if a then b", write `not a or b`.
 - It sees only the parameters and, in an `ensures`, `result`. Its integers
   never overflow.
-- `E403` is the caller's mistake: fix the call. `E404` is the function's: fix
-  the body.
+- A call is seen only through the callee's contract. If a caller needs a fact
+  about the result, the callee has to `ensures` it.
+- A loop is seen only through its `invariant`. It must hold before the first
+  turn and after each one, and together with the exit condition it must imply
+  what comes next. Say everything you need about each variable the loop
+  assigns: its bounds (`0 <= i and i <= n`) and its meaning
+  (`total == i * (i + 1) // 2`).
+- `assert clause` is proven where it stands and can be used afterwards. Use
+  it as a step when the solver gives up (`E408`).
+
+An error comes with values that break the clause. First ask whether they can
+really happen:
+
+- They can: it is a bug. `E403` is fixed in the caller, `E404` in the body,
+  `E406` in the loop, `E407` in the code before the `assert`.
+- They can't: a fact is missing. Strengthen the loop's `invariant` or the
+  callee's `ensures`, never the clause that failed.
+
 - Never weaken or delete a contract to make a program pass. If you think the
   contract itself is wrong, say so and explain why.
 
@@ -134,9 +153,8 @@ The rules that matter:
 ## Not in Aura yet
 
 Lists and maps, `for`, string conversion or formatting, reading input,
-function values, `match`, modules, `assert` and proving contracts before
-running are planned but don't exist. Don't invent them: if a task needs
-one, say so.
+function values, `match` and modules are planned but don't exist. Don't
+invent them: if a task needs one, say so.
 
 ## Error codes
 

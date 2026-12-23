@@ -5,7 +5,7 @@ use std::fmt::{self, Write};
 
 /// A position in the source. Both line and column count from 1; a column
 /// counts characters, not bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Pos {
     pub line: usize,
     pub column: usize,
@@ -87,12 +87,15 @@ pub enum Code {
     E303,
     E304,
     E305,
-    // Contracts: the checker and the interpreter.
+    // Contracts: the checker, the verifier and the interpreter.
     E401,
     E402,
     E403,
     E404,
     E405,
+    E406,
+    E407,
+    E408,
 }
 
 impl Code {
@@ -136,6 +139,9 @@ impl Code {
         Code::E403,
         Code::E404,
         Code::E405,
+        Code::E406,
+        Code::E407,
+        Code::E408,
     ];
 
     /// The code as written: `E203`.

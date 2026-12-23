@@ -6,8 +6,7 @@ directly. There is no bytecode and no compilation step — this is the simplest
 design that runs real programs, which makes it ideal for learning.
 
 > **Where this is heading.** This page describes the code as it is today.
-> Aura is moving to a compiled and verified design: a contract verifier (D12)
-> next to the type checker, and a bytecode VM (D10) as the backend. The tree-walker stays as the
+> Aura is moving to a compiled design: a bytecode VM (D10) as the backend. The tree-walker stays as the
 > reference implementation. See [design.md](design.md).
 
 ## The pipeline
@@ -16,13 +15,13 @@ design that runs real programs, which makes it ideal for learning.
 source text
     │
     ▼
-┌───────┐ Vec<Token> ┌────────┐ Vec<Expr> ┌─────────┐   ok   ┌─────────────┐
-│ Lexer │ ─────────▶ │ Parser │ ────────▶ │ Checker │ ─────▶ │ Interpreter │
-└───────┘            └────────┘           └─────────┘        └─────────────┘
-                                               │                    │
-                                               ▼                    ▼
-                                          type errors          side effects
-                                         (all at once)       (print, state)
+┌───────┐ Vec<Token> ┌────────┐ Vec<Expr> ┌─────────┐ ok ┌──────────┐ ok ┌─────────────┐
+│ Lexer │ ─────────▶ │ Parser │ ────────▶ │ Checker │ ─▶ │ Verifier │ ─▶ │ Interpreter │
+└───────┘            └────────┘           └─────────┘    └──────────┘    └─────────────┘
+                                               │           │      ▲             │
+                                               ▼           ▼      ▼             ▼
+                                          type errors  contract   Z3       side effects
+                                         (all at once)  errors            (print, state)
 ```
 
 ## Modules
@@ -35,11 +34,14 @@ source text
 | `src/parser.rs`       | Recursive-descent parser: tokens → AST. Encodes operator precedence. |
 | `src/checker.rs`      | Static type checker (D17): infers the type of every expression and collects all type errors before anything runs. |
 | `src/contract.rs`     | Contract clauses (D19): what they may contain, and how they are evaluated, with exact integers. |
+| `src/verifier.rs`     | The verifier (D20): turns each clause that must hold into a question for the solver. |
+| `src/solver.rs`       | Runs `z3`, asks the questions and reads the answers and counterexamples. |
 | `src/diagnostic.rs`   | Positions and spans, the error codes, and how errors print: for people (Rust style) or as JSON. |
 | `src/fmt.rs`          | `aura fmt`: prints the AST back out in the one layout, putting the comments back in place. |
 | `src/interpreter.rs`  | Walks the AST and evaluates it. Owns the variable environment and the `Value` type. |
 | `src/main.rs`         | CLI entry point: file runner and REPL.                    |
 | `src/tests.rs`        | End-to-end tests: Aura source in, printed output or error out (`cargo test`). |
+| `src/verifier_tests.rs` | Programs that must prove, broken versions that must not, and random programs. |
 | `tests/cli.rs`        | Tests of the `aura` command: subcommands, `--json` and exit codes. |
 | `tests/programs.rs`   | Runs every program in `tests/programs/` and compares its output and diagnostics with the `.out` and `.err.json` next to it. |
 | `skills/aura/`        | The Aura Agent Skill. Its examples are checked by `src/tests.rs`. |
@@ -103,6 +105,32 @@ typing a clause, so the evaluator only meets formulas.
 A call evaluates every `requires` with the parameters as the only scope, runs
 the body, and evaluates every `ensures` in the same scope plus `result`. A
 `return` has been caught by then, so every way out is covered.
+
+### The verifier
+
+The verifier walks each function once, like the interpreter, but variables
+hold formulas instead of values. Next to them it keeps a list of facts: the
+`requires`, the condition of the branch it is in, what each call ensures. At
+every clause that must hold it saves a question, "do these facts imply this
+clause?", and then takes the clause as one more fact.
+
+After an `if`, the two states become one: a variable that differs is worth
+"this if the condition was true, that otherwise", and a fact from one branch
+only counts when that branch was taken. This keeps the work proportional to
+the size of the function, not to its number of paths. A path that ends in
+`return`, `break` or `continue` has no value (`None`), so it drops out of the
+join.
+
+At a loop, every variable it assigns becomes unknown, and the invariant is
+the only thing known about it. The body is then walked once, for any turn.
+
+The questions of the whole program go to one `z3` process, separated by
+`(reset)`. To prove a clause, Aura asks for values that meet the facts and
+break the clause: "unsat" means there are none, so it is proven, and "sat"
+comes with the counterexample.
+
+To try the verifier on many more random programs than the tests do:
+`AURA_FUZZ=600 AURA_SEED=7 cargo test random -- --nocapture`.
 
 ### The formatter
 

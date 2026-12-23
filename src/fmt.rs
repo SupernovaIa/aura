@@ -168,7 +168,7 @@ fn has_construct(expr: &Expr) -> bool {
         ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
             has_construct(left) || has_construct(right)
         }
-        ExprKind::Grouping(inner) | ExprKind::Print(inner) => has_construct(inner),
+        ExprKind::Grouping(inner) | ExprKind::Print(inner) | ExprKind::Assert(inner) => has_construct(inner),
         ExprKind::Declare { value, .. } | ExprKind::Assign { value, .. } => has_construct(value),
         ExprKind::Return(value) => value.as_deref().is_some_and(has_construct),
         ExprKind::Call { args, .. } => args.iter().any(has_construct),
@@ -361,6 +361,7 @@ impl Formatter {
                 self.infix(left, logical_symbol(*op), right, level, col)
             }
             ExprKind::Print(value) => self.prefixed("print ", value, level, col),
+            ExprKind::Assert(clause) => self.prefixed("assert ", clause, level, col),
             ExprKind::Declare {
                 name,
                 mutable,
@@ -410,6 +411,7 @@ impl Formatter {
                 format!("{} {} {}", self.flat(left)?, logical_symbol(*op), self.flat(right)?)
             }
             ExprKind::Print(value) => format!("print {}", self.flat(value)?),
+            ExprKind::Assert(clause) => format!("assert {}", self.flat(clause)?),
             ExprKind::Declare {
                 name,
                 mutable,

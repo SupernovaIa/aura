@@ -8,12 +8,14 @@ agents, with a Python/Ruby-flavored syntax, implemented in Rust.
 > [Rattle](https://github.com/anthropics/rattle), at a much smaller scale.
 > See the [design](docs/design.md) for the goals and the decisions behind them.
 >
-> Today Aura is a type-checked tree-walking interpreter with tooling for
-> agents, and contracts are checked at runtime (milestone 6); the verifier
-> that proves them and the compiler are on
-> the [roadmap](docs/roadmap.md).
+> Today Aura checks types, proves contracts with Z3 and runs programs with a
+> tree-walking interpreter (milestone 7); the compiler is on the
+> [roadmap](docs/roadmap.md).
 
 ## Quick start
+
+You need Rust and, to prove contracts, [Z3](https://github.com/Z3Prover/z3)
+(`brew install z3` or `apt install z3`).
 
 ```sh
 # Run a file
@@ -45,7 +47,7 @@ fn larger(a: Int, b: Int) -> Int {
 
 print larger(3, 7)  # 7
 
-# A contract, checked on every call
+# A contract, proven before the program runs
 fn mid(lo: Int, hi: Int) -> Int
   requires lo <= hi
   ensures lo <= result and result <= hi
@@ -82,17 +84,17 @@ Full documentation lives in [`docs/`](docs/):
 - [Grammar](docs/grammar.md) — syntax reference and grammar
 - [Errors](docs/errors.md) — every error code, with an example and a fix
 - [Architecture](docs/architecture.md) — how the interpreter is built
+- [Guarantees](docs/guarantees.md) — what a verified program promises, and what it trusts
 - [Roadmap](docs/roadmap.md) — what's done and what's next
 
 ## Status
 
-Milestones 1 to 6 are complete: numbers, strings, booleans, `let` / `var`
-bindings, `if` / `else` and `while` as expressions, loop invariants checked at
-runtime, typed functions with recursion, a static type checker that reports
+Milestones 1 to 7 are complete: numbers, strings, booleans, `let` / `var`
+bindings, `if` / `else` and `while` as expressions, loop invariants, typed functions with recursion, a static type checker that reports
 every type error before running, errors with stable codes and positions
 (also as JSON), `aura check`, `aura fmt`, an Agent Skill, a REPL and file
-execution, and contracts (`requires` / `ensures`) checked at runtime. Next is
-the verifier, which proves them before the program runs.
+execution, and contracts (`requires` / `ensures` / `assert`) proven before the
+program runs. Next is a bytecode compiler and VM.
 See the [roadmap](docs/roadmap.md) for details. Run the tests with
 `cargo test`.
 

@@ -232,6 +232,7 @@ impl Lexer {
             "false" => Token::False,
             "nil" => Token::Nil,
             "print" => Token::Print,
+            "assert" => Token::Assert,
             "let" => Token::Let,
             "var" => Token::Var,
             "if" => Token::If,

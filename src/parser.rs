@@ -1,7 +1,7 @@
 //! Recursive-descent parser: turns tokens into an AST.
 //!
 //! A program is a sequence of items separated by newlines. Items are
-//! expressions (D2); `print`, `let`/`var`, assignment, `break`, `continue`,
+//! expressions (D2); `print`, `assert`, `let`/`var`, assignment, `break`, `continue`,
 //! `return` and `fn` are only allowed at item level, and `fn` only at the top
 //! level (D16).
 //!
@@ -83,6 +83,11 @@ impl Parser {
                 self.advance();
                 let value = self.expression()?;
                 Ok(self.node(ExprKind::Print(Box::new(value)), start))
+            }
+            Token::Assert => {
+                self.advance();
+                let clause = self.expression()?;
+                Ok(self.node(ExprKind::Assert(Box::new(clause)), start))
             }
             Token::Let | Token::Var => {
                 let mutable = self.check(&Token::Var);

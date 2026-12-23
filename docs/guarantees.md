@@ -1,0 +1,36 @@
+# What Aura guarantees
+
+When `aura check` accepts a program, or `aura run` starts it, this is proven
+for every possible input, not only the ones you tried:
+
+- Every call meets what the function `requires`.
+- Every time a function returns, what it `ensures` is true.
+- Every loop `invariant` and every `assert` is true whenever it is reached.
+- There are no type errors.
+
+## What it doesn't guarantee
+
+- **That the program ends.** A function that never returns never breaks its
+  `ensures`, and neither does one that calls itself forever.
+- **That it never stops with an error.** Overflow, division by zero, ordering
+  a NaN and too many nested calls still stop the program at runtime. A clause
+  whose numbers don't fit in 128 bits does too (`E405`).
+- **Anything you didn't write.** A function without an `ensures` promises
+  nothing. A `requires` that no value can meet makes the rest of its contract
+  meaningless: the function can never be called.
+- **How long it takes, or how much memory it uses.**
+- **The REPL.** It checks contracts as it runs, but proves nothing.
+
+To trust a program you still need to read its contracts, but not its bodies.
+
+## What you have to trust
+
+- **Aura itself**: the parser, the type checker, the verifier's translation of
+  the program and the interpreter. They are tested, not proven. One of the
+  tests writes random programs and checks that the verifier and the
+  interpreter agree.
+- **Z3**, the solver that does the proving.
+- **The Rust compiler, the operating system and the processor.**
+
+Rattle, which inspired Aura, trusts much less: it verifies its compiler down
+to the machine code. That is out of scope here (D12).

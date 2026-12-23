@@ -286,6 +286,17 @@ impl Interpreter {
                 }
                 Ok(Value::Nil)
             }
+            ExprKind::Assert(clause) => {
+                if !self.holds(clause)? {
+                    let message = format!(
+                        "This `assert {}` failed{}",
+                        contract::text(clause),
+                        self.values_in(clause)
+                    );
+                    return Err(Diagnostic::new(Code::E407, clause.span, message).into());
+                }
+                Ok(Value::Nil)
+            }
             ExprKind::Declare {
                 name,
                 mutable,
