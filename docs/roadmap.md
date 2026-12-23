@@ -134,7 +134,7 @@ implementation and runs the REPL.
 - [x] Measure what dropping proven checks would give: too little in a VM, so
       it moves to milestone 10
 
-## Milestone 9 — Richer data (in progress)
+## Milestone 9 — Richer data (done)
 
 Lists, designed in D23:
 
@@ -145,10 +145,14 @@ Lists, designed in D23:
 - [x] Small counterexamples
 - [x] Random programs with lists, for the verifier and the VM
 
-Maps:
+Maps, designed in D24:
 
-- [ ] Design: what reading a missing key does
-- [ ] Maps in every stage
+- [x] Decide what reading a missing key does: it stops the program
+- [x] Maps: literals, reading, changing and adding keys, `in`, `keys`, `len`,
+      `==`, in every stage
+- [x] Contracts about maps, proven, with small counterexamples
+- [x] Clauses about strings without Z3's theory of strings, which gave up on them
+- [x] Random programs with maps, for the verifier and the VM
 
 ## Milestone 10 — Native code
 
@@ -175,5 +179,5 @@ Things worth considering later, no commitment:
 - Pattern matching
 - A module / import system
 - Recursion with termination proofs
-- Slices, removing items from a list, `len` of a string
+- Slices, removing items from a list or keys from a map, `len` of a string
 - Knowing without an invariant that `xs[i] = v` keeps the length of `xs`

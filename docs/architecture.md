@@ -137,6 +137,21 @@ list written as `[a, b]` keeps its items apart, so comparing it with another
 one or indexing it with a number needs no quantifier. What the array has
 outside the size is never looked at.
 
+A map is the list of its keys, an array with the position of each key in that
+list, and an array with the values (D24). `k in m` asks whether the position of
+`k` is inside the list and `k` is there, with no quantifier. The arrays also say
+something about keys that aren't there, which means nothing.
+
+When the solver gives up on a clause about lists or maps, Aura asks again with
+at most two items in each one, written out one by one. That proves nothing, but
+it often finds a case where the clause fails.
+
+Z3's own theory of strings goes round in circles with lists and maps of
+strings. So every question first goes with an unknown type `Text` in its
+place, which only knows which strings are equal. That is enough unless the
+question joins strings: then a proof still counts, and otherwise Aura asks
+again with real strings.
+
 The questions of the whole program go to one `z3` process, separated by
 `(reset)`. To prove a clause, Aura asks for values that meet the facts and
 break the clause: "unsat" means there are none, so it is proven, and "sat"
@@ -165,13 +180,18 @@ Conditions compile to jumps, not to values: `if a < b and c` needs no `Bool`
 in a register. A loop's condition goes after its body, so each turn takes one
 jump.
 
-Numbers and objects (strings and lists) have separate registers. A list is
+Numbers and objects (strings, lists and maps) have separate registers. A list is
 shared by every register that holds it, and a change copies it only if it has
 another owner (`Rc::make_mut`). So a forgotten register would make every
 change copy the whole list: the compiler emits a `Drop` when it releases a
 register with a list, and a call empties its own registers when it returns.
 For the same reason, `grid[i][j] = v` takes the row out, changes it and puts it
 back. `xs = xs + [v]` has its own instruction.
+
+A map is two lists, its keys and its values, plus a hash table with the position
+of each key, so `keys(m)` copies nothing. Reading `m[k]` takes two
+instructions: one finds the position and the other reads the value. The hash
+is a fast one that doesn't resist keys chosen to collide.
 
 The VM keeps the registers of all calls in one array, and a call only moves
 where its part starts. It uses no native stack, so deep recursion ends in
@@ -191,7 +211,7 @@ cargo test --release benchmark -- --ignored --nocapture
 `aura fmt` lexes with `tokenize_with_comments`, which keeps the comments
 the parser never sees, parses, and prints the AST back out. Literals are
 copied from the source by their span, so `1e3` and `"\t"` stay as written.
-Each block, `if`, loop, call and list first tries its one-line form and falls
+Each block, `if`, loop, call, list and map first tries its one-line form and falls
 back to several lines when it doesn't fit in 100 columns or holds a comment.
 Comments are written in source order: those before an item go above it, the
 one at the end of its line after it, and any left at the end of a block

@@ -1099,3 +1099,99 @@ fn fmt_lists_and_loops() {
     assert_eq!(formatted(&long), format!("let xs = [\n{}]\n", "  1000000,\n".repeat(12)));
     assert_eq!(formatted("let xs = [ # first\n  1, # one\n  2\n]"), "let xs = [\n  # first\n  1,  # one\n  2,\n]\n");
 }
+
+// --- Maps (D24) ---
+
+#[test]
+fn maps_are_values() {
+    assert_eq!(output("var a = [\"x\": 1]\nlet b = a\na[\"x\"] = 9\na[\"y\"] = 2\nprint a\nprint b"), "[\"x\": 9, \"y\": 2]\n[\"x\": 1]\n");
+    assert_eq!(output("fn f(m: [Int: Int]) -> [Int: Int] {\n  var n = m\n  n[0] = 0\n  n\n}\nlet a = [0: 5]\nprint f(a)\nprint a"), "[0: 0]\n[0: 5]\n");
+    assert_eq!(output("var g = [1: [1], 2: [2]]\nlet h = g\ng[1][0] = 7\ng[2] = g[2] + [3]\nprint g\nprint h"), "[1: [7], 2: [2, 3]]\n[1: [1], 2: [2]]\n");
+    assert_eq!(output("var g = [\"a\": [\"b\": 1]]\nlet row = g[\"a\"]\ng[\"a\"][\"c\"] = 2\nprint g\nprint row"), "[\"a\": [\"b\": 1, \"c\": 2]]\n[\"b\": 1]\n");
+}
+
+#[test]
+fn map_operations() {
+    assert_eq!(output("let m = [\"a\\n\": 1.5, \"b\": 2.0]\nprint m\nprint len(m)\nprint keys(m)\nprint m[\"b\"]\nprint \"b\" in m\nprint \"c\" in m\nprint not \"c\" in m"), "[\"a\\n\": 1.5, \"b\": 2.0]\n2\n[\"a\\n\", \"b\"]\n2.0\ntrue\nfalse\ntrue\n");
+    // Keys keep the order they came in, also when their value changes.
+    assert_eq!(output("var m = [3: 0, 1: 0]\nm[2] = 0\nm[3] = 5\nprint m\nprint keys(m)"), "[3: 5, 1: 0, 2: 0]\n[3, 1, 2]\n");
+    assert_eq!(output("print [1: \"a\", 2: \"b\", 1: \"c\"]"), "[1: \"c\", 2: \"b\"]\n");
+    // The order doesn't matter to `==`.
+    assert_eq!(output("let m = [1: 2, 3: 4]\nprint m == [3: 4, 1: 2]\nprint m == [1: 2]\nprint m == [1: 2, 3: 5]\nprint m != [1: 2, 5: 4]\nprint [:] == m"), "true\nfalse\nfalse\ntrue\nfalse\n");
+    assert_eq!(output("let h = 1e308 * 10.0\nlet m = [1: h - h]\nprint m == m\nprint [1: [2: 3]] == [1: [2: 3]]"), "false\ntrue\n");
+    assert_eq!(output("let m = [true: \"yes\", false: \"no\"]\nfor b in keys(m) { print m[b] }\nlet empty: [Int: Int] = [:]\nprint empty\nprint keys(empty)"), "yes\nno\n[:]\n[]\n");
+    // What it goes through is read once.
+    assert_eq!(output("var m = [1: 1]\nfor k in keys(m) { m[k + 1] = 1 }\nprint m"), "[1: 1, 2: 1]\n");
+    assert_eq!(output("print [\n  1: 2,\n  3:\n    4,\n]"), "[1: 2, 3: 4]\n");
+}
+
+#[test]
+fn an_empty_map_takes_its_type_from_its_place() {
+    output("fn f(m: [Int: Int]) -> [String: [Int]] {\n  if len(m) > 0 { return [:] }\n  [\"a\": []]\n}\nprint f([:])\nvar g = [1: [2: 3], 4: [:]]\ng[1] = [:]\ng = [:]\nlet h = if true { [:] } else { [1: 2] }\nlet i = [[1: 2], [:]]");
+    assert_eq!(located("var m = [:]"), (Code::E217, 1, 9));
+    assert_eq!(located("print len([:])"), (Code::E217, 1, 11));
+    assert!(error("let m: [Int: Int] = []").contains("an empty map is `[:]`"));
+    assert!(error("let xs: [Int] = [:]").contains("an empty list is `[]`"));
+}
+
+#[test]
+fn map_types_are_checked() {
+    assert_eq!(located("print [1: 2, \"a\": 3]"), (Code::E222, 1, 14));
+    assert_eq!(located("print [1: 2, 2: \"a\"]"), (Code::E220, 1, 17));
+    assert_eq!(located("print [1: nil]"), (Code::E220, 1, 11));
+    assert_eq!(located("print [1: 2][\"a\"]"), (Code::E222, 1, 14));
+    assert_eq!(located("print \"a\" in [1: 2]"), (Code::E222, 1, 7));
+    assert_eq!(located("print [1.5: 2]"), (Code::E223, 1, 8));
+    assert_eq!(located("print [[1]: 2]"), (Code::E223, 1, 8));
+    assert_eq!(located("fn f(m: [Float: Int]) {}"), (Code::E223, 1, 10));
+    assert_eq!(located("fn f(m: [Int: Nil]) {}"), (Code::E220, 1, 15));
+    assert_eq!(located("fn f(m: [Nil]) {}"), (Code::E220, 1, 10));
+    assert_eq!(located("print 1 in [1]"), (Code::E218, 1, 7));
+    assert_eq!(located("print keys([1])"), (Code::E218, 1, 12));
+    assert_eq!(located("for k in [1: 2] { print k }"), (Code::E218, 1, 10));
+    assert_eq!(located("print [1: 2] + [3: 4]"), (Code::E203, 1, 7));
+    assert_eq!(located("print [1: 2] == [1: 2.0]"), (Code::E220, 1, 21));
+    assert_eq!(located("let m = [1: 2]\nm[1] = 3"), (Code::E207, 2, 1));
+    assert_eq!(located("var m = [1: 2]\nm[1] = 3.0"), (Code::E209, 2, 8));
+    assert_eq!(located("fn keys(x: Int) -> Int { x }"), (Code::E213, 1, 4));
+    assert!(error("for k in [1: 2] { print k }").contains("for k in keys("));
+    assert!(error("let m = {\"a\": 1}").contains("with brackets"));
+    assert!(error("print 1 in [1]").contains("exists"));
+}
+
+#[test]
+fn a_missing_key_stops_the_program() {
+    assert_eq!(located("let m = [1: 2]\nprint m[3]"), (Code::E307, 2, 9));
+    assert_eq!(located("var g = [1: [2]]\ng[3][0] = 5"), (Code::E307, 2, 3));
+    assert_eq!(located("var g = [1: [2]]\ng[1][7] = 5"), (Code::E306, 2, 6));
+    assert!(error("print [\"a\": 1][\"b\\n\"]").contains("no key \"b\\n\" (help: check it first: `if k in m { ... }`)"));
+    assert!(error("print [true: 1][false]").contains("no key false"));
+    // In a contract too, when the REPL checks it.
+    assert_eq!(located("let m = [1: 2]\nassert m[3] == 0"), (Code::E307, 2, 10));
+}
+
+#[test]
+fn maps_in_contracts_as_they_run() {
+    output("let m = [1: 2, 3: 4]\nassert forall k in keys(m): k in m and m[k] == k + 1\nassert exists i, k in keys(m): i == 1 and k == 3\nassert not (2 in m) and len(m) == 2 and m == [3: 4, 1: 2]");
+    assert_eq!(located("let m = [1: 2]\nassert 2 in m"), (Code::E407, 2, 8));
+    assert_eq!(located("fn f(n: Int)\n  requires len([n + 1: 1]) == 1\n{}\nf(9223372036854775807)"), (Code::E405, 2, 17));
+}
+
+#[test]
+fn the_repl_waits_for_a_map_to_close() {
+    assert!(crate::needs_more("let m = [1: 2,\n"));
+    assert!(crate::needs_more("let m = [1:\n"));
+    assert!(!crate::needs_more("let m = [:]\n"));
+}
+
+#[test]
+fn fmt_maps() {
+    let source = "var  m:[ Int:[ String :Int] ]=[ 1:[\"a\" :2 , ] , ]\nm[ 1 ][\"b\"]=3\nif not( 2 in m) { m [2]=[ : ] }";
+    let expected = "var m: [Int: [String: Int]] = [1: [\"a\": 2]]\nm[1][\"b\"] = 3\nif not (2 in m) { m[2] = [:] }\n";
+    assert_eq!(formatted(source), expected);
+    let pairs: Vec<String> = (10..22).map(|i| format!("{}: 1000", i)).collect();
+    let long = format!("let m = [{}]", pairs.join(", "));
+    let lines: String = pairs.iter().map(|pair| format!("  {},\n", pair)).collect();
+    assert_eq!(formatted(&long), format!("let m = [\n{}]\n", lines));
+    assert_eq!(formatted("let m = [ # first\n  1: 2, # one\n  3: 4\n]"), "let m = [\n  # first\n  1: 2,  # one\n  3: 4,\n]\n");
+}

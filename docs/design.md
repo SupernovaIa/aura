@@ -948,6 +948,19 @@ that list, and an array with the values. `k in m` says that the position of
 `k` is inside the list and that `k` is the key there, which needs no
 quantifier. An assignment with a new key adds it at the end.
 
+A claim about strings
+usually only asks which ones are equal, so the solver first gets an unknown type
+in their place; its own theory of strings gave up on a program as plain as counting
+words.
+
+**Speed**, on the same Mac. Python 3 takes 5 ms and 7 ms in the same two
+programs:
+
+| Benchmark | Tree-walker | VM |
+|-----------|------------:|---:|
+| words: counting words | 67 ms | 7 ms |
+| memo: Collatz chains with known lengths | 224 ms | 3 ms |
+
 *Left out for now:* removing a key, joining two maps, and `in` for lists.
 
 ## Values (current)

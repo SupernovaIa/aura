@@ -93,7 +93,7 @@ struct Value {
 
 /// Whether values of this type go in an object register.
 fn is_object(ty: Type) -> bool {
-    matches!(ty, Type::String | Type::List(_))
+    matches!(ty, Type::String) || ty.is_collection()
 }
 
 const NIL: Value = Value {
@@ -110,7 +110,8 @@ struct Taken {
 
 /// An item that is out of its list while it changes.
 struct Moved {
-    list: Reg,
+    outer: Value,
+    /// Its position in a list, or its place in a map.
     index: Reg,
     item: Value,
 }
@@ -275,11 +276,12 @@ impl<'a> Compiler<'a> {
         kept
     }
 
-    /// Let go of the lists that no longer have a register: the ones taken
+    /// Let go of the lists and maps that no longer have a register: the ones taken
     /// since `before`, unless `result` has taken their place.
     fn drop_lists(&mut self, values: &[Value], before: Taken, result: Value, span: Span) {
         for value in values {
-            if let (Type::List(_), At::Reg(reg)) = (value.ty, value.at)
+            if let At::Reg(reg) = value.at
+                && value.ty.is_collection()
                 && reg >= before.objects
                 && !(is_object(result.ty) && result.at == value.at)
             {
@@ -393,7 +395,7 @@ impl<'a> Compiler<'a> {
                     Type::Float => Instr::PrintFloat(self.reg(value, span)),
                     Type::Bool => Instr::PrintBool(self.reg(value, span)),
                     Type::String => Instr::PrintText(self.reg(value, span)),
-                    Type::List(_) => {
+                    Type::List(_) | Type::Map(_) => {
                         let types = &mut self.shared.types;
                         let ty = types.iter().position(|ty| *ty == value.ty).unwrap_or_else(|| {
                             types.push(value.ty);
@@ -464,18 +466,51 @@ impl<'a> Compiler<'a> {
                 self.emit(instr, span);
                 Some(value)
             }
+            ExprKind::Map { pairs, types } => {
+                let Some(&(key_ty, value_ty)) = types.get() else {
+                    // One of its pairs jumps away, so there is never a map.
+                    for (key, value) in pairs {
+                        self.expr(key, None)?;
+                        self.expr(value, None)?;
+                    }
+                    unreachable!("the checker knows the types of a map that gets built");
+                };
+                // Never `into`: a pair could still read what is there.
+                let map = self.fresh(Type::map(key_ty, value_ty));
+                let d = self.reg(map, span);
+                let texts = is_object(key_ty);
+                let objects = is_object(value_ty);
+                self.emit(Instr::NewMap { d, texts, objects }, span);
+                for (key, value) in pairs {
+                    let before = self.taken;
+                    let key_value = self.hold(key, &[value])?;
+                    let key_reg = self.reg(key_value, key.span);
+                    let value = self.expr(value, None)?;
+                    self.put(d, key_ty, key_reg, value, span);
+                    self.taken = before;
+                    self.drop_lists(&[value], before, NIL, span);
+                }
+                Some(map)
+            }
             ExprKind::Index { list, index } => {
                 let before = self.taken;
                 let (list, i) = self.sides(list, index)?;
                 let (a, b) = (self.reg(list, span), self.reg(i, span));
-                let Type::List(item) = list.ty else {
-                    unreachable!("the checker only lets lists be indexed")
+                let place = match list.ty {
+                    Type::Map((key, _)) => self.find(a, *key, b, index.span),
+                    _ => b,
                 };
                 self.taken = before;
-                let (d, value) = self.target(*item, into);
-                let instr = match is_object(*item) {
-                    true => Instr::GetObject(d, a, b),
-                    false => Instr::GetNumber(d, a, b),
+                let (item, value) = match list.ty {
+                    Type::List(item) | Type::Map((_, item)) => (*item, self.target(*item, into)),
+                    _ => unreachable!("the checker made sure"),
+                };
+                let (d, value) = value;
+                let instr = match (list.ty, is_object(item)) {
+                    (Type::Map(_), true) => Instr::ValueObject(d, a, place),
+                    (Type::Map(_), false) => Instr::ValueNumber(d, a, place),
+                    (_, true) => Instr::GetObject(d, a, b),
+                    (_, false) => Instr::GetNumber(d, a, b),
                 };
                 self.emit(instr, index.span);
                 self.drop_lists(&[list], before, value, span);
@@ -536,6 +571,19 @@ impl<'a> Compiler<'a> {
                 let (d, value) = self.target(Type::Int, into);
                 self.emit(Instr::Len(d, a), span);
                 self.drop_lists(&[list], before, value, span);
+                Some(value)
+            }
+            ExprKind::Call { name, args } if name == "keys" => {
+                let before = self.taken;
+                let map = self.expr(&args[0], None)?;
+                let a = self.reg(map, span);
+                let Type::Map((key, _)) = map.ty else {
+                    unreachable!("the checker made sure")
+                };
+                self.taken = before;
+                let (d, value) = self.target(Type::list(*key), into);
+                self.emit(Instr::Keys(d, a), span);
+                self.drop_lists(&[map], before, value, span);
                 Some(value)
             }
             ExprKind::Call { name, args } => {
@@ -629,6 +677,19 @@ impl<'a> Compiler<'a> {
             return value;
         }
 
+        if let (In, Type::Map((key, _))) = (op, right.ty) {
+            let (a, b) = (self.reg(left, span), self.reg(right, span));
+            self.taken = before;
+            let (d, value) = self.target(Type::Bool, into);
+            let instr = match key {
+                Type::String => Instr::HasText(d, a, b),
+                _ => Instr::HasNumber(d, a, b),
+            };
+            self.emit(instr, span);
+            self.drop_lists(&[right], before, value, span);
+            return value;
+        }
+
         let floats = left.ty == Type::Float || right.ty == Type::Float || matches!(op, Div);
         if floats {
             let a = self.float(left, span);
@@ -648,6 +709,7 @@ impl<'a> Compiler<'a> {
                 LessEqual => Instr::LessEqualFloat(d, a, b),
                 Greater => Instr::LessFloat(d, b, a),
                 GreaterEqual => Instr::LessEqualFloat(d, b, a),
+                In => unreachable!("handled above"),
             };
             self.emit(instr, span);
             if matches!(op, NotEqual) {
@@ -656,7 +718,7 @@ impl<'a> Compiler<'a> {
             return value;
         }
 
-        if let Type::List(_) = left.ty {
+        if left.ty.is_collection() {
             let (a, b) = (self.reg(left, span), self.reg(right, span));
             self.taken = before;
             let value = if matches!(op, Add) {
@@ -666,7 +728,7 @@ impl<'a> Compiler<'a> {
             } else {
                 let (d, value) = self.target(Type::Bool, into);
                 let mut item = left.ty;
-                while let Type::List(inner) = item {
+                while let Type::List(inner) | Type::Map((_, inner)) = item {
                     item = *inner;
                 }
                 self.emit(Instr::EqualList(d, a, b, item == Type::Float), span);
@@ -740,6 +802,7 @@ impl<'a> Compiler<'a> {
             LessEqual => Instr::LessEqual(d, a, b),
             Greater => Instr::Less(d, b, a),
             GreaterEqual => Instr::LessEqual(d, b, a),
+            In => unreachable!("handled above"),
         };
         self.emit(instr, span);
         value
@@ -963,6 +1026,7 @@ impl<'a> Compiler<'a> {
             let same = match (&index.kind, &other.kind) {
                 (ExprKind::Variable(a), ExprKind::Variable(b)) => a == b,
                 (ExprKind::Int(a), ExprKind::Int(b)) => a == b,
+                (ExprKind::Str(a), ExprKind::Str(b)) => a == b,
                 _ => false,
             };
             if !same {
@@ -994,6 +1058,7 @@ impl<'a> Compiler<'a> {
             }
         }
         let (list, taken) = self.take_out(self.lookup(name), &positions);
+        let list = self.reg(list, value.span);
         self.add_items(list, &values, value.span);
         self.taken = before;
         self.put_back(taken, before, value.span);
@@ -1001,34 +1066,71 @@ impl<'a> Compiler<'a> {
         true
     }
 
-    /// Take the item at `positions` out of a list, and out of the lists it is
-    /// in, so it has one owner and can change where it is. Gives its register
-    /// and what `put_back` needs.
-    fn take_out(&mut self, list: Value, positions: &[(Reg, Span)]) -> (Reg, Vec<Moved>) {
-        let At::Reg(mut reg) = list.at else { unreachable!("a list has a register") };
-        let mut item = list.ty;
+    /// Take the item at `positions` out of a list or a map, and out of the ones
+    /// it is in, so it has one owner and can change where it is. Gives its
+    /// register and what `put_back` needs.
+    fn take_out(&mut self, list: Value, positions: &[(Reg, Span)]) -> (Value, Vec<Moved>) {
+        let mut outer = list;
         let mut taken = Vec::new();
         for (index, span) in positions {
-            let Type::List(inner) = item else { unreachable!("the checker made sure") };
-            item = *inner;
-            let (d, value) = self.target(item, None);
-            self.emit(Instr::TakeObject(d, reg, *index), *span);
-            taken.push(Moved {
-                list: reg,
-                index: *index,
-                item: value,
-            });
-            reg = d;
+            let from = self.reg(outer, *span);
+            let (index, item) = match outer.ty {
+                Type::List(item) => {
+                    let (d, value) = self.target(*item, None);
+                    self.emit(Instr::TakeObject(d, from, *index), *span);
+                    (*index, value)
+                }
+                Type::Map((key, item)) => {
+                    let place = self.find(from, *key, *index, *span);
+                    let (d, value) = self.target(*item, None);
+                    self.emit(Instr::TakeValue(d, from, place), *span);
+                    (place, value)
+                }
+                _ => unreachable!("the checker made sure"),
+            };
+            taken.push(Moved { outer, index, item });
+            outer = item;
         }
-        (reg, taken)
+        (outer, taken)
     }
 
     fn put_back(&mut self, taken: Vec<Moved>, before: Taken, span: Span) {
-        for Moved { list, index, item } in taken.into_iter().rev() {
-            let reg = self.reg(item, span);
-            self.emit(Instr::SetObject(list, index, reg), span);
+        for Moved { outer, index, item } in taken.into_iter().rev() {
+            let (outer_reg, reg) = (self.reg(outer, span), self.reg(item, span));
+            let instr = match outer.ty {
+                Type::Map(_) => Instr::PutObject(outer_reg, index, reg),
+                _ => Instr::SetObject(outer_reg, index, reg),
+            };
+            self.emit(instr, span);
             self.drop_lists(&[item], before, NIL, span);
         }
+    }
+
+    /// The place of a key in a map, in a fresh register.
+    fn find(&mut self, map: Reg, key_ty: Type, key: Reg, span: Span) -> Reg {
+        let (place, _) = self.target(Type::Int, None);
+        let instr = match key_ty {
+            Type::String => Instr::FindText(place, map, key),
+            ty => Instr::FindNumber(place, map, key, ty == Type::Bool),
+        };
+        self.emit(instr, span);
+        place
+    }
+
+    /// `map[key] = value`, adding the key if it is new.
+    fn put(&mut self, map: Reg, key_ty: Type, key: Reg, value: Value, span: Span) {
+        let new = self.reg(value, span);
+        let (place, _) = self.target(Type::Int, None);
+        let instr = match key_ty {
+            Type::String => Instr::AddText(place, map, key),
+            _ => Instr::AddNumber(place, map, key),
+        };
+        self.emit(instr, span);
+        let instr = match is_object(value.ty) {
+            true => Instr::PutObject(map, place, new),
+            false => Instr::PutNumber(map, place, new),
+        };
+        self.emit(instr, span);
     }
 
     /// `name[i][j] = value`. To change an item of an item, take it out,
@@ -1047,14 +1149,18 @@ impl<'a> Compiler<'a> {
         }
         let value = self.expr(value, None)?;
         let new = self.reg(value, span);
-
         let (last, outer) = positions.split_last().expect("there is always an index");
         let (list, taken) = self.take_out(self.lookup(name), outer);
-        let instr = match is_object(value.ty) {
-            true => Instr::SetObject(list, last.0, new),
-            false => Instr::SetNumber(list, last.0, new),
-        };
-        self.emit(instr, last.1);
+        let list_reg = self.reg(list, span);
+        match (list.ty, is_object(value.ty)) {
+            (Type::Map((key, _)), _) => self.put(list_reg, *key, last.0, value, span),
+            (_, true) => {
+                self.emit(Instr::SetObject(list_reg, last.0, new), last.1);
+            }
+            (_, false) => {
+                self.emit(Instr::SetNumber(list_reg, last.0, new), last.1);
+            }
+        }
         self.taken = before;
         self.put_back(taken, before, span);
         self.drop_lists(&[value], before, NIL, span);
@@ -1226,6 +1332,9 @@ fn finishes(expr: &Expr) -> bool {
         } => finishes(left) && finishes(right),
         ExprKind::Call { args: parts, .. } | ExprKind::List { items: parts, .. } => {
             parts.iter().all(finishes)
+        }
+        ExprKind::Map { pairs, .. } => {
+            pairs.iter().all(|(key, value)| finishes(key) && finishes(value))
         }
         _ => false,
     }

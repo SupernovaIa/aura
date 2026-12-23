@@ -66,8 +66,33 @@ pub enum Instr {
     PushObject(Reg, Reg),
     /// `d = a + b`. When `d` is `a`, it grows where it is.
     Concat(Reg, Reg, Reg),
-    /// The last one says whether the numbers are Floats.
+    /// Of lists or maps. The last one says whether the numbers in it are
+    /// Floats (keys never are).
     EqualList(Reg, Reg, Reg, bool),
+    // Maps. A value is reached through its place, a number that says where the
+    // map keeps the pair. `Number` or `Text` is about the key.
+    /// An empty map; whether its keys and its values are objects.
+    NewMap { d: Reg, texts: bool, objects: bool },
+    /// The place of key `b` in map `a`. It stops the program if there is none.
+    /// The last one says whether the key is a Bool, for the message.
+    FindNumber(Reg, Reg, Reg, bool),
+    FindText(Reg, Reg, Reg),
+    /// The same, adding the key at the end if it is new.
+    AddNumber(Reg, Reg, Reg),
+    AddText(Reg, Reg, Reg),
+    /// Whether map `b` has key `a`.
+    HasNumber(Reg, Reg, Reg),
+    HasText(Reg, Reg, Reg),
+    /// The value of map `a` at place `b`.
+    ValueNumber(Reg, Reg, Reg),
+    ValueObject(Reg, Reg, Reg),
+    /// Like `TakeObject`.
+    TakeValue(Reg, Reg, Reg),
+    /// The value of map `d` at place `a` becomes `b`.
+    PutNumber(Reg, Reg, Reg),
+    PutObject(Reg, Reg, Reg),
+    Keys(Reg, Reg),
+
     /// Forget an object nobody will use, so it doesn't count as an owner.
     Drop(Reg),
 

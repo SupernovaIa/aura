@@ -88,7 +88,13 @@ pub enum ExprKind {
         items: Vec<Expr>,
         item: OnceCell<Type>,
     },
-    /// `list[index]`
+    /// `[key: value, ...]`, or `[:]` when it is empty (D24). The checker
+    /// writes down both types.
+    Map {
+        pairs: Vec<(Expr, Expr)>,
+        types: OnceCell<(Type, Type)>,
+    },
+    /// `list[index]` or `map[key]`
     Index {
         list: Box<Expr>,
         index: Box<Expr>,
@@ -197,7 +203,22 @@ pub enum Type {
     Nil,
     /// `[Int]`: a list, with the type of its items. See `Type::list`.
     List(&'static Type),
+    /// `[String: Int]`: a map, with the types of its keys and its values.
+    Map(&'static (Type, Type)),
 }
+
+/// The one copy of `value` that is kept until the program ends.
+fn kept<T: PartialEq>(all: &mut Vec<&'static T>, value: T) -> &'static T {
+    if let Some(known) = all.iter().find(|known| ***known == value) {
+        return known;
+    }
+    let new: &'static T = Box::leak(Box::new(value));
+    all.push(new);
+    new
+}
+
+/// The functions Aura brings. They can also be called in a contract.
+pub const BUILT_IN: [&str; 2] = ["len", "keys"];
 
 impl Type {
     /// The type of a list of `item`. Each one is made once and kept until the
@@ -206,14 +227,25 @@ impl Type {
         thread_local! {
             static ITEMS: RefCell<Vec<&'static Type>> = const { RefCell::new(Vec::new()) };
         }
-        ITEMS.with_borrow_mut(|items| {
-            let known = items.iter().find(|known| ***known == item).copied();
-            Type::List(known.unwrap_or_else(|| {
-                let new: &'static Type = Box::leak(Box::new(item));
-                items.push(new);
-                new
-            }))
-        })
+        Type::List(ITEMS.with_borrow_mut(|items| kept(items, item)))
+    }
+
+    /// The type of a map, made once like the one of a list.
+    pub fn map(key: Type, value: Type) -> Type {
+        thread_local! {
+            static PAIRS: RefCell<Vec<&'static (Type, Type)>> = const { RefCell::new(Vec::new()) };
+        }
+        Type::Map(PAIRS.with_borrow_mut(|pairs| kept(pairs, (key, value))))
+    }
+
+    /// Whether values of this type can be the keys of a map. Not a Float: a
+    /// NaN isn't equal to itself, so it could never be found.
+    pub fn is_key(&self) -> bool {
+        matches!(self, Type::Int | Type::String | Type::Bool)
+    }
+
+    pub fn is_collection(&self) -> bool {
+        matches!(self, Type::List(_) | Type::Map(_))
     }
 
     pub fn from_name(name: &str) -> Option<Type> {
@@ -230,6 +262,7 @@ impl Type {
     pub fn name(&self) -> String {
         let name = match self {
             Type::List(item) => return format!("[{}]", item.name()),
+            Type::Map((key, value)) => return format!("[{}: {}]", key.name(), value.name()),
             Type::Int => "Int",
             Type::Float => "Float",
             Type::Bool => "Bool",
@@ -265,4 +298,5 @@ pub enum BinaryOp {
     LessEqual,
     Greater,
     GreaterEqual,
+    In, // `key in map`
 }

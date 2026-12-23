@@ -37,7 +37,7 @@ Press `Ctrl-D` to exit.
 
 Every value has a type, and Aura checks all of them before a program starts.
 If anything doesn't fit, nothing runs and you get every type error at once.
-You only write types on function signatures (and on an empty list); everywhere
+You only write types on function signatures (and on an empty list or map); everywhere
 else Aura works them out (`let pi = 3.14159` is a `Float`).
 
 ```aura error
@@ -70,6 +70,7 @@ Aura has these kinds of value:
 | Boolean | `true`, `false`             |
 | Nil     | `nil`                       |
 | List    | `[1, 2, 3]`, `[]`           |
+| Map     | `["ada": 36]`, `[:]`        |
 
 Numbers come in two types: `Int` (signed 64-bit) and `Float` (64-bit). A number
 literal is an `Int` unless it has a `.` or an exponent, in which case it is a
@@ -278,6 +279,47 @@ print b  # [1, 2, 3]
 A list can hold lists, as in `[[1, 2], [3, 4]]`, and `grid[1][0] = 5` changes
 an item inside. An index below 0 or past the end is a runtime error.
 
+## Maps
+
+A map holds a value for each key. `[String: Int]` is the type of a map from
+`String`s to `Int`s.
+
+```aura
+var ages = ["ada": 36, "alan": 41]
+print ages["ada"]    # 36
+ages["ada"] = 37     # change a value
+ages["grace"] = 85   # add a key
+print "bob" in ages  # false
+print len(ages)      # 3
+print keys(ages)     # ["ada", "alan", "grace"]
+```
+
+Reading a key that isn't there stops the program. Ask first with `in`:
+
+```aura
+let ages = ["ada": 36]
+let name = "bob"
+let age = if name in ages { ages[name] } else { 0 }
+```
+
+To go through a map, go through its keys. They keep the order they were added
+in:
+
+```aura
+var counts: [String: Int] = [:]  # an empty map needs its type
+for word in ["to", "be", "or", "not", "to", "be"] {
+  counts[word] = if word in counts { counts[word] + 1 } else { 1 }
+}
+for word in keys(counts) {
+  print word
+  print counts[word]
+}
+```
+
+A key is an `Int`, a `String` or a `Bool`; a value, anything but `nil`, also a
+list or another map. Like lists, maps are values: a copy is independent. Two
+maps are equal when they have the same keys with the same values, in any order.
+
 ## for
 
 `for` goes through a list, or through a range of `Int`s that stops before its
@@ -319,8 +361,8 @@ fn greet(name: String) {
 }
 ```
 
-The types you can write are `Int`, `Float`, `Bool`, `String`, `Nil` and lists,
-like `[Int]`. The rules:
+The types you can write are `Int`, `Float`, `Bool`, `String`, `Nil`, lists,
+like `[Int]`, and maps, like `[String: Int]`. The rules:
 
 - Functions are declared at the top level only, and can be called before
   their declaration, so two functions can call each other.
@@ -374,8 +416,8 @@ doesn't prove anything: it checks contracts as it runs.
 - Several clauses of each kind are fine, and all must hold. Every `requires`
   goes before the first `ensures`.
 - A clause is a `Bool` made of values, names, arithmetic, comparisons, `and`,
-  `or`, `not`, lists and `len`, and `forall` and `exists` (below). It can't call
-  other functions or contain `if`, `while` or blocks.
+  `or`, `not`, lists, maps, `in`, `len` and `keys`, and `forall` and `exists`
+  (below). It can't call other functions or contain `if`, `while` or blocks.
   Loop invariants follow the same rule.
 - It sees only the parameters and, in an `ensures`, `result`.
 - Integers in a contract are exact: `a + b <= max` never overflows.
@@ -448,9 +490,24 @@ In the invariant of a `for`, the position `i` means "the items before `i` are
 done". When the loop ends, `i` is `len(xs)`, so what was true of the items
 before `i` is true of all of them. The item itself, `x`, isn't available there.
 
+With a map, talk about its keys. `m[k]` in a clause needs `k` to be there, so
+say that first:
+
+```aura
+fn take(stock: [String: Int], item: String) -> [String: Int]
+  requires item in stock and stock[item] > 0
+  ensures keys(result) == keys(stock)
+  ensures forall k in keys(stock): k == item or result[k] == stock[k]
+{
+  var left = stock
+  left[item] = left[item] - 1
+  left
+}
+```
+
 See [what Aura guarantees](guarantees.md), and what it doesn't.
 
 ## What's not here yet
 
-Maps, taking part of a list, removing items and converting to a string are not
+Taking part of a list, removing items or keys and converting to a string are not
 implemented yet. See the [roadmap](roadmap.md).

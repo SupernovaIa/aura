@@ -1,0 +1,21 @@
+# The longest Collatz chain, with the lengths already known in a map
+
+fn longest(limit: Int) -> Int {
+  var lengths = [1: 1]
+  var best = 1
+  for start in 2..limit {
+    var n = start
+    var steps = 0
+    while not (n in lengths) {
+      n = if n // 2 * 2 == n { n // 2 } else { n * 3 + 1 }
+      steps = steps + 1
+    }
+    lengths[start] = lengths[n] + steps
+    if lengths[start] > lengths[best] { best = start }
+  }
+  best
+}
+
+var found: [Int] = []
+for i in 0..20 { found = found + [longest(1000)] }
+print found[19]

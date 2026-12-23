@@ -70,7 +70,7 @@ and         = not ( "and" not )* ;
 not         = "not" not
             | equality ;
 equality    = comparison ( ( "==" | "!=" ) comparison )* ;
-comparison  = term ( ( "<" | "<=" | ">" | ">=" ) term )* ;
+comparison  = term ( ( "<" | "<=" | ">" | ">=" | "in" ) term )* ;
 term        = factor ( ( "+" | "-" ) factor )* ;
 factor      = unary ( ( "*" | "/" | "//" ) unary )* ;
 unary       = "-" unary
@@ -80,11 +80,15 @@ primary     = INT | FLOAT | STRING | IDENT
             | "true" | "false" | "nil"
             | call
             | "(" expression ")"
-            | list | block | if | while | for
+            | list | map | block | if | while | for
             | quantifier ;                      -- only in contracts
 
 call        = IDENT "(" elements ")" ;
 list        = "[" elements "]" ;
+map         = "[" NEWLINE* ":" NEWLINE* "]"
+            | "[" NEWLINE* pair ( NEWLINE* "," NEWLINE* pair )*
+              ( NEWLINE* "," )? NEWLINE* "]" ;
+pair        = expression NEWLINE* ":" NEWLINE* expression ;
 elements    = NEWLINE* ( expression ( NEWLINE* "," NEWLINE* expression )*
               ( NEWLINE* "," )? NEWLINE* )? ;
 

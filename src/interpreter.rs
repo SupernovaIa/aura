@@ -29,6 +29,10 @@ pub enum Value {
     /// The type of its items and the items. Copying one only copies the
     /// reference: whoever changes it makes its own copy first, if needed.
     List(Type, Rc<Vec<Value>>),
+    /// The types of its keys and its values, and the pairs, in the order in
+    /// which each key was added. Finding one looks at them all: it is simple,
+    /// and the VM is the fast one.
+    Map(Type, Type, Rc<Vec<(Value, Value)>>),
 }
 
 /// Equality promotes across the numeric types (`1 == 1.0` is true), matching
@@ -42,6 +46,10 @@ impl PartialEq for Value {
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Nil, Value::Nil) => true,
             (Value::List(_, a), Value::List(_, b)) => a == b,
+            // The same pairs, in any order.
+            (Value::Map(_, _, a), Value::Map(_, _, b)) => {
+                a.len() == b.len() && a.iter().all(|pair| b.contains(pair))
+            }
             // Any pair involving a Float (or an Int/Float mix) compares as f64.
             _ => match (self.as_f64(), other.as_f64()) {
                 (Some(a), Some(b)) => a == b,
@@ -67,6 +75,15 @@ impl fmt::Display for Value {
                 for (i, item) in items.iter().enumerate() {
                     let comma = if i > 0 { ", " } else { "" };
                     write!(f, "{}{}", comma, contract::literal(item))?;
+                }
+                write!(f, "]")
+            }
+            Value::Map(_, _, pairs) if pairs.is_empty() => write!(f, "[:]"),
+            Value::Map(_, _, pairs) => {
+                write!(f, "[")?;
+                for (i, (key, value)) in pairs.iter().enumerate() {
+                    let comma = if i > 0 { ", " } else { "" };
+                    write!(f, "{}{}: {}", comma, contract::literal(key), contract::literal(value))?;
                 }
                 write!(f, "]")
             }
@@ -97,6 +114,18 @@ impl Value {
             Value::Bool(_) => Type::Bool,
             Value::Nil => Type::Nil,
             Value::List(item, _) => Type::list(*item),
+            Value::Map(key, value, _) => Type::map(*key, *value),
+        }
+    }
+
+    /// The keys of a map, as a list. Nothing for anything else.
+    pub fn keys(&self) -> Value {
+        match self {
+            Value::Map(ty, _, pairs) => {
+                let keys = pairs.iter().map(|(key, _)| key.clone()).collect();
+                Value::List(*ty, Rc::new(keys))
+            }
+            _ => Value::Nil,
         }
     }
 
@@ -133,6 +162,22 @@ fn internal(span: Span, message: impl Into<String>) -> Signal {
         Diagnostic::new(Code::E300, span, message)
             .with_help("this is a bug in Aura: the type checker should have caught it"),
     )
+}
+
+/// Where the value of a key goes in a map, adding the key at the end if it is
+/// new.
+pub fn put(pairs: &mut Vec<(Value, Value)>, key: Value) -> &mut Value {
+    let i = pairs.iter().position(|(other, _)| *other == key).unwrap_or_else(|| {
+        pairs.push((key, Value::Nil));
+        pairs.len() - 1
+    });
+    &mut pairs[i].1
+}
+
+/// `key` as it is written in source.
+pub fn missing_key(key: &str, span: Span) -> Diagnostic {
+    Diagnostic::new(Code::E307, span, format!("The map has no key {}", key))
+        .with_help("check it first: `if k in m { ... }`")
 }
 
 pub fn out_of_range(index: impl fmt::Display, len: usize, span: Span) -> Diagnostic {
@@ -461,8 +506,30 @@ impl Interpreter {
                     None => Err(internal(span, "The type of this list isn't known")),
                 }
             }
+            ExprKind::Map { pairs, types } => {
+                let mut values = Vec::new();
+                for (key, value) in pairs {
+                    let key = self.evaluate(key)?;
+                    let value = self.evaluate(value)?;
+                    *put(&mut values, key) = value;
+                }
+                match types.get() {
+                    Some((key, value)) => Ok(Value::Map(*key, *value, Rc::new(values))),
+                    None => Err(internal(span, "The type of this map isn't known")),
+                }
+            }
             ExprKind::Index { list, index } => {
-                let items = self.items(list)?;
+                let items = match self.evaluate(list)? {
+                    Value::Map(_, _, pairs) => {
+                        let key = self.evaluate(index)?;
+                        return match pairs.iter().find(|(other, _)| *other == key) {
+                            Some((_, value)) => Ok(value.clone()),
+                            None => Err(missing_key(&contract::literal(&key), index.span).into()),
+                        };
+                    }
+                    Value::List(_, items) => items,
+                    _ => return Err(internal(span, "Only a list or a map can be indexed")),
+                };
                 let i = self.int(index)?;
                 match usize::try_from(i).ok().and_then(|i| items.get(i)) {
                     Some(item) => Ok(item.clone()),
@@ -511,24 +578,39 @@ impl Interpreter {
     fn assign_item(&mut self, name: &str, indexes: &[Expr], value: &Expr, span: Span) -> Eval {
         let mut positions = Vec::new();
         for index in indexes {
-            positions.push((self.int(index)?, index.span));
+            positions.push((self.evaluate(index)?, index.span));
         }
         let value = self.evaluate(value)?;
         let Some(Binding { value: place, mutable: true }) = self.lookup_mut(name) else {
             return Err(internal(span, format!("Cannot assign to '{}'", name)));
         };
         let mut place = place;
-        for (i, index_span) in positions {
-            let Value::List(_, items) = place else {
-                return Err(internal(span, "Only a list can be indexed"));
-            };
-            let len = items.len();
-            place = match usize::try_from(i).ok().filter(|i| *i < len) {
-                Some(i) => &mut Rc::make_mut(items)[i],
-                None => return Err(out_of_range(i, len, index_span).into()),
+        let mut ty = place.ty();
+        let count = positions.len();
+        for (n, (index, index_span)) in positions.into_iter().enumerate() {
+            place = match (place, index) {
+                (Value::List(item, items), Value::Int(i)) => {
+                    ty = *item;
+                    let len = items.len();
+                    match usize::try_from(i).ok().filter(|i| *i < len) {
+                        Some(i) => &mut Rc::make_mut(items)[i],
+                        None => return Err(out_of_range(i, len, index_span).into()),
+                    }
+                }
+                (Value::Map(_, value, pairs), key) => {
+                    ty = *value;
+                    // Only the last index can add a key: `m[new][0] = 1` has
+                    // nothing to change.
+                    let known = pairs.iter().any(|(other, _)| *other == key);
+                    if !known && n + 1 < count {
+                        return Err(missing_key(&contract::literal(&key), index_span).into());
+                    }
+                    put(Rc::make_mut(pairs), key)
+                }
+                _ => return Err(internal(span, "Only a list or a map can be indexed")),
             };
         }
-        if !value.has_type(place.ty()) {
+        if !value.has_type(ty) {
             return Err(internal(span, format!("Cannot put {} here", value.type_name())));
         }
         *place = value;
@@ -595,7 +677,14 @@ impl Interpreter {
 
     fn call(&mut self, name: &str, args: &[Expr], span: Span) -> Eval {
         if let ("len", [list]) = (name, args) {
-            return Ok(Value::Int(self.items(list)?.len() as i64));
+            return match self.evaluate(list)? {
+                Value::List(_, items) => Ok(Value::Int(items.len() as i64)),
+                Value::Map(_, _, pairs) => Ok(Value::Int(pairs.len() as i64)),
+                _ => Err(internal(span, "`len` takes a list or a map")),
+            };
+        }
+        if let ("keys", [map]) = (name, args) {
+            return Ok(self.evaluate(map)?.keys());
         }
         let function = match self.functions.get(name) {
             Some(function) => Rc::clone(function),
@@ -784,6 +873,12 @@ impl Interpreter {
             LessEqual => Self::compare(left, right, |o| o != Ordering::Greater),
             Greater => Self::compare(left, right, |o| o == Ordering::Greater),
             GreaterEqual => Self::compare(left, right, |o| o != Ordering::Less),
+            In => match right {
+                Value::Map(_, _, pairs) => {
+                    Ok(Value::Bool(pairs.iter().any(|(key, _)| key == left)))
+                }
+                _ => Err(Self::mismatch("look for a key in", left, right)),
+            },
         }
     }
 

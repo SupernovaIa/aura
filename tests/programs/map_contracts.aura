@@ -1,0 +1,18 @@
+# Must not check: contracts about maps, with their counterexamples
+fn get(m: [String: Int], k: String) -> Int
+  ensures result == m[k]
+{
+  if k in m { m[k] } else { 0 }
+}
+
+fn first(m: [Int: Int]) -> Int
+  requires len(m) == 1
+{
+  keys(m)[0]
+}
+
+var seen = [0: true]
+for i in 0..3 { seen[i] = true }
+assert 2 in seen
+
+let n = first([1: 2, 3: 4])

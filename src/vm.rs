@@ -2,16 +2,19 @@
 //!
 //! It only gets programs that have been checked and verified, so it doesn't
 //! look at types or contracts. What it still checks is what nobody has
-//! proven: overflow, division by zero, ordering a NaN, indexes out of range
-//! and too many nested calls. Its errors are the same as the tree-walker's.
+//! proven: overflow, division by zero, ordering a NaN, indexes out of
+//! range, missing keys and too many nested calls. Its errors are the same as the tree-walker's.
 
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{self, Write};
 use std::rc::Rc;
 
 use crate::ast::Type;
 use crate::bytecode::{Instr, Program};
 use crate::diagnostic::{Code, Diagnostic};
-use crate::interpreter::{MAX_CALL_DEPTH, Value, out_of_range, too_many_calls};
+use crate::contract::quoted;
+use crate::interpreter::{MAX_CALL_DEPTH, Value, missing_key, out_of_range, too_many_calls};
 
 /// Why a program stopped before its end.
 pub enum Stop {
@@ -36,6 +39,140 @@ enum Object {
     Numbers(Rc<Vec<u64>>),
     /// A list of anything else.
     Objects(Rc<Vec<Object>>),
+    Map(Rc<Table>),
+}
+
+/// A map. Pair number `n` is the `n`th key added and its value; `places` says
+/// which one each key is.
+#[derive(Clone)]
+struct Table {
+    places: Places,
+    /// Two lists, so `keys(m)` has nothing to copy.
+    keys: Object,
+    values: Object,
+}
+
+#[derive(Clone)]
+enum Places {
+    Numbers(HashMap<u64, usize, Quick>),
+    Texts(HashMap<Rc<str>, usize, Quick>),
+}
+
+type Quick = BuildHasherDefault<QuickHasher>;
+
+/// Faster than Rust's own, which resists keys chosen to collide: a program
+/// that someone feeds with such keys gets slow.
+#[derive(Default)]
+struct QuickHasher(u64);
+
+impl Hasher for QuickHasher {
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+        self.write_u64(bytes.len() as u64);
+    }
+
+    fn write_u8(&mut self, _: u8) {
+        // What a `str` adds at its end. `write` already adds its length.
+    }
+
+    fn finish(&self) -> u64 {
+        // The best bits are the highest, and the table looks at the lowest.
+        self.0.rotate_left(26)
+    }
+}
+
+impl Table {
+    fn new(texts: bool, objects: bool) -> Self {
+        let list = |objects| match objects {
+            true => Object::Objects(Rc::default()),
+            false => Object::Numbers(Rc::default()),
+        };
+        Table {
+            places: match texts {
+                true => Places::Texts(HashMap::default()),
+                false => Places::Numbers(HashMap::default()),
+            },
+            keys: list(texts),
+            values: list(objects),
+        }
+    }
+
+    fn number(&self, key: u64) -> Option<usize> {
+        match &self.places {
+            Places::Numbers(places) => places.get(&key).copied(),
+            Places::Texts(_) => unreachable!("the compiler knows the keys are strings"),
+        }
+    }
+
+    fn text(&self, key: &str) -> Option<usize> {
+        match &self.places {
+            Places::Texts(places) => places.get(key).copied(),
+            Places::Numbers(_) => unreachable!("the compiler knows the keys are numbers"),
+        }
+    }
+
+    fn add_number(&mut self, key: u64) -> usize {
+        self.number(key).unwrap_or_else(|| {
+            let place = self.add_value();
+            self.keys.numbers_mut().push(key);
+            if let Places::Numbers(places) = &mut self.places {
+                places.insert(key, place);
+            }
+            place
+        })
+    }
+
+    fn add_text(&mut self, key: &Rc<str>) -> usize {
+        self.text(key).unwrap_or_else(|| {
+            let place = self.add_value();
+            self.keys.objects_mut().push(Object::Text(Rc::clone(key)));
+            if let Places::Texts(places) = &mut self.places {
+                places.insert(Rc::clone(key), place);
+            }
+            place
+        })
+    }
+
+    /// Room for the value of a new key, which is written right after.
+    fn add_value(&mut self) -> usize {
+        match &self.values {
+            Object::Numbers(_) => self.values.numbers_mut().push(0),
+            _ => self.values.objects_mut().push(Object::Empty),
+        }
+        self.values.len() - 1
+    }
+
+    /// The same pairs, in any order.
+    fn equals(&self, other: &Table, floats: bool) -> bool {
+        self.keys.len() == other.keys.len()
+            && (0..self.keys.len()).all(|i| {
+                let place = match &self.keys {
+                    Object::Numbers(keys) => other.number(keys[i]),
+                    keys => other.text(keys.objects()[i].text()),
+                };
+                place.is_some_and(|j| match &self.values {
+                    Object::Numbers(values) => {
+                        same(values[i], other.values.numbers()[j], floats)
+                    }
+                    values => values.objects()[i].equals(&other.values.objects()[j], floats),
+                })
+            })
+    }
+}
+
+fn same(a: u64, b: u64, floats: bool) -> bool {
+    match floats {
+        true => f64::from_bits(a) == f64::from_bits(b),
+        false => a == b,
+    }
 }
 
 impl Object {
@@ -75,9 +212,24 @@ impl Object {
         }
     }
 
+    fn map(&self) -> &Table {
+        match self {
+            Object::Map(table) => table,
+            _ => unreachable!("the compiler knows this is a map"),
+        }
+    }
+
+    fn map_mut(&mut self) -> &mut Table {
+        match self {
+            Object::Map(table) => Rc::make_mut(table),
+            _ => unreachable!("the compiler knows this is a map"),
+        }
+    }
+
     fn len(&self) -> usize {
         match self {
             Object::Numbers(items) => items.len(),
+            Object::Map(table) => table.keys.len(),
             _ => self.objects().len(),
         }
     }
@@ -87,10 +239,7 @@ impl Object {
             Object::Numbers(items) if floats => {
                 let other = other.numbers();
                 items.len() == other.len()
-                    && items
-                        .iter()
-                        .zip(other)
-                        .all(|(a, b)| f64::from_bits(*a) == f64::from_bits(*b))
+                    && items.iter().zip(other).all(|(a, b)| same(*a, *b, true))
             }
             Object::Numbers(items) => **items == *other.numbers(),
             Object::Objects(items) => {
@@ -98,14 +247,25 @@ impl Object {
                 items.len() == other.len()
                     && items.iter().zip(other).all(|(a, b)| a.equals(b, floats))
             }
+            Object::Map(table) => table.equals(other.map(), floats),
             _ => self.text() == other.text(),
         }
     }
 
     /// The same value as the tree-walker has it, to print it.
     fn value(&self, ty: Type) -> Value {
-        let Type::List(item) = ty else {
-            return Value::Str(self.text().to_string());
+        let item = match ty {
+            Type::List(item) => item,
+            Type::Map((key, value)) => {
+                let table = self.map();
+                let list = |object: &Object, ty| match object.value(Type::list(ty)) {
+                    Value::List(_, items) => items.to_vec(),
+                    _ => Vec::new(),
+                };
+                let pairs = list(&table.keys, *key).into_iter().zip(list(&table.values, *value));
+                return Value::Map(*key, *value, Rc::new(pairs.collect()));
+            }
+            _ => return Value::Str(self.text().to_string()),
         };
         let items = match self {
             Object::Numbers(items) => items
@@ -330,6 +490,72 @@ fn execute(program: &Program, out: &mut dyn Write) -> Result<(), Stop> {
                 Instr::EqualList(d, a, b, floats) => {
                     n[d as usize] = u64::from(t[a as usize].equals(&t[b as usize], floats));
                 }
+                Instr::NewMap { d, texts, objects } => {
+                    t[d as usize] = Object::Map(Rc::new(Table::new(texts, objects)));
+                }
+                Instr::FindNumber(d, a, b, is_bool) => {
+                    let key = n[b as usize];
+                    let Some(place) = t[a as usize].map().number(key) else {
+                        let key = match is_bool {
+                            true => (key != 0).to_string(),
+                            false => (key as i64).to_string(),
+                        };
+                        return Err(Stop::Error(missing_key(&key, current.spans[pc - 1])));
+                    };
+                    n[d as usize] = place as u64;
+                }
+                Instr::FindText(d, a, b) => {
+                    let key = t[b as usize].text();
+                    let Some(place) = t[a as usize].map().text(key) else {
+                        return Err(Stop::Error(missing_key(&quoted(key), current.spans[pc - 1])));
+                    };
+                    n[d as usize] = place as u64;
+                }
+                Instr::AddNumber(d, a, b) => {
+                    let key = n[b as usize];
+                    n[d as usize] = t[a as usize].map_mut().add_number(key) as u64;
+                }
+                Instr::AddText(d, a, b) => {
+                    let key = Rc::clone(t[b as usize].text());
+                    n[d as usize] = t[a as usize].map_mut().add_text(&key) as u64;
+                }
+                Instr::HasNumber(d, a, b) => {
+                    let found = t[b as usize].map().number(n[a as usize]);
+                    n[d as usize] = u64::from(found.is_some());
+                }
+                Instr::HasText(d, a, b) => {
+                    let found = t[b as usize].map().text(t[a as usize].text());
+                    n[d as usize] = u64::from(found.is_some());
+                }
+                Instr::ValueNumber(d, a, b) => {
+                    let place = n[b as usize] as usize;
+                    n[d as usize] = t[a as usize].map().values.numbers()[place];
+                }
+                Instr::ValueObject(d, a, b) => {
+                    let place = n[b as usize] as usize;
+                    let value = t[a as usize].map().values.objects()[place].clone();
+                    t[d as usize] = value;
+                }
+                Instr::TakeValue(d, a, b) => {
+                    let place = n[b as usize] as usize;
+                    let values = t[a as usize].map_mut().values.objects_mut();
+                    let value = std::mem::take(&mut values[place]);
+                    t[d as usize] = value;
+                }
+                Instr::PutNumber(d, a, b) => {
+                    let (place, value) = (n[a as usize] as usize, n[b as usize]);
+                    t[d as usize].map_mut().values.numbers_mut()[place] = value;
+                }
+                Instr::PutObject(d, a, b) => {
+                    let place = n[a as usize] as usize;
+                    let value = t[b as usize].clone();
+                    t[d as usize].map_mut().values.objects_mut()[place] = value;
+                }
+                Instr::Keys(d, a) => {
+                    let keys = t[a as usize].map().keys.clone();
+                    t[d as usize] = keys;
+                }
+
                 Instr::Drop(a) => t[a as usize] = Object::Empty,
 
                 Instr::Equal(d, a, b) => {

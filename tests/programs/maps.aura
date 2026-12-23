@@ -1,0 +1,34 @@
+# Maps are values, keep their order, and hold anything but nil
+var m = ["b": 1, "a": 2]
+let old = m
+m["c"] = 3
+m["b"] = 10
+print m
+print old
+print old == ["a": 2, "b": 1]
+print keys(m)
+print len(m)
+print "a" in m and not "z" in m
+
+var nested = [1: ["x": [1]], 2: [:]]
+nested[2]["y"] = []
+nested[1]["x"][0] = 7
+nested[1]["x"] = nested[1]["x"] + [8]
+print nested
+
+let flags = [true: 1.5, false: -0.0]
+for flag in keys(flags) { print flags[flag] }
+
+fn invert(m: [String: Int]) -> [Int: String]
+  ensures forall k in keys(m): m[k] in result
+{
+  var out: [Int: String] = [:]
+  for i, k in keys(m)
+    invariant forall j in 0..i: m[keys(m)[j]] in out
+  {
+    out[m[k]] = k
+  }
+  out
+}
+
+print invert(m)

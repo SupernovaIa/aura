@@ -9,10 +9,10 @@
 
 use std::rc::Rc;
 
-use crate::ast::{BinaryOp, Expr, ExprKind, Header, LogicalOp, Type, UnaryOp};
+use crate::ast::{BUILT_IN, BinaryOp, Expr, ExprKind, Header, LogicalOp, Type, UnaryOp};
 use crate::diagnostic::{Code, Diagnostic, Span};
 use crate::fmt::{binary_symbol, logical_symbol};
-use crate::interpreter::{Interpreter, Value, out_of_range};
+use crate::interpreter::{Interpreter, Value, missing_key, out_of_range, put};
 
 /// Every part of a clause that a contract can't contain.
 pub fn violations(clause: &Expr) -> Vec<Diagnostic> {
@@ -42,7 +42,13 @@ fn collect(expr: &Expr, found: &mut Vec<Diagnostic>) {
         ExprKind::List { items: parts, .. } => {
             return parts.iter().for_each(|part| collect(part, found));
         }
-        ExprKind::Call { name, args: parts } if name == "len" => {
+        ExprKind::Map { pairs, .. } => {
+            return pairs.iter().for_each(|(key, value)| {
+                collect(key, found);
+                collect(value, found);
+            });
+        }
+        ExprKind::Call { name, args: parts } if BUILT_IN.contains(&name.as_str()) => {
             return parts.iter().for_each(|part| collect(part, found));
         }
         ExprKind::Quantifier { header, body, .. } => {
@@ -60,7 +66,7 @@ fn collect(expr: &Expr, found: &mut Vec<Diagnostic>) {
     };
     found.push(
         Diagnostic::new(Code::E401, expr.span, format!("A contract can't {}", what))
-            .with_help("use only values, names, arithmetic, comparisons, `and`, `or`, `not`, `len`, `forall` and `exists`"),
+            .with_help("use only values, names, arithmetic, comparisons, `and`, `or`, `not`, `in`, `len`, `keys`, `forall` and `exists`"),
     );
 }
 
@@ -89,6 +95,12 @@ pub fn names(clause: &Expr) -> Vec<&str> {
             ExprKind::List { items: parts, .. } | ExprKind::Call { args: parts, .. } => {
                 for part in parts {
                     walk(part, own, names);
+                }
+            }
+            ExprKind::Map { pairs, .. } => {
+                for (key, value) in pairs {
+                    walk(key, own, names);
+                    walk(value, own, names);
                 }
             }
             ExprKind::Quantifier { header, body, .. } => {
@@ -133,6 +145,14 @@ pub fn text(expr: &Expr) -> String {
         }
         ExprKind::Index { list, index } => format!("{}[{}]", text(list), text(index)),
         ExprKind::List { items, .. } => format!("[{}]", texts(items)),
+        ExprKind::Map { pairs, .. } if pairs.is_empty() => "[:]".to_string(),
+        ExprKind::Map { pairs, .. } => {
+            let pairs: Vec<String> = pairs
+                .iter()
+                .map(|(key, value)| format!("{}: {}", text(key), text(value)))
+                .collect();
+            format!("[{}]", pairs.join(", "))
+        }
         ExprKind::Call { name, args } => format!("{}({})", name, texts(args)),
         ExprKind::Quantifier { all, header, body } => {
             let keyword = if *all { "forall" } else { "exists" };
@@ -190,6 +210,21 @@ impl Term {
             Term::Other(value) => value,
         }
     }
+
+    /// The same as an ordinary value, unless it is an `Int` too large.
+    fn stored(&self) -> Option<Value> {
+        match self {
+            Term::Int(n) => i64::try_from(*n).ok().map(Value::Int),
+            Term::Other(value) => Some(value.clone()),
+        }
+    }
+
+    fn text(&self) -> String {
+        match self {
+            Term::Int(n) => n.to_string(),
+            Term::Other(value) => literal(value),
+        }
+    }
 }
 
 impl From<Value> for Term {
@@ -245,12 +280,18 @@ fn term(expr: &Expr, lookup: Names) -> Result<Term, Diagnostic> {
         ExprKind::Binary { left, op, right } => {
             let left = term(left, lookup)?;
             let right = term(right, lookup)?;
+            if let (BinaryOp::In, Term::Other(Value::Map(_, _, pairs))) = (op, &right) {
+                // A number that doesn't fit in an Int is no key.
+                let found = left.stored().is_some_and(|key| pairs.iter().any(|(k, _)| *k == key));
+                return Ok(Term::Other(Value::Bool(found)));
+            }
             if let (Term::Int(a), Term::Int(b)) = (&left, &right)
                 && !matches!(op, BinaryOp::Div)
             {
                 return integers(*a, *op, *b, span);
             }
-            if let (Term::Other(left @ Value::List(..)), Term::Other(right)) = (&left, &right) {
+            if let (Term::Other(left @ (Value::List(..) | Value::Map(..))), Term::Other(right)) = (&left, &right)
+            {
                 let result = Interpreter::binary(left, *op, right);
                 return result.map(Term::from).map_err(|(_, message)| internal(span, message));
             }
@@ -264,16 +305,35 @@ fn term(expr: &Expr, lookup: Names) -> Result<Term, Diagnostic> {
         ExprKind::List { items, item } => {
             let mut values = Vec::new();
             for part in items {
-                values.push(match term(part, lookup)? {
-                    Term::Int(n) => Value::Int(i64::try_from(n).map_err(|_| too_large(part.span))?),
-                    Term::Other(value) => value,
-                });
+                values.push(stored(part, lookup)?);
             }
             let item = item.get().copied().unwrap_or(Type::Nil);
             Value::List(item, Rc::new(values))
         }
+        ExprKind::Map { pairs, types } => {
+            let mut values = Vec::new();
+            for (key, value) in pairs {
+                let key = stored(key, lookup)?;
+                *put(&mut values, key) = stored(value, lookup)?;
+            }
+            let (key, value) = types.get().copied().unwrap_or((Type::Nil, Type::Nil));
+            Value::Map(key, value, Rc::new(values))
+        }
         ExprKind::Index { list, index } => {
-            let items = items(list, lookup)?;
+            let list = match term(list, lookup)? {
+                Term::Other(Value::Map(_, _, pairs)) => {
+                    let key = term(index, lookup)?;
+                    let pair = key.stored().and_then(|key| pairs.iter().find(|(k, _)| *k == key));
+                    return match pair {
+                        Some((_, value)) => Ok(value.clone().into()),
+                        None => Err(missing_key(&key.text(), index.span)),
+                    };
+                }
+                list => list,
+            };
+            let Term::Other(Value::List(_, items)) = list else {
+                return Err(internal(span, "Only a list or a map can be indexed"));
+            };
             let i = int(index, lookup)?;
             let item = usize::try_from(i).ok().and_then(|i| items.get(i));
             return match item {
@@ -282,7 +342,17 @@ fn term(expr: &Expr, lookup: Names) -> Result<Term, Diagnostic> {
             };
         }
         ExprKind::Call { name, args } if name == "len" && args.len() == 1 => {
-            return Ok(Term::Int(items(&args[0], lookup)?.len() as i128));
+            return match term(&args[0], lookup)? {
+                Term::Other(Value::List(_, items)) => Ok(Term::Int(items.len() as i128)),
+                Term::Other(Value::Map(_, _, pairs)) => Ok(Term::Int(pairs.len() as i128)),
+                _ => Err(internal(span, "`len` takes a list or a map")),
+            };
+        }
+        ExprKind::Call { name, args } if name == "keys" && args.len() == 1 => {
+            match term(&args[0], lookup)? {
+                Term::Other(map @ Value::Map(..)) => map.keys(),
+                _ => return Err(internal(span, "`keys` takes a map")),
+            }
         }
         ExprKind::Quantifier { all, header, body } => {
             Value::Bool(quantifier(*all, header, body, lookup)?)
@@ -290,6 +360,11 @@ fn term(expr: &Expr, lookup: Names) -> Result<Term, Diagnostic> {
         _ => return Err(internal(span, "This can't be part of a contract")),
     };
     Ok(Term::Other(value))
+}
+
+/// A value to put in a list or a map, where an `Int` has its limits.
+fn stored(part: &Expr, lookup: Names) -> Result<Value, Diagnostic> {
+    term(part, lookup)?.stored().ok_or_else(|| too_large(part.span))
 }
 
 fn items(list: &Expr, lookup: Names) -> Result<Rc<Vec<Value>>, Diagnostic> {
@@ -355,6 +430,7 @@ fn integers(a: i128, op: BinaryOp, b: i128, span: Span) -> Result<Term, Diagnost
         LessEqual => return Ok(Term::Other(Value::Bool(a <= b))),
         Greater => return Ok(Term::Other(Value::Bool(a > b))),
         GreaterEqual => return Ok(Term::Other(Value::Bool(a >= b))),
+        In => return Err(internal(span, "`in` takes a map")),
     };
     number.map(Term::Int).ok_or_else(|| too_large(span))
 }

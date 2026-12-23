@@ -1,0 +1,3 @@
+# A missing key stops the program where it is read, after what came before
+let names = [1: "one", 2: "two"]
+for i in 1..5 { print names[i] }

@@ -387,6 +387,115 @@ fn a_counterexample_with_lists_is_small() {
     assert!(message.contains("... 3 more]"), "{}", message);
 }
 
+#[test]
+fn strings_in_proofs() {
+    // Only which ones are equal matters here.
+    proves("fn f(a: String, b: String)\n  requires a == \"x\" and b != a\n{\n  assert b != \"x\" and a != \"y\" and \"\" != \"say \\\"hi\\\"\"\n}");
+    // Here, what joining does.
+    proves("fn f(a: String)\n  requires a == \"x\"\n{\n  assert a + \"y\" == \"xy\" and a + \"\" == a\n}");
+    rejects("fn f(a: String, b: String)\n{\n  assert a + b != \"xy\"\n}", Code::E407, 3);
+    rejects("fn f(a: String, b: String)\n{\n  assert a + b == b + a\n}", Code::E407, 3);
+    proves("fn f(xs: [String], a: String)\n{\n  let ys = xs + [a + \"!\"]\n  assert ys[len(xs)] == a + \"!\"\n}");
+    // A counterexample uses the strings in the program, or short ones.
+    let message = rejects("fn f(a: String, b: String)\n  requires a != \"a\" and b == \"say \\\"hi\\\"\"\n{\n  assert a == b\n}", Code::E407, 4);
+    assert!(message.contains("a = \"b\", b = \"say \\\"hi\\\"\""), "{}", message);
+}
+
+#[test]
+fn counting_in_a_map() {
+    proves_unless(
+        "\
+fn count(words: [String]) -> [String: Int]
+  ensures forall w in words: w in result
+  ensures forall w in keys(result): exists x in words: x == w
+  ensures forall w in keys(result): result[w] > 0
+{
+  var counts: [String: Int] = [:]
+  for i, w in words
+    invariant forall k in 0..i: words[k] in counts
+    invariant forall k in keys(counts): exists x in words: x == k
+    invariant forall k in keys(counts): counts[k] > 0
+  {
+    counts[w] = if w in counts { counts[w] + 1 } else { 1 }
+  }
+  counts
+}
+",
+        &[
+            ("else { 1 }", "else { 0 }", Code::E406, 10),
+            ("    counts[w] = ", "    let c = ", Code::E406, 8),
+            ("  counts\n}", "  counts[\"\"] = 1\n  counts\n}", Code::E404, 3),
+        ],
+    );
+}
+
+#[test]
+fn map_facts() {
+    // Changing a key leaves the others, and a new one goes last.
+    proves_unless(
+        "\
+fn put(m: [Int: Int], k: Int, v: Int) -> [Int: Int]
+  ensures k in result and result[k] == v
+  ensures forall o in keys(m): o in result and (o == k or result[o] == m[o])
+  ensures forall o in keys(result): o == k or o in m
+  ensures k in m and keys(result) == keys(m) or not (k in m) and keys(result) == keys(m) + [k]
+{
+  var n = m
+  n[k] = v
+  n
+}
+",
+        &[
+            ("n[k] = v\n", "n[k] = v + 1\n", Code::E404, 2),
+            ("  n\n}", "  [k: v]\n}", Code::E404, 3),
+        ],
+    );
+    // A key is there only once.
+    proves("fn f(m: [Int: Int], i: Int, j: Int)\n  requires 0 <= i and i < j and j < len(m)\n{\n  assert keys(m)[i] != keys(m)[j]\n}");
+    proves("let m = [1: 5, 2: 6, 1: 7]\nassert len(m) == 2 and m[1] == 7 and keys(m) == [1, 2]\nassert m == [2: 6, 1: 7] and m != [1: 7]");
+    rejects("let m = [1: 5, 2: 6]\nassert keys(m) == [2, 1]", Code::E407, 2);
+    // Equal maps can have their keys in another order.
+    proves("fn f(m: [Int: Int], n: [Int: Int], k: Int)\n  requires m == n and k in m\n{\n  assert k in n and m[k] == n[k] and len(m) == len(n)\n}");
+    rejects("fn f(m: [Int: Int], n: [Int: Int])\n  requires m == n\n{\n  assert keys(m) == keys(n)\n}", Code::E407, 4);
+    // Every type of key and value.
+    proves("let a = [\"x\": [1, 2]]\nassert a[\"x\"][1] == 2 and not (\"y\" in a)\nlet b = [true: 1.5]\nassert b == [true: 1.5] and b[true] == 1.5 and not (false in b)\nassert [1: [2: 3]][1][2] == 3");
+    proves("fn f(g: [String: [Int: Int]], a: String, b: String)\n  requires a in g and b in g and a != b\n{\n  var h = g\n  h[a][5] = 7\n  assert h[a][5] == 7 and h[b] == g[b] and len(h) == len(g) and keys(h) == keys(g)\n}");
+    rejects("fn f(m: [Int: Float])\n{\n  assert m == m\n}", Code::E407, 3);
+}
+
+#[test]
+fn keys_in_code_and_in_clauses() {
+    // Getting past a key means it was there.
+    proves("fn f(m: [Int: Int], k: Int)\n{\n  let x = m[k]\n  assert k in m\n}");
+    proves("fn f(m: [Int: [Int]], k: Int)\n{\n  var n = m\n  n[k][0] = 1\n  assert k in m and len(m[k]) > 0\n}");
+    // But adding one says nothing about before.
+    rejects("fn f(m: [Int: Int], k: Int)\n{\n  var n = m\n  n[k] = 1\n  assert k in m\n}", Code::E407, 5);
+    // In a clause, it must be proven.
+    rejects("fn f(m: [Int: Int], k: Int)\n{\n  assert m[k] == m[k]\n}", Code::E407, 3);
+    proves("fn f(m: [Int: Int], k: Int)\n{\n  assert not (k in m) or m[k] == m[k]\n}");
+    // Values have the limits of their type.
+    proves("fn f(m: [Int: Int], k: Int)\n  requires k in m\n{\n  assert m[k] <= 9223372036854775807 and len(m) > 0\n}");
+}
+
+#[test]
+fn a_loop_forgets_the_maps_it_changes() {
+    let source = "var m = [1: 1]\nfor i in 0..2 { m[i] = 5 }\nassert m[1] == 1";
+    rejects(source, Code::E407, 3);
+    rejects(&source.replace("m[1] == 1", "len(m) == 1"), Code::E407, 3);
+    rejects("var g = [1: [1]]\nfor i in 0..1 { g[1][i] = 5 }\nassert g[1] == [1]", Code::E407, 3);
+    rejects("var x = 1\nfor i in 0..1 {\n  let m = [{\n    x = 2\n    x\n  }: 1]\n}\nassert x == 1", Code::E407, 8);
+}
+
+#[test]
+fn a_counterexample_with_maps_is_small() {
+    let message = rejects("fn f(m: [String: Int], k: String)\n  requires k in m\n{\n  assert m[k] > 0\n}", Code::E407, 4);
+    assert!(message.contains("m = [\"") && !message.contains("more") && !message.contains('?'), "{}", message);
+    let message = rejects("fn f(m: [Int: Bool], n: [Int: Bool]) -> Bool\n  requires m == n\n  ensures result\n{\n  keys(m) == keys(n)\n}", Code::E404, 3);
+    assert!(message.contains("result = false") && !message.contains('?'), "{}", message);
+    let message = rejects("fn f(m: [Int: Int])\n{\n  assert len(m) > 0\n}", Code::E407, 3);
+    assert!(message.contains("m = [:]"), "{}", message);
+}
+
 // --- Random programs ---
 
 /// A small pseudo-random generator, so a failure can be repeated.
@@ -394,6 +503,7 @@ pub struct Random {
     state: u64,
     /// The lists a program can use where it is being written.
     lists: &'static [&'static str],
+    maps: &'static [&'static str],
 }
 
 /// A number from the environment, to run more random programs than usual.
@@ -406,6 +516,7 @@ impl Random {
         Random {
             state: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
             lists: &[],
+            maps: &[],
         }
     }
 
@@ -428,6 +539,13 @@ impl Random {
                     0 => format!("len({})", list),
                     1 => format!("{}[{}]", list, self.pick(&["0", "1", "len(xs) - 1"])),
                     _ => format!("{}[{}]", list, self.pick(names)),
+                };
+            }
+            if !self.maps.is_empty() && self.below(4) == 0 {
+                let map = self.pick(self.maps);
+                return match self.below(3) {
+                    0 => format!("len({})", map),
+                    _ => format!("{}[{}]", map, self.pick(names)),
                 };
             }
             return match self.below(3) {
@@ -462,6 +580,9 @@ impl Random {
         if !self.lists.is_empty() && self.below(2) == 0 {
             return self.about_a_list(names);
         }
+        if !self.maps.is_empty() && self.below(2) == 0 {
+            return self.about_a_map(names);
+        }
         let bound = self.below(30);
         let name = names[names.len() - 1];
         match self.below(4) {
@@ -494,6 +615,73 @@ impl Random {
             _ => {
                 inner.push("v");
                 format!("{} v in {}: v {} {}", which, list, self.pick(&["<=", ">=", "!="]), self.int(&inner, 0))
+            }
+        }
+    }
+
+    fn about_a_map(&mut self, names: &[&str]) -> String {
+        let map = self.pick(self.maps);
+        let which = self.pick(&["forall", "forall", "exists"]);
+        let name = self.pick(names);
+        let op = self.pick(&["<=", ">=", "=="]);
+        let mut inner = names.to_vec();
+        inner.push("k");
+        match self.below(9) {
+            0 | 1 if self.maps.len() > 1 => self
+                .pick(&[
+                    "n == m",
+                    "n != m",
+                    "len(n) == len(m)",
+                    "len(n) <= len(m) + 1",
+                    "keys(n) == keys(m)",
+                    "forall k in keys(m): k in n",
+                    "forall k in keys(n): k in m",
+                    "forall k in keys(m): k in n and n[k] == m[k]",
+                    "forall i, k in keys(m): keys(n)[i] == k",
+                ])
+                .to_string(),
+            2 => format!("len({}) {} {}", map, op, self.below(4)),
+            3 => format!("{}{} in {}", self.pick(&["", "not "]), name, map),
+            4 => format!("{} == {}", map, self.map(names)),
+            5 => format!("not ({} in {}) or {}[{}] {} {}", name, map, map, name, op, self.int(names, 0)),
+            6 => format!("{} in {} and {}[{}] {} {}", name, map, map, name, op, self.int(names, 0)),
+            7 => format!("{} k in keys({}): k {} {}", which, map, self.pick(&["<=", ">=", "!="]), self.int(names, 0)),
+            _ => format!("{} k in keys({}): {}[k] {} {}", which, map, map, self.pick(&["<=", ">=", "!="]), self.int(&inner, 0)),
+        }
+    }
+
+    fn map(&mut self, names: &[&str]) -> String {
+        match self.below(4) {
+            0 => self.pick(self.maps).to_string(),
+            1 => format!("[{}: {}]", self.int(names, 0), self.int(names, 1)),
+            _ => format!(
+                "[{}: {}, {}: {}]",
+                self.int(names, 0),
+                self.int(names, 0),
+                self.int(names, 0),
+                self.int(names, 1)
+            ),
+        }
+    }
+
+    /// Items that change `n`, or go through the keys of a map.
+    fn map_item(&mut self, names: &[&str], depth: u32, calls: bool) -> String {
+        let map = self.pick(self.maps);
+        let name = self.pick(names);
+        match self.below(if depth == 0 { 6 } else { 10 }) {
+            0 => format!("n = {}", self.map(names)),
+            1..=3 => format!("n[{}] = {}", self.int(names, 0), self.int(names, 1)),
+            4 => format!("if {name} in n {{ n[{name}] = n[{name}] + {} }}", self.int(names, 0)),
+            5 => format!("x = if {name} in {map} {{ {map}[{name}] }} else {{ {} }}", self.int(names, 0)),
+            _ => {
+                let mut inside = names.to_vec();
+                inside.splice(0..0, ["k", "k"]);
+                let mut out = format!("for k in keys({})", map);
+                for _ in 0..self.below(3) {
+                    out.push_str(&format!("\ninvariant {}", self.clause(names)));
+                }
+                out.push_str(if out.contains('\n') { "\n" } else { " " });
+                out + &format!("{{\n{}}}", self.items(&inside, depth - 1, calls, true))
             }
         }
     }
@@ -555,6 +743,11 @@ impl Random {
                 out.push('\n');
                 continue;
             }
+            if !self.maps.is_empty() && self.below(2) == 0 {
+                out.push_str(&self.map_item(names, depth, calls));
+                out.push('\n');
+                continue;
+            }
             let item = match self.below(if depth == 0 { 6 } else { 12 }) {
                 0..=2 => format!("{} = {}", var, self.int(names, 2)),
                 3 => format!("assert {}", self.clause(names)),
@@ -610,8 +803,13 @@ impl Random {
 
     fn program(&mut self) -> String {
         let calls = self.below(3) == 0;
-        let lists = self.below(2) == 0;
+        let (lists, maps) = match self.below(3) {
+            0 => (false, false),
+            1 => (true, false),
+            _ => (false, true),
+        };
         self.lists = &[];
+        self.maps = &[];
         let mut out = String::new();
         if calls {
             out.push_str(&format!(
@@ -624,6 +822,9 @@ impl Random {
         if lists {
             self.lists = &["xs"];
             out.push_str("fn f(a: Int, b: Int, xs: [Int]) -> Int\n  requires len(xs) <= 2\n  requires forall x in xs: -2 <= x and x <= 2\n  requires -2 <= a and a <= 2 and -2 <= b and b <= 2\n");
+        } else if maps {
+            self.maps = &["m"];
+            out.push_str("fn f(a: Int, b: Int, m: [Int: Int]) -> Int\n  requires len(m) <= 2\n  requires forall k in keys(m): -1 <= k and k <= 1 and -1 <= m[k] and m[k] <= 1\n  requires -1 <= a and a <= 1 and -1 <= b and b <= 1\n");
         } else {
             out.push_str("fn f(a: Int, b: Int) -> Int\n  requires -3 <= a and a <= 3 and -3 <= b and b <= 3\n");
         }
@@ -631,22 +832,31 @@ impl Random {
             out.push_str(&format!("  ensures {}\n", self.clause(&["a", "b", "result"])));
         }
         let start = self.int(&["a", "b"], 1);
-        let zs = if lists { "var zs = xs\n" } else { "" };
+        let zs = match (lists, maps) {
+            (true, _) => "var zs = xs\n",
+            (_, true) => "var n = m\n",
+            _ => "",
+        };
+        if maps {
+            self.maps = &["m", "n", "n"];
+        }
         if lists {
             self.lists = &["xs", "zs", "zs"];
         }
         // Shorter with lists, and always with something to say about them:
         // more get proven, which is where a mistake of the verifier shows.
         let names = ["a", "b", "x", "y"];
-        let mut items = match lists {
-            true => self.list_item(&names, 1, calls) + "\n",
-            false => self.items(&names, 2, calls, false),
+        let mut items = match (lists, maps) {
+            (true, _) => self.list_item(&names, 1, calls) + "\n",
+            (_, true) => self.map_item(&names, 1, calls) + "\n",
+            _ => self.items(&names, 2, calls, false),
         };
-        if lists {
+        if lists || maps {
             if self.below(2) == 0 {
                 items.push_str(&self.items(&names, 0, calls, false));
             }
-            items.push_str(&format!("assert {}\n", self.about_a_list(&names)));
+            let last = if lists { self.about_a_list(&names) } else { self.about_a_map(&names) };
+            items.push_str(&format!("assert {}\n", last));
         }
         out.push_str(&format!("{{\nvar x = {}\nvar y = b\n{}{}x\n}}\n", start, zs, items));
         out
@@ -663,6 +873,16 @@ fn broken_when_run(source: &str) -> Vec<(Code, usize, String)> {
         (-limit..=limit).flat_map(move |a| (-limit..=limit).map(move |b| format!("{}, {}", a, b)))
     };
     let calls: Vec<String> = match source.contains("xs: [Int]") {
+        _ if source.contains("m: [Int: Int]") => {
+            let mut maps = vec!["[:]".to_string()];
+            maps.extend(pairs(1).map(|pair| format!("[{}]", pair.replace(',', ":"))));
+            maps.extend(pairs(1).flat_map(|one| {
+                pairs(1).map(move |two| format!("[{}, {}]", one.replace(',', ":"), two.replace(',', ":")))
+            }));
+            pairs(1)
+                .flat_map(|pair| maps.iter().map(move |map| format!("f({}, {})", pair, map)))
+                .collect()
+        }
         true => {
             let mut lists = vec!["[]".to_string()];
             lists.extend((-2..=2).map(|a| format!("[{}]", a)));
@@ -683,7 +903,7 @@ fn broken_when_run(source: &str) -> Vec<(Code, usize, String)> {
                 .any(|keyword| line.contains(keyword));
             // These stop a verified program too, but never while evaluating a
             // clause.
-            if in_clause || !matches!(code, Code::E301 | Code::E302 | Code::E306) {
+            if in_clause || !matches!(code, Code::E301 | Code::E302 | Code::E306 | Code::E307) {
                 broken.push((code, errors[0].span.start.line, call));
             }
         }

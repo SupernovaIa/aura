@@ -175,6 +175,9 @@ fn has_construct(expr: &Expr) -> bool {
         ExprKind::Call { args: parts, .. } | ExprKind::List { items: parts, .. } => {
             parts.iter().any(has_construct)
         }
+        ExprKind::Map { pairs, .. } => {
+            pairs.iter().any(|(key, value)| has_construct(key) || has_construct(value))
+        }
         ExprKind::Index { list, index } => has_construct(list) || has_construct(index),
         ExprKind::AssignItem { indexes, value, .. } => {
             indexes.iter().any(has_construct) || has_construct(value)
@@ -196,6 +199,7 @@ pub fn binary_symbol(op: BinaryOp) -> &'static str {
         BinaryOp::LessEqual => "<=",
         BinaryOp::Greater => ">",
         BinaryOp::GreaterEqual => ">=",
+        BinaryOp::In => "in",
     }
 }
 
@@ -361,6 +365,7 @@ impl Formatter {
             | ExprKind::While { .. }
             | ExprKind::For { .. }
             | ExprKind::List { .. }
+            | ExprKind::Map { .. }
             | ExprKind::Call { .. } => {
                 if let Some(flat) = self.flat(expr)
                     && col + width(&flat) <= WIDTH
@@ -511,6 +516,19 @@ impl Formatter {
                 let items: Option<Vec<String>> = items.iter().map(|item| self.flat(item)).collect();
                 format!("[{}]", items?.join(", "))
             }
+            ExprKind::Map { pairs, .. } => {
+                if self.comment_in(expr.span) {
+                    return None;
+                }
+                if pairs.is_empty() {
+                    return Some("[:]".to_string());
+                }
+                let pairs: Option<Vec<String>> = pairs
+                    .iter()
+                    .map(|(key, value)| Some(format!("{}: {}", self.flat(key)?, self.flat(value)?)))
+                    .collect();
+                format!("[{}]", pairs?.join(", "))
+            }
             ExprKind::For {
                 header,
                 invariants,
@@ -627,7 +645,24 @@ impl Formatter {
                 let close = if open == "[" { "]" } else { ")" };
                 format!("{}{}{}", open, list, close)
             }
-            _ => unreachable!("only blocks, if, loops, lists and calls expand"),
+            ExprKind::Map { pairs, .. } => {
+                let elements: Vec<(&(Expr, Expr), Span)> = pairs
+                    .iter()
+                    .map(|pair| {
+                        let (start, end) = (pair.0.span.start, pair.1.span.end);
+                        (pair, Span { start, end })
+                    })
+                    .collect();
+                let list = self.list(&elements, level, expr.span.end, |f, (key, value), level| {
+                    let mut text = f.expr(key, level, level * INDENT.len());
+                    text.push_str(": ");
+                    let col = advance(level * INDENT.len(), &text);
+                    text + &f.expr(value, level, col)
+                });
+                // An empty one is only here because of a comment inside.
+                format!("[{}{}]", list, if pairs.is_empty() { ":" } else { "" })
+            }
+            _ => unreachable!("only blocks, if, loops, lists, maps and calls expand"),
         }
     }
 

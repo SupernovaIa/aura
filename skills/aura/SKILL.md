@@ -75,6 +75,12 @@ for score in scores { print score }
 for i, score in scores { scores[i] = score * 2 }
 for k in 0..3 { print k }
 
+# Maps: `m[k]` stops the program if `k` isn't there, so ask first with `in`
+var ages: [String: Int] = [:]  # an empty map is `[:]` and needs its type
+ages["ada"] = 36               # adds the key, or changes its value
+let age = if "bob" in ages { ages["bob"] } else { 0 }
+for name in keys(ages) { print name }
+
 # `forall` and `exists`, in contracts, invariants and asserts only
 fn max(xs: [Int]) -> Int
   requires len(xs) > 0
@@ -111,9 +117,9 @@ The rules that matter:
 - Everything is an expression. A block `{ ... }` is a scope and its value is
   its last item; a function returns its body's last expression, and
   `return` leaves early.
-- The types are `Int`, `Float`, `Bool`, `String`, `Nil` and lists (`[Int]`,
-  `[[Int]]`). Write them only on function signatures and on empty lists;
-  everything else is inferred.
+- The types are `Int`, `Float`, `Bool`, `String`, `Nil`, lists (`[Int]`,
+  `[[Int]]`) and maps (`[String: Int]`). Write them only on function signatures
+  and on empty lists and maps; everything else is inferred.
 - Conditions and `and`, `or`, `not` take a `Bool`. `0`, `""` and `nil` are
   not false.
 - `==` and `!=` take two values of the same type, or two numbers.
@@ -132,7 +138,10 @@ The rules that matter:
   name twice.
 - List positions start at 0; a negative index is an error. There are no
   methods: add with `xs = xs + [v]`, change with `xs[i] = v`, and that is all.
-  `len` works on lists, not on strings.
+  `len` works on lists and maps, not on strings.
+- A map key is an `Int`, a `String` or a `Bool`. Keys keep the order they were
+  added in. `keys(m)` is a list, and the only way to go through a map. Keys can't be
+  removed. `in` works on maps, not on lists.
 - A `for` reads its list once, at the start. Its names can't be assigned.
 - `print expr` is the only output.
 
@@ -142,7 +151,8 @@ The rules that matter:
   Several clauses must all hold. They are proven before the program runs, for
   every input.
 - A clause, like a loop `invariant`, is a `Bool` formula: values, names,
-  arithmetic, comparisons, `and`, `or`, `not`, lists, `len`, `forall`, `exists`.
+  arithmetic, comparisons, `and`, `or`, `not`, lists, maps, `in`, `len`,
+  `keys`, `forall`, `exists`.
   No other calls, `if` or blocks. For "if a then b", write `not a or b`.
 - It sees only the parameters and, in an `ensures`, `result`. Its integers
   never overflow.
@@ -157,7 +167,12 @@ The rules that matter:
   done", and its bounds are already known. The item isn't available: write
   `xs[k]` with `forall k in 0..i`. When the loop builds or changes a list, also
   state its length: `invariant len(out) == i`, `invariant len(xs) == n`.
-- An index inside a clause must be in range for the clause to hold.
+- An index inside a clause must be in range, and a key must be in its map, for
+  the clause to hold: `requires k in m` before `m[k]`, or
+  `not (k in m) or m[k] > 0`.
+- About a map, write clauses over its keys: `forall k in keys(m): m[k] >= 0`. When
+  a loop fills one, say that the keys so far are in it (`forall j in 0..i: xs[j] in m`)
+  and what is true of every key in it.
 - `assert clause` is proven where it stands and can be used afterwards. Use
   it as a step when the solver gives up (`E408`).
 
@@ -191,6 +206,12 @@ really happen:
 | `elif` | `else if` | E106 |
 | `var xs = []` | `var xs: [Int] = []` | E217 |
 | `for i in n` | `for i in 0..n` | E218 |
+| `for k in m` | `for k in keys(m)` | E218 |
+| `x in xs` with a list | a `for`, or `exists y in xs: y == x` in a contract | E218 |
+| `var m: [String: Int] = []` | `var m: [String: Int] = [:]` | E217 |
+| `{"a": 1}` | `["a": 1]` | E106 |
+| `m[k] + 1` when `k` may be missing | `if k in m { m[k] + 1 } else { 1 }` | E307 |
+| `[1.5: "a"]` | an `Int`, `String` or `Bool` key | E223 |
 | `xs + 4` | `xs + [4]` | E203 |
 | `xs.append(4)` | `xs = xs + [4]` | E101 |
 | `xs[-1]` | `xs[len(xs) - 1]` | E306 |
@@ -201,7 +222,7 @@ really happen:
 
 ## Not in Aura yet
 
-Maps, slices, removing items from a list, string conversion or formatting,
+Slices, removing items from a list or keys from a map, string conversion or formatting,
 `%`, reading input, function values, `match` and modules are planned but don't exist. Don't
 invent them: if a task needs one, say so.
 

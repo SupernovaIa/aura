@@ -15,14 +15,15 @@
 //!   rely on having passed it.
 //!
 //! A list is an array of items, one per integer, and a size (D23). What the
-//! array has outside the size means nothing, and nothing can look at it.
+//! array has outside the size means nothing, and nothing can look at it. A map
+//! is the list of its keys, where each one is in it, and their values (D24).
 //!
 //! The code at the top level is verified like the body of a function.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::ast::{BinaryOp, Expr, ExprKind, Function, Header, LogicalOp, Type, UnaryOp};
+use crate::ast::{BUILT_IN, BinaryOp, Expr, ExprKind, Function, Header, LogicalOp, Type, UnaryOp};
 use crate::contract;
 use crate::diagnostic::{Code, Diagnostic, Pos, Span};
 use crate::solver::{self, Answer, Question};
@@ -80,8 +81,10 @@ pub fn verify(items: &[Expr]) -> Result<(), Failure> {
     }
 }
 
-/// Counterexamples with lists tend to have thousands of items. Ask again for
-/// each one with short lists and small numbers, and use it if there is one.
+/// Counterexamples with lists or maps tend to have thousands of items. Ask
+/// again for each one with short ones and small numbers, and use it if there
+/// is one. Also ask about the claims the solver gave up on: this can't prove
+/// them, but a case where one fails is a case.
 fn smaller(
     claims: &[Claim],
     questions: Vec<Question>,
@@ -91,11 +94,31 @@ fn smaller(
     let mut places = Vec::new();
     for (i, (claim, mut question)) in claims.iter().zip(questions).enumerate() {
         let terms = || claim.names.iter().chain(&claim.params).map(|(_, term)| term);
-        if matches!(answers[i], Answer::Refuted(_))
-            && terms().any(|term| matches!(term.ty, Type::List(_)))
-        {
-            for term in terms() {
-                for limit in small(&term.smt, term.ty, SHOWN) {
+        if !matches!(answers[i], Answer::Proven) && terms().any(|term| term.ty.is_collection()) {
+            // Where the solver gave up, very short ones may be within reach.
+            let most = match answers[i] {
+                Answer::Unknown => FEW,
+                _ => SHOWN,
+            };
+            for (nth, term) in terms().enumerate() {
+                if let Answer::Unknown = answers[i]
+                    && term.ty.is_collection()
+                {
+                    let written = written(&term.smt, term.ty, most);
+                    question.script.push_str(&format!("(assert (= {} {}))\n", term.smt, written));
+                }
+                // Asked by its own name, a Bool comes back as true or false
+                // even when it stands for a `forall`.
+                if term.ty == Type::Bool
+                    && let Some(value) = question.values.iter_mut().find(|v| **v == term.smt)
+                {
+                    *value = format!("shown_{}", nth);
+                    question.script.push_str(&format!(
+                        "(declare-const {value} Bool)\n(assert (= {value} {}))\n",
+                        term.smt
+                    ));
+                }
+                for limit in small(&term.smt, term.ty, most) {
                     question.script.push_str(&format!("(assert {})\n", limit));
                 }
             }
@@ -227,6 +250,7 @@ impl Term {
 fn sort(ty: Type) -> String {
     let name = match ty {
         Type::List(item) => return format!("(Seq_ {})", sort(*item)),
+        Type::Map((key, value)) => return format!("(Map_ {} {})", sort(*key), sort(*value)),
         Type::Int => "Int",
         Type::Float => "(_ FloatingPoint 11 53)",
         Type::Bool | Type::Nil => "Bool",
@@ -240,6 +264,11 @@ fn sort(ty: Type) -> String {
 /// What a script needs before it can talk about lists.
 const LISTS: &str =
     "(declare-datatypes ((Seq_ 1)) ((par (T) ((seq_ (items (Array Int T)) (size Int))))))\n";
+
+/// What it needs besides for maps: the keys in order, the position of each key
+/// in that list, and the value of each key. Only the keys in the list count.
+const MAPS: &str =
+    "(declare-datatypes ((Map_ 2)) ((par (K V) ((map_ (order (Seq_ K)) (place (Array K Int)) (vals (Array K V)))))))\n";
 
 fn size(list: &str) -> String {
     format!("(size {})", list)
@@ -284,14 +313,102 @@ fn list(items: Vec<String>, ty: Type) -> Term {
 
 /// An array whose items don't matter.
 fn nothing(item: Type) -> String {
-    let filler = match item {
+    constant(Type::Int, item, &filler(item))
+}
+
+/// An array with the same value everywhere.
+fn constant(index: Type, item: Type, value: &str) -> String {
+    format!("((as const (Array {} {})) {})", sort(index), sort(item), value)
+}
+
+/// Any value of a type.
+fn filler(ty: Type) -> String {
+    match ty {
         Type::Int => "0".to_string(),
         Type::Float => float(0.0).smt,
         Type::Bool | Type::Nil => "false".to_string(),
         Type::String => "\"\"".to_string(),
-        Type::List(inner) => seq(&nothing(*inner), "0", item),
+        Type::List(inner) => seq(&nothing(*inner), "0", ty),
+        Type::Map((key, value)) => map(
+            &seq(&nothing(*key), "0", Type::list(*key)),
+            &constant(*key, Type::Int, "0"),
+            &constant(*key, *value, &filler(*value)),
+            ty,
+        ),
+    }
+}
+
+// --- Maps ---
+
+fn map(order: &str, place: &str, vals: &str, ty: Type) -> String {
+    format!("((as map_ {}) {} {} {})", sort(ty), order, place, vals)
+}
+
+/// The keys of a map, as a list.
+fn order(map: &str) -> String {
+    format!("(order {})", map)
+}
+
+fn value_of(map: &str, key: &str) -> String {
+    format!("(select (vals {}) {})", map, key)
+}
+
+/// Whether a map has a key: its place is in the list of keys, and that key is
+/// the one there.
+fn has(map: &str, key: &str) -> String {
+    let p = bound(&[map, key]);
+    let keys = order(map);
+    let there = format!("(= {} {})", item(&keys, &p), key);
+    format!(
+        "(let (({} (select (place {}) {}))) {})",
+        p,
+        map,
+        key,
+        and(&within("0", &p, &size(&keys)), &there)
+    )
+}
+
+/// `map[key] = value`. The names for its parts keep the formula short: each
+/// one appears many times.
+fn put(old: &str, ty: Type, key: &str, value: &str) -> String {
+    let Type::Map((key_ty, _)) = ty else {
+        unreachable!("the checker made sure")
     };
-    format!("((as const (Array Int {})) {})", sort(item), filler)
+    let m = bound(&[old, key, value]);
+    let k = bound(&[&m]);
+    let keys = order(&m);
+    let count = size(&keys);
+    let vals = format!("(store (vals {}) {} {})", m, k, value);
+    let place = format!("(place {})", m);
+    let longer = seq(
+        &format!("(store (items {}) {} {})", keys, count, k),
+        &format!("(+ {} 1)", count),
+        Type::list(*key_ty),
+    );
+    let known = map(&keys, &place, &vals, ty);
+    let new = map(&longer, &format!("(store {} {} {})", place, k, count), &vals, ty);
+    format!("(let (({m} {old}) ({k} {key})) (ite {} {known} {new}))", has(&m, &k))
+}
+
+/// The same keys with the same values, in any order.
+fn same_pairs(a: &str, b: &str, value: Type) -> String {
+    let q = bound(&[a, b]);
+    let k = bound(&[&q]);
+    let covers = |a: &str, b: &str| {
+        let keys = order(a);
+        let values = equal(
+            &Term::new(value_of(a, &k), value),
+            &Term::new(value_of(b, &k), value),
+        );
+        format!(
+            "(forall (({q} Int)) (=> {} (let (({k} {})) {})))",
+            within("0", &q, &size(&keys)),
+            item(&keys, &q),
+            and(&has(b, &k), &values)
+        )
+    };
+    let sizes = format!("(= {} {})", size(&order(a)), size(&order(b)));
+    and(&sizes, &and(&covers(a, b), &covers(b, a)))
 }
 
 /// `left + right`, of lists.
@@ -327,6 +444,7 @@ fn equal(left: &Term, right: &Term) -> String {
     let inner = match left.ty {
         Type::Float => return format!("(fp.eq {} {})", l, r),
         Type::List(inner) => *inner,
+        Type::Map((_, value)) => return same_pairs(l, r, *value),
         _ => return format!("(= {} {})", l, r),
     };
     let same = |index: &str| {
@@ -346,13 +464,18 @@ fn equal(left: &Term, right: &Term) -> String {
     }
 }
 
-/// `list[path...] = value`: the list with that one item changed.
+/// `list[path...] = value`: the list, or the map, with that one item changed.
 fn changed(list: &str, ty: Type, path: &[String], value: &str) -> String {
     let Some((index, rest)) = path.split_first() else {
         return value.to_string();
     };
-    let Type::List(inner) = ty else {
-        unreachable!("the checker only lets lists be indexed")
+    let inner = match ty {
+        Type::List(inner) => inner,
+        Type::Map((_, inner)) => {
+            let new = changed(&value_of(list, index), *inner, rest, value);
+            return put(list, ty, index, &new);
+        }
+        _ => unreachable!("the checker made sure"),
     };
     let new = changed(&item(list, index), *inner, rest, value);
     let array = format!("(store (items {}) {} {})", list, index, new);
@@ -375,6 +498,28 @@ fn limits(value: &str, ty: Type) -> Option<String> {
                 None => sizes,
             })
         }
+        Type::Map((key, inner)) => {
+            let keys = order(value);
+            let q = bound(&[value]);
+            let one = item(&keys, &q);
+            // Each key is where its place says, so it is there only once.
+            let mut each = format!("(= (select (place {}) {}) {})", value, one, q);
+            // By position and not by key: with String keys, the solver can't
+            // build a counterexample to something about every String.
+            for limits in [limits(&one, *key), limits(&value_of(value, &one), *inner)] {
+                each = and(&each, limits.as_deref().unwrap_or("true"));
+            }
+            Some(and(
+                &size_in_range(&keys),
+                &format!(
+                    "(forall (({} Int)) (! (=> {} {}) :pattern ({})))",
+                    q,
+                    within("0", &q, &size(&keys)),
+                    each,
+                    one
+                ),
+            ))
+        }
         _ => None,
     }
 }
@@ -386,11 +531,57 @@ fn size_in_range(list: &str) -> String {
 /// How many items of a list a counterexample shows.
 const SHOWN: usize = 6;
 
+/// How many they have when the solver gave up on any size.
+const FEW: usize = 2;
+
+/// A list or a map rebuilt from its first items, one by one. Saying that a
+/// value is equal to it leaves nothing for a `forall` to range over.
+fn written(smt: &str, ty: Type, most: usize) -> String {
+    let inside = |smt: &str, ty: Type| match ty.is_collection() {
+        true => written(smt, ty, most),
+        false => smt.to_string(),
+    };
+    match ty {
+        Type::List(inner) => {
+            let items = (0..most).fold(nothing(*inner), |all, i| {
+                let one = item(smt, &i.to_string());
+                format!("(store {} {} {})", all, i, inside(&one, *inner))
+            });
+            seq(&items, &size(smt), ty)
+        }
+        Type::Map((key, value)) => {
+            let keys = order(smt);
+            let mut place = constant(*key, Type::Int, "0");
+            let mut vals = constant(*key, *value, &filler(*value));
+            // Backwards, so the keys past the end don't hide the real ones.
+            for i in (0..most).rev() {
+                let one = item(&keys, &i.to_string());
+                place = format!("(store {} {} {})", place, one, i);
+                let value = inside(&value_of(smt, &one), *value);
+                vals = format!("(store {} {} {})", vals, one, value);
+            }
+            map(&written(&keys, Type::list(*key), most), &place, &vals, ty)
+        }
+        _ => smt.to_string(),
+    }
+}
+
 /// The terms to ask for, to show a value: of a list, its size and its first
 /// items, fewer the deeper they are.
 fn parts(smt: &str, ty: Type, most: usize) -> Vec<String> {
-    let Type::List(inner) = ty else {
-        return vec![smt.to_string()];
+    let inner = match ty {
+        Type::List(inner) => inner,
+        Type::Map((key, value)) => {
+            let keys = order(smt);
+            let mut found = vec![size(&keys)];
+            for i in 0..most {
+                let one = item(&keys, &i.to_string());
+                found.extend(parts(&one, *key, 0));
+                found.extend(parts(&value_of(smt, &one), *value, most.div_ceil(2)));
+            }
+            return found;
+        }
+        _ => return vec![smt.to_string()],
     };
     let mut found = vec![size(smt)];
     for i in 0..most {
@@ -410,6 +601,16 @@ fn small(smt: &str, ty: Type, most: usize) -> Vec<String> {
             }
             found
         }
+        Type::Map((key, value)) => {
+            let keys = order(smt);
+            let mut found = vec![format!("(<= {} {})", size(&keys), most)];
+            for i in 0..most {
+                let one = item(&keys, &i.to_string());
+                found.extend(small(&one, *key, 0));
+                found.extend(small(&value_of(smt, &one), *value, most.div_ceil(2)));
+            }
+            found
+        }
         _ => Vec::new(),
     }
 }
@@ -417,16 +618,29 @@ fn small(smt: &str, ty: Type, most: usize) -> Vec<String> {
 /// A value as Aura writes it, from the values of its `parts`.
 fn shown(ty: Type, most: usize, values: &mut impl Iterator<Item = String>) -> String {
     let mut next = || values.next().unwrap_or_else(|| "?".to_string());
-    let Type::List(inner) = ty else { return next() };
+    if !ty.is_collection() {
+        return next();
+    }
     let Ok(size) = next().parse::<usize>() else {
         return "?".to_string();
     };
+    let inside = most.div_ceil(2);
     let mut items: Vec<String> = (0..most)
-        .map(|_| shown(*inner, most.div_ceil(2), values))
+        .map(|_| match ty {
+            Type::Map((key, value)) => {
+                let key = shown(*key, 0, values);
+                format!("{}: {}", key, shown(*value, inside, values))
+            }
+            Type::List(inner) => shown(*inner, inside, values),
+            _ => unreachable!("returned above"),
+        })
         .collect();
     items.truncate(size);
     if size > most {
         items.push(format!("... {} more", size - most));
+    }
+    if let (Type::Map(_), 0) = (ty, size) {
+        return "[:]".to_string();
     }
     format!("[{}]", items.join(", "))
 }
@@ -513,6 +727,7 @@ fn binary(left: &Term, op: BinaryOp, right: &Term) -> (String, Term) {
             LessEqual => (always(), bool("<=")),
             Greater => (always(), bool(">")),
             GreaterEqual => (always(), bool(">=")),
+            In => unreachable!("the right side is a map"),
         };
     }
 
@@ -547,11 +762,13 @@ fn binary(left: &Term, op: BinaryOp, right: &Term) -> (String, Term) {
             LessEqual => ordered("fp.leq"),
             Greater => ordered("fp.gt"),
             GreaterEqual => ordered("fp.geq"),
+            In => unreachable!("the right side is a map"),
         };
     }
 
     // What is left is joining, and comparing two values of one type.
     match op {
+        In => (always(), Term::new(has(r, l), Type::Bool)),
         Add if matches!(left.ty, Type::List(_)) => (always(), concat(left, right)),
         NotEqual => (always(), Term::new(not(&equal(left, right)), Type::Bool)),
         Add => (always(), Term::new(format!("(str.++ {} {})", l, r), Type::String)),
@@ -567,10 +784,17 @@ fn negate(right: &Term) -> Term {
     }
 }
 
-/// `list[index]`, and what must be true for it to work.
+/// `list[index]` or `map[key]`, and what must be true for it to work.
 fn at(list: &Term, index: &Term) -> (String, Term) {
-    let Type::List(ty) = list.ty else {
-        unreachable!("the checker only lets lists be indexed")
+    let ty = match list.ty {
+        Type::List(ty) => ty,
+        Type::Map((_, value)) => {
+            return (
+                has(&list.smt, &index.smt),
+                Term::new(value_of(&list.smt, &index.smt), *value),
+            );
+        }
+        _ => unreachable!("the checker made sure"),
     };
     let known = list.items.as_ref().zip(index.number());
     let value = known.and_then(|(items, i)| items.get(usize::try_from(i).ok()?));
@@ -586,8 +810,30 @@ fn at(list: &Term, index: &Term) -> (String, Term) {
 fn len(list: &Term) -> Term {
     match &list.items {
         Some(items) => Term::new(items.len().to_string(), Type::Int),
-        None => Term::new(size(&list.smt), Type::Int),
+        None => Term::new(count(&list.smt, list.ty), Type::Int),
     }
+}
+
+/// How many items or keys there are.
+fn count(value: &str, ty: Type) -> String {
+    match ty {
+        Type::Map(_) => size(&order(value)),
+        _ => size(value),
+    }
+}
+
+fn keys(map: &Term) -> Term {
+    let Type::Map((key, _)) = map.ty else {
+        unreachable!("the checker made sure")
+    };
+    Term::new(order(&map.smt), Type::list(*key))
+}
+
+/// `[k: v, ...]`, from the terms of its pairs.
+fn pairs(pairs: Vec<(String, String)>, ty: Type) -> Term {
+    let start = filler(ty);
+    let all = pairs.iter().fold(start, |map, (key, value)| put(&map, ty, key, value));
+    Term::new(all, ty)
 }
 
 /// A contract clause as a formula: whether it can be evaluated without an
@@ -653,9 +899,26 @@ fn formula(expr: &Expr, names: &dyn Fn(&str) -> Term) -> (String, Term) {
             let (works, value) = at(&list, &index);
             (and(&and(&list_works, &index_works), &works), value)
         }
-        ExprKind::Call { args, .. } => {
-            let (works, list) = formula(&args[0], names);
-            (works, len(&list))
+        ExprKind::Map {
+            pairs: written,
+            types,
+        } => {
+            let mut works = fine();
+            let mut stored = |part: &Expr| {
+                let (part_works, value) = formula(part, names);
+                works = and(&works, &part_works);
+                if value.ty == Type::Int && value.number().is_none() {
+                    works = and(&works, &in_range(&value.smt));
+                }
+                value.smt
+            };
+            let terms = written.iter().map(|(key, value)| (stored(key), stored(value))).collect();
+            let (key, value) = *types.get().expect("the checker knows them");
+            (works, pairs(terms, Type::map(key, value)))
+        }
+        ExprKind::Call { name, args } => {
+            let (works, value) = formula(&args[0], names);
+            (works, if name == "keys" { keys(&value) } else { len(&value) })
         }
         ExprKind::Quantifier { all, header, body } => {
             let (mut works, over) = formula(&header.over, names);
@@ -851,7 +1114,12 @@ impl<'a> Verifier<'a> {
         for fact in &self.state.facts {
             script.push_str(&format!("(assert {})\n", fact));
         }
-        if script.contains("(size ") || goal.contains("(size ") || script.contains("Seq_") {
+        let mentions = |words: [&str; 2]| {
+            words.iter().any(|word| script.contains(word) || goal.contains(word))
+        };
+        let maps = mentions(["(order ", "Map_"]);
+        if maps || mentions(["(size ", "Seq_"]) {
+            script.insert_str(0, if maps { MAPS } else { "" });
             script.insert_str(0, LISTS);
         }
         // With plain numbers there is nothing to doubt: `divide(7, 0)`.
@@ -974,7 +1242,7 @@ impl<'a> Verifier<'a> {
         if a == b {
             return a;
         }
-        if let Type::List(_) = a.ty
+        if a.ty.is_collection()
             && a.smt == b.smt
         {
             return Term::new(a.smt, a.ty);
@@ -1086,9 +1354,12 @@ impl<'a> Verifier<'a> {
                 let value = self.named(value);
                 let list = self.lookup(name);
                 let mut place = list.clone();
-                for index in &path {
+                for (i, index) in path.iter().enumerate() {
                     let (works, inner) = at(&place, index);
-                    self.assume(works);
+                    // The last index can add a key to a map.
+                    if i + 1 < path.len() || matches!(place.ty, Type::List(_)) {
+                        self.assume(works);
+                    }
                     place = inner;
                 }
                 let path: Vec<String> = path.into_iter().map(|index| index.smt).collect();
@@ -1114,11 +1385,25 @@ impl<'a> Verifier<'a> {
                 let (works, value) = at(&list, &index);
                 Some(self.checked(works, value))
             }
-            ExprKind::Call { name, args } if name == "len" => {
-                let list = self.expr(&args[0])?;
-                let list = self.named(list);
-                let len = len(&list);
-                Some(self.checked("true".to_string(), len))
+            ExprKind::Map {
+                pairs: written,
+                types,
+            } => {
+                let mut terms = Vec::new();
+                for (key, value) in written {
+                    let key = self.expr(key)?;
+                    let key = self.named(key).smt;
+                    let value = self.expr(value)?;
+                    terms.push((key, self.named(value).smt));
+                }
+                let (key, value) = *types.get().expect("the checker knows them");
+                Some(pairs(terms, Type::map(key, value)))
+            }
+            ExprKind::Call { name, args } if BUILT_IN.contains(&name.as_str()) => {
+                let value = self.expr(&args[0])?;
+                let value = self.named(value);
+                let result = if name == "keys" { keys(&value) } else { len(&value) };
+                Some(self.checked("true".to_string(), result))
             }
             ExprKind::Quantifier { .. } => unreachable!("only in contracts"),
             ExprKind::Assert(clause) => {
@@ -1201,11 +1486,9 @@ impl<'a> Verifier<'a> {
             self.assume(in_range(&value.smt));
             return value;
         }
-        if let Type::List(_) = value.ty
-            && value.items.is_none()
-        {
+        if value.ty.is_collection() && value.items.is_none() {
             let value = self.named(value);
-            self.assume(size_in_range(&value.smt));
+            self.assume(format!("(<= 0 {} {})", count(&value.smt, value.ty), i64::MAX));
             return value;
         }
         value
@@ -1462,6 +1745,12 @@ pub fn assignments(expr: &Expr, found: &mut Vec<String>) {
         } => {
             assignments(left, found);
             assignments(right, found);
+        }
+        ExprKind::Map { pairs, .. } => {
+            for (key, value) in pairs {
+                assignments(key, found);
+                assignments(value, found);
+            }
         }
         ExprKind::Block(items)
         | ExprKind::Call { args: items, .. }

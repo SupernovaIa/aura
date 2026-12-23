@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::ast::{BinaryOp, Expr, ExprKind, Function, Header, LogicalOp, Type, UnaryOp};
+use crate::ast::{BUILT_IN, BinaryOp, Expr, ExprKind, Function, Header, LogicalOp, Type, UnaryOp};
 use crate::contract;
 use crate::diagnostic::{Code, Diagnostic, Span};
 
@@ -21,6 +21,7 @@ enum Ty {
     String,
     Nil,
     List(&'static Type),
+    Map(&'static (Type, Type)),
     /// `return`, `break` and `continue`: nothing comes out of them, so they
     /// fit wherever a value is expected (D17).
     Never,
@@ -38,6 +39,7 @@ impl From<Type> for Ty {
             Type::String => Ty::String,
             Type::Nil => Ty::Nil,
             Type::List(item) => Ty::List(item),
+            Type::Map(pair) => Ty::Map(pair),
         }
     }
 }
@@ -52,6 +54,7 @@ impl Ty {
             Ty::String => Some(Type::String),
             Ty::Nil => Some(Type::Nil),
             Ty::List(item) => Some(Type::List(item)),
+            Ty::Map(pair) => Some(Type::Map(pair)),
             Ty::Never | Ty::Unknown => None,
         }
     }
@@ -59,6 +62,7 @@ impl Ty {
     fn name(self) -> String {
         let name = match self {
             Ty::List(item) => return Type::List(item).name(),
+            Ty::Map(pair) => return Type::Map(pair).name(),
             Ty::Int => "Int",
             Ty::Float => "Float",
             Ty::Bool => "Bool",
@@ -75,6 +79,7 @@ impl Ty {
         match self {
             Ty::Int => "an Int".to_string(),
             Ty::List(_) => format!("a list {}", self.name()),
+            Ty::Map(_) => format!("a map {}", self.name()),
             _ => format!("a {}", self.name()),
         }
     }
@@ -168,11 +173,11 @@ impl Checker {
         // Functions first, so they can be called before their declaration.
         for item in items {
             if let ExprKind::Function(function) = &item.kind {
-                if function.name == "len" {
+                if BUILT_IN.contains(&function.name.as_str()) {
                     self.error(Diagnostic::new(
                         Code::E213,
                         function.name_span,
-                        "'len' is a function that Aura already has",
+                        format!("'{}' is a function that Aura already has", function.name),
                     ));
                 } else if self.functions.contains_key(&function.name) {
                     self.error(Diagnostic::new(
@@ -461,10 +466,16 @@ impl Checker {
                 }
                 ty
             }
+            ExprKind::Map { pairs, types } => {
+                let ty = self.map(pairs, wanted, span);
+                if let Ty::Map(pair) = ty {
+                    let _ = types.set(*pair);
+                }
+                ty
+            }
             ExprKind::Index { list, index } => {
                 let list_ty = self.expr(list, true);
-                self.expect_int(index, "An index");
-                self.item_of(list_ty, list.span, "Only a list can be indexed")
+                self.place(list_ty, index, list.span)
             }
             ExprKind::Quantifier { all, header, body } => {
                 if !self.in_clause {
@@ -608,8 +619,8 @@ impl Checker {
     }
 
     fn call(&mut self, name: &str, args: &[Expr], span: Span) -> Ty {
-        if name == "len" {
-            return self.len(args, span);
+        if BUILT_IN.contains(&name) {
+            return self.built_in(name, args, span);
         }
         let params = self.functions.get(name).map(Rc::clone);
         let arg_types: Vec<Ty> = args
@@ -663,20 +674,122 @@ impl Checker {
         function.return_type.into()
     }
 
-    /// `len(list)`, the only function Aura brings (D23).
-    fn len(&mut self, args: &[Expr], span: Span) -> Ty {
+    /// `len(list)`, `len(map)` and `keys(map)`, the functions Aura brings.
+    fn built_in(&mut self, name: &str, args: &[Expr], span: Span) -> Ty {
         let types: Vec<Ty> = args.iter().map(|arg| self.expr(arg, true)).collect();
-        match types.as_slice() {
-            [ty] => {
-                self.item_of(*ty, args[0].span, "`len` takes a list");
-            }
-            _ => self.error(Diagnostic::new(
+        let [ty] = types.as_slice() else {
+            self.error(Diagnostic::new(
                 Code::E214,
                 span,
-                format!("'len' takes 1 argument, got {}", args.len()),
-            )),
+                format!("'{}' takes 1 argument, got {}", name, args.len()),
+            ));
+            return if name == "len" { Ty::Int } else { Ty::Unknown };
+        };
+        match (name, *ty) {
+            ("len", Ty::Map(_)) => Ty::Int,
+            ("len", ty) => {
+                self.item_of(ty, args[0].span, "`len` takes a list or a map");
+                Ty::Int
+            }
+            (_, Ty::Map((key, _))) => Type::list(*key).into(),
+            (_, ty) if ty.is_open() => Ty::Unknown,
+            (_, ty) => {
+                self.error(Diagnostic::new(
+                    Code::E218,
+                    args[0].span,
+                    format!("`keys` takes a map, and this is {}", ty.a()),
+                ));
+                Ty::Unknown
+            }
         }
-        Ty::Int
+    }
+
+    /// The type of what `[index]` gives, and whether it is the right index.
+    fn place(&mut self, ty: Ty, index: &Expr, span: Span) -> Ty {
+        match ty {
+            Ty::Map((key, value)) => {
+                let found = self.expr(index, true);
+                self.expect_key(found, *key, index.span);
+                (*value).into()
+            }
+            ty if ty.is_open() => {
+                self.expr(index, true);
+                ty
+            }
+            ty => {
+                self.expect_int(index, "An index");
+                self.item_of(ty, span, "Only a list or a map can be indexed")
+            }
+        }
+    }
+
+    fn expect_key(&mut self, found: Ty, key: Type, span: Span) {
+        if !found.fits(key.into()) {
+            self.error(Diagnostic::new(
+                Code::E222,
+                span,
+                format!("This map has {} keys, and this is {}", key.name(), found.a()),
+            ));
+        }
+    }
+
+    /// `[k: v, ...]`: all the keys have one type, and so do all the values.
+    fn map(&mut self, pairs: &[(Expr, Expr)], wanted: Option<Type>, span: Span) -> Ty {
+        let (mut key_ty, mut value_ty) = match wanted {
+            Some(Type::Map((key, value))) => (Some(*key), Some(*value)),
+            _ => (None, None),
+        };
+        if pairs.is_empty() && key_ty.is_none() {
+            let help = match wanted {
+                Some(Type::List(_)) => "an empty list is `[]`",
+                _ => "write it where the map is declared: `var m: [String: Int] = [:]`",
+            };
+            self.error(
+                Diagnostic::new(Code::E217, span, "The type of this empty map isn't known")
+                    .with_help(help),
+            );
+            return Ty::Unknown;
+        }
+        let mut open = false;
+        for (key, value) in pairs {
+            let found = self.expr(key, true);
+            match found.written() {
+                None => open = true,
+                Some(ty) if !ty.is_key() => {
+                    self.error(
+                        Diagnostic::new(
+                            Code::E223,
+                            key.span,
+                            format!("{} can't be the key of a map", ty.name()),
+                        )
+                        .with_help("a key is an Int, a String or a Bool"),
+                    );
+                    open = true;
+                }
+                Some(ty) => self.expect_key(found, *key_ty.get_or_insert(ty), key.span),
+            }
+            let found = self.typed(value, true, value_ty);
+            match found.written() {
+                None => open = true,
+                Some(Type::Nil) => {
+                    self.error(Diagnostic::new(Code::E220, value.span, "A map can't hold `nil`"));
+                    open = true;
+                }
+                Some(ty) if ty != *value_ty.get_or_insert(ty) => {
+                    let expected = value_ty.unwrap_or(ty).name();
+                    self.error(Diagnostic::new(
+                        Code::E220,
+                        value.value_span(),
+                        format!("This map holds {} values, and this is {}", expected, found.a()),
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        match (key_ty, value_ty) {
+            (Some(key), Some(value)) if !open => Type::map(key, value).into(),
+            _ => Ty::Unknown,
+        }
     }
 
     /// The type of a list's items, or an error if it isn't a list.
@@ -714,9 +827,13 @@ impl Checker {
             _ => None,
         };
         if items.is_empty() && item_ty.is_none() {
+            let help = match wanted {
+                Some(Type::Map(_)) => "an empty map is `[:]`",
+                _ => "write it where the list is declared: `var xs: [Int] = []`",
+            };
             self.error(
                 Diagnostic::new(Code::E217, span, "The type of this empty list isn't known")
-                    .with_help("write it where the list is declared: `var xs: [Int] = []`"),
+                    .with_help(help),
             );
             return Ty::Unknown;
         }
@@ -760,7 +877,10 @@ impl Checker {
             }
             None => {
                 let list = self.expr(&header.over, true);
-                let help = "to count, use a range: `for i in 0..n`";
+                let help = match list {
+                    Ty::Map(_) => "go through its keys: `for k in keys(m)`",
+                    _ => "to count, use a range: `for i in 0..n`",
+                };
                 let errors = self.errors.len();
                 let item = self.item_of(list, header.over.span, "It can only go through a list or a range");
                 if let Some(error) = self.errors.get_mut(errors) {
@@ -792,8 +912,7 @@ impl Checker {
         let variable = self.lookup(name);
         let mut ty = variable.map_or(Ty::Unknown, |variable| variable.ty);
         for index in indexes {
-            self.expect_int(index, "An index");
-            ty = self.item_of(ty, span, "Only a list can be indexed");
+            ty = self.place(ty, index, span);
         }
         let found = self.typed(value, true, ty.written());
         if let Some(error) = self.immutable(name, variable, span) {
@@ -802,7 +921,7 @@ impl Checker {
             self.error(Diagnostic::new(
                 Code::E209,
                 value.value_span(),
-                format!("Cannot put {} in '{}' here: the item is {}", found.a(), name, ty.a()),
+                format!("Cannot put {} in '{}' here: it must be {}", found.a(), name, ty.a()),
             ));
         }
         Ty::Nil
@@ -863,6 +982,20 @@ impl Checker {
             Ty::Float
         };
         match op {
+            In => {
+                match right {
+                    Ty::Map((key, _)) => self.expect_key(left, *key, span),
+                    _ => self.error(
+                        Diagnostic::new(
+                            Code::E218,
+                            span,
+                            format!("`in` looks for a key in a map, and this is {}", right.a()),
+                        )
+                        .with_help("for a list, use a `for` or, in a contract, `exists y in xs: y == x`"),
+                    ),
+                }
+                Ty::Bool
+            }
             Add if left == Ty::String && right == Ty::String => Ty::String,
             Add if matches!(left, Ty::List(_)) && left == right => left,
             Add | Sub | Mul | FloorDiv if numbers => promoted,
@@ -955,12 +1088,13 @@ impl Checker {
     }
 }
 
-/// Whether an expression is an empty list, or a list of them: nothing in it
-/// tells its type.
+/// Whether an expression is an empty list or map, or holds only those: nothing
+/// in it tells its type.
 fn is_bare(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::Grouping(inner) => is_bare(inner),
         ExprKind::List { items, .. } => items.iter().all(is_bare),
+        ExprKind::Map { pairs, .. } => pairs.iter().all(|(_, value)| is_bare(value)),
         ExprKind::Block(items) => items.last().is_some_and(is_bare),
         _ => false,
     }

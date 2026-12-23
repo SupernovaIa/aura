@@ -318,35 +318,106 @@ impl Parser {
     fn type_name(&mut self) -> Parsed<Type> {
         if self.check(&Token::LBracket) {
             self.advance();
-            let item = self.type_name()?;
-            self.expect(&Token::RBracket, "Expected ']' after the type of the items")?;
-            return Ok(Type::list(item));
+            let (item, span) = self.type_inside()?;
+            if !self.check(&Token::Colon) {
+                self.expect(&Token::RBracket, "Expected ']' after the type of the items")?;
+                return Ok(Type::list(item));
+            }
+            if !item.is_key() {
+                let message = format!("{} can't be the key of a map", item.name());
+                return Err(Diagnostic::new(Code::E223, span, message)
+                    .with_help("a key is an Int, a String or a Bool"));
+            }
+            self.advance();
+            let (value, _) = self.type_inside()?;
+            self.expect(&Token::RBracket, "Expected ']' after the type of the values")?;
+            return Ok(Type::map(item, value));
         }
         let (name, span) = self.ident("Expected a type")?;
         Type::from_name(&name).ok_or_else(|| {
             Diagnostic::new(Code::E111, span, format!("Unknown type '{}'", name))
-                .with_help("the types are Int, Float, Bool, String and Nil, and lists of them, like [Int]")
+                .with_help("the types are Int, Float, Bool, String and Nil, lists like [Int] and maps like [String: Int]")
         })
     }
 
-    /// The arguments of a call or the items of a list, after what opens them
-    /// and up to `close`, with newlines allowed inside.
-    fn elements(&mut self, close: &Token, message: &str) -> Parsed<Vec<Expr>> {
-        self.advance(); // what opens them
-        let mut elements = Vec::new();
+    /// The type of what a list or a map holds.
+    fn type_inside(&mut self) -> Parsed<(Type, Span)> {
+        let start = self.start();
+        let ty = self.type_name()?;
+        let span = Span {
+            start,
+            end: self.prev_end,
+        };
+        if ty == Type::Nil {
+            return Err(Diagnostic::new(Code::E220, span, "A list or a map can't hold `nil`"));
+        }
+        Ok((ty, span))
+    }
+
+    /// `[a, b]`, `[k: v, l: w]` or `[:]`.
+    fn list_or_map(&mut self) -> Parsed<Expr> {
+        let start = self.start();
+        self.advance(); // '['
         self.skip_newlines();
-        while !self.check(close) {
-            elements.push(self.expression()?);
+        let mut items = Vec::new();
+        let mut pairs = Vec::new();
+        let mut is_map = self.check(&Token::Colon);
+        if is_map {
+            self.advance();
+            self.skip_newlines();
+            self.expect(&Token::RBracket, "Expected ']': an empty map is `[:]`")?;
+        } else {
+            while !self.check(&Token::RBracket) {
+                let first = self.expression()?;
+                is_map = is_map || items.is_empty() && self.check(&Token::Colon);
+                if is_map {
+                    self.expect(&Token::Colon, "Expected ':' after the key")?;
+                    self.skip_newlines();
+                    pairs.push((first, self.expression()?));
+                } else {
+                    items.push(first);
+                }
+                self.skip_newlines();
+                if self.check(&Token::Comma) {
+                    self.advance();
+                    self.skip_newlines();
+                } else if !self.check(&Token::RBracket) {
+                    let what = if is_map { "map" } else { "list" };
+                    return Err(self.expected(&format!("Expected ',' or ']' in the {}", what)));
+                }
+            }
+            self.advance(); // ']'
+        }
+        let kind = match is_map {
+            true => ExprKind::Map {
+                pairs,
+                types: OnceCell::new(),
+            },
+            false => ExprKind::List {
+                items,
+                item: OnceCell::new(),
+            },
+        };
+        Ok(self.node(kind, start))
+    }
+
+    /// `(a, b)`: the arguments of a call, with newlines allowed inside.
+    fn arguments(&mut self) -> Parsed<Vec<Expr>> {
+        self.advance(); // '('
+        let mut args = Vec::new();
+        self.skip_newlines();
+        while !self.check(&Token::RParen) {
+            args.push(self.expression()?);
             self.skip_newlines();
             if self.check(&Token::Comma) {
                 self.advance();
                 self.skip_newlines();
-            } else if !self.check(close) {
-                return Err(self.expected(message));
+            } else if !self.check(&Token::RParen) {
+                return Err(self.expected("Expected ',' or ')' in the arguments"));
             }
         }
-        self.advance(); // what closes them
-        Ok(elements)
+        self.advance(); // ')'
+        Ok(args)
     }
 
     fn expression(&mut self) -> Parsed<Expr> {
@@ -412,6 +483,7 @@ impl Parser {
                 Token::LessEq => BinaryOp::LessEqual,
                 Token::Greater => BinaryOp::Greater,
                 Token::GreaterEq => BinaryOp::GreaterEqual,
+                Token::In => BinaryOp::In,
                 _ => break,
             };
             self.advance();
@@ -495,7 +567,7 @@ impl Parser {
             Token::Nil => ExprKind::Nil,
             Token::Ident(name) if self.peek_at(1) == &Token::LParen => {
                 self.advance(); // name
-                let args = self.elements(&Token::RParen, "Expected ',' or ')' in the arguments")?;
+                let args = self.arguments()?;
                 return Ok(self.node(ExprKind::Call { name, args }, start));
             }
             Token::Ident(name) => ExprKind::Variable(name),
@@ -509,14 +581,7 @@ impl Parser {
             Token::If => return self.if_expr(),
             Token::While => return self.while_expr(),
             Token::For => return self.for_expr(),
-            Token::LBracket => {
-                let items = self.elements(&Token::RBracket, "Expected ',' or ']' in the list")?;
-                let kind = ExprKind::List {
-                    items,
-                    item: OnceCell::new(),
-                };
-                return Ok(self.node(kind, start));
-            }
+            Token::LBracket => return self.list_or_map(),
             Token::Forall | Token::Exists => {
                 let all = self.check(&Token::Forall);
                 self.advance();
@@ -689,7 +754,10 @@ impl Parser {
                     Code::E106,
                     format!("Expected end of line, found {}", self.peek().describe()),
                 )
-                .with_help("put each item on its own line"))
+                .with_help(match self.peek() {
+                    Token::Colon => "a map is written with brackets: `[\"a\": 1]`",
+                    _ => "put each item on its own line",
+                }))
         }
     }
 

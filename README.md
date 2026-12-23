@@ -91,9 +91,16 @@ fn doubled(xs: [Int]) -> [Int]
 }
 
 print doubled([1, 2, 3])  # [2, 4, 6]
+
+# Maps too. A missing key stops the program: ask first with `in`
+var ages = ["ada": 36]
+ages["alan"] = 41
+print if "bob" in ages { ages["bob"] } else { 0 }  # 0
+print keys(ages)                                   # ["ada", "alan"]
 ```
 
-Source files use the `.aura` extension.
+Source files use the `.aura` extension. There are more programs in
+[`examples/`](examples/).
 
 ## Documentation
 
@@ -109,14 +116,14 @@ Full documentation lives in [`docs/`](docs/):
 
 ## Status
 
-Milestones 1 to 8 are complete, and lists from milestone 9: numbers, strings, booleans, `let` / `var`
+Milestones 1 to 9 are complete: numbers, strings, booleans, `let` / `var`
 bindings, `if` / `else` and `while` as expressions, loop invariants, typed
 functions with recursion, a static type checker that reports
 every type error before running, errors with stable codes and positions
 (also as JSON), `aura check`, `aura fmt`, an Agent Skill, a REPL and file
 execution, and contracts (`requires` / `ensures` / `assert`) proven before the
-program runs, a bytecode compiler and VM, and lists with `for`, `forall` and
-`exists`. Next are maps.
+program runs, a bytecode compiler and VM, lists with `for`, `forall` and
+`exists`, and maps. Next is native code.
 See the [roadmap](docs/roadmap.md) for details. Run the tests with
 `cargo test`.
 

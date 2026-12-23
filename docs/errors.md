@@ -119,8 +119,8 @@ Give each parameter its own name.
 
 ## E111 — Unknown type
 
-The types are `Int`, `Float`, `Bool`, `String` and `Nil`, and lists of them,
-like `[Int]`.
+The types are `Int`, `Float`, `Bool`, `String` and `Nil`, lists of them, like
+`[Int]`, and maps, like `[String: Int]`.
 
 ```aura
 fn f(x: Number) { }
@@ -300,28 +300,32 @@ fn answer() -> Int { "42" }
 Return the declared type, or change the signature. If a function without a
 return type gives a value, add `-> Type` to its signature.
 
-## E217 — Empty list without a type
+## E217 — Empty list or map without a type
 
-Nothing says what `[]` is a list of.
+Nothing says what `[]` is a list of, or what `[:]` has as keys and values.
 
 ```aura
 var found = []
 ```
 
-Write the type in the declaration: `var found: [Int] = []`. It isn't needed
-where the type is known, as in an argument or an assignment.
+Write the type in the declaration: `var found: [Int] = []`, or
+`var ages: [String: Int] = [:]`. It isn't needed where the type is known, as in
+an argument or an assignment. An empty map is `[:]`, never `[]`.
 
-## E218 — Not a list
+## E218 — Not a list or a map
 
-Only a list has positions, a length, and items for a `for` to go through. A
-string isn't a list.
+Only a list has items for a `for` to go through, and only lists and maps have
+something at an index and a length. A string is neither. `in` and `keys` work
+only on maps.
 
 ```aura
 let total = 10
 for i in total { print i }
 ```
 
-To count, use a range: `for i in 0..total`.
+To count, use a range: `for i in 0..total`. To go through a map, use its keys:
+`for k in keys(m)`. To know if a list has an item, go through it with a `for`
+or, in a contract, write `exists y in xs: y == x`.
 
 ## E219 — An index must be an Int
 
@@ -336,8 +340,8 @@ Use an `Int`. `//` between two `Int`s gives one, and `/` never does.
 
 ## E220 — Item of the wrong type
 
-Every item of a list has the same type, and none is `nil`. There is no
-promotion: an `Int` doesn't fit in a list of `Float`s.
+Every item of a list has the same type, and so does every value of a map. None
+is `nil`. There is no promotion: an `Int` doesn't fit in a list of `Float`s.
 
 ```aura
 let xs = [1.5, 2]
@@ -356,6 +360,29 @@ for x in xs { x = x * 2 }
 
 To change the list, assign its item: `for i, x in xs { xs[i] = x * 2 }`. To
 work with another value, copy it into a `var`.
+
+## E222 — Key of the wrong type
+
+Every key of a map has the same type, and only a key of that type can be in it.
+
+```aura
+let ages = ["ada": 36]
+print ages[0]
+```
+
+Use a key of the map's type: `ages["ada"]`. A map has no positions; the first
+key is `keys(ages)[0]`.
+
+## E223 — A type that can't be a key
+
+A key is an `Int`, a `String` or a `Bool`. A `Float` can't be one because a NaN
+isn't equal to itself.
+
+```aura
+let names = [1.5: "one and a half"]
+```
+
+Use one of those three types.
 
 ## E300 — Internal type error
 
@@ -435,11 +462,26 @@ print xs[3]
 Check it first (`if i < len(xs)`), or go through the list with `for`. The last
 item is `xs[len(xs) - 1]`.
 
+## E307 — Missing key
+
+Reading a key that the map doesn't have stops the program. There is no default
+value.
+
+```aura
+let ages = ["ada": 36]
+print ages["alan"]
+```
+
+Ask first: `if name in ages { ages[name] } else { 0 }`. In a function, a
+`requires name in ages` leaves it to the caller. Assigning needs nothing:
+`ages[name] = 1` adds the key.
+
 ## E401 — Not allowed in a contract
 
 A `requires`, an `ensures` or an `invariant` is a formula: values, names,
-arithmetic, comparisons, `and`, `or`, `not`, parentheses, lists, `len`,
-`forall` and `exists`. It can't call other functions or contain blocks, `if` or `while` (D19).
+arithmetic, comparisons, `and`, `or`, `not`, `in`, parentheses, lists, maps,
+`len`, `keys`, `forall` and `exists`. It can't call other functions or contain
+blocks, `if` or `while` (D19).
 
 ```aura
 fn double(x: Int) -> Int { x * 2 }

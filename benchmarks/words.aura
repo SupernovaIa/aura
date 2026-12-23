@@ -1,0 +1,18 @@
+# Counting words: a map with String keys that is read and changed all the time
+
+fn count(words: [String], rounds: Int) -> [String: Int] {
+  var counts: [String: Int] = [:]
+  for r in 0..rounds {
+    for word in words {
+      counts[word] = if word in counts { counts[word] + 1 } else { 1 }
+    }
+  }
+  counts
+}
+
+var words = ["the", "quick", "brown", "fox", "jumps", "over", "the", "lazy", "dog"]
+for word in words { words = words + [word + "s"] }
+let counts = count(words, 10000)
+print len(counts)
+print counts["the"]
+print counts["dogs"]

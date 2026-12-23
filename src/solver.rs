@@ -30,6 +30,121 @@ pub enum Answer {
 
 /// Ask every question. An `Err` is about Z3 itself, not about the program.
 pub fn ask(questions: &[Question]) -> Result<Vec<Answer>, String> {
+    let simple: Vec<(Question, Vec<String>)> = questions.iter().map(without_texts).collect();
+    let first: Vec<&Question> = simple.iter().map(|(question, _)| question).collect();
+    let mut answers = ask_z3(&first)?;
+    let mut again = Vec::new();
+    for (i, (question, texts)) in simple.iter().enumerate() {
+        // Without knowing what joining does, only a proof means something.
+        let joins = question.script.contains("(join ") || question.goal.contains("(join ");
+        if joins && !matches!(answers[i], Answer::Proven) {
+            again.push(i);
+        } else if let Answer::Refuted(values) = &mut answers[i] {
+            name_texts(values, texts);
+        }
+    }
+    let second: Vec<&Question> = again.iter().map(|&i| &questions[i]).collect();
+    for (i, answer) in again.into_iter().zip(ask_z3(&second)?) {
+        answers[i] = answer;
+    }
+    Ok(answers)
+}
+
+/// The same question with a type `Text` in the place of Z3's strings, and the
+/// strings it mentions.
+///
+/// Z3's theory of strings goes round in circles with lists and maps of them,
+/// and all that most clauses do with a string is to ask if it is another one.
+/// For that, a type of which nothing is known gives the same answers.
+fn without_texts(question: &Question) -> (Question, Vec<String>) {
+    let mut texts = Vec::new();
+    let goal = replace_texts(&question.goal, &mut texts);
+    let script = replace_texts(&question.script, &mut texts);
+    let mut values: Vec<String> = question.values.iter().map(|v| replace_texts(v, &mut texts)).collect();
+    let mut before = String::new();
+    if script.contains("Text") || !texts.is_empty() {
+        before.push_str("(declare-sort Text 0)\n(declare-fun join (Text Text) Text)\n");
+        let names: Vec<String> = (0..texts.len()).map(|i| format!("text_{}", i)).collect();
+        for name in &names {
+            before.push_str(&format!("(declare-const {} Text)\n", name));
+        }
+        if names.len() > 1 {
+            before.push_str(&format!("(assert (distinct {}))\n", names.join(" ")));
+        }
+        // Their values too: the model gives every string a made-up name.
+        if !values.is_empty() {
+            values.extend(names);
+        }
+    }
+    (Question { script: before + &script, goal, values }, texts)
+}
+
+/// Replace every string and every mention of their type in a formula.
+fn replace_texts(formula: &str, texts: &mut Vec<String>) -> String {
+    let mut out = String::with_capacity(formula.len());
+    let mut rest = formula;
+    while let Some(c) = rest.chars().next() {
+        let end = if c == '"' {
+            // A `""` inside is a quote.
+            let mut end = 1;
+            loop {
+                end += rest[end..].find('"').map_or(rest.len() - end, |i| i + 1);
+                if !rest[end..].starts_with('"') {
+                    break end;
+                }
+                end += 1;
+            }
+        } else {
+            let symbol = |c: char| !c.is_whitespace() && !matches!(c, '(' | ')' | '"');
+            rest.find(|c| !symbol(c)).unwrap_or(rest.len()).max(1)
+        };
+        let word = &rest[..end];
+        match word {
+            "String" => out.push_str("Text"),
+            "str.++" => out.push_str("join"),
+            _ if c == '"' => {
+                let i = texts.iter().position(|text| text == word).unwrap_or_else(|| {
+                    texts.push(word.to_string());
+                    texts.len() - 1
+                });
+                out.push_str(&format!("text_{}", i));
+            }
+            _ => out.push_str(word),
+        }
+        rest = &rest[end..];
+    }
+    out
+}
+
+/// Turn the names that the model makes up (`Text!val!3`) into strings: the
+/// ones the question mentions, or "a", "b" and so on.
+fn name_texts(values: &mut Vec<String>, texts: &[String]) {
+    let made_up = values.split_off(values.len().saturating_sub(texts.len()));
+    let mut names: Vec<(String, String)> = made_up
+        .into_iter()
+        .zip(texts)
+        .map(|(name, text)| (name, literal(&Sexp::Str(text[1..text.len() - 1].replace("\"\"", "\"")))))
+        .collect();
+    let mut unused = (0..).map(|n: u32| {
+        let letter = char::from(b'a' + (n % 26) as u8);
+        match n / 26 {
+            0 => format!("\"{}\"", letter),
+            round => format!("\"{}{}\"", letter, round),
+        }
+    });
+    for value in values.iter_mut().filter(|value| value.starts_with("Text!val!")) {
+        let known = names.iter().find(|(name, _)| name == value).map(|(_, text)| text.clone());
+        *value = known.unwrap_or_else(|| {
+            let text = unused
+                .find(|text| names.iter().all(|(_, other)| other != text))
+                .expect("there is always another");
+            names.push((value.clone(), text.clone()));
+            text
+        });
+    }
+}
+
+fn ask_z3(questions: &[&Question]) -> Result<Vec<Answer>, String> {
     if questions.is_empty() {
         return Ok(Vec::new());
     }

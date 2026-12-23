@@ -164,13 +164,74 @@ print g[0][0]
     assert_eq!(in_the_vm(&items), (expected, None));
 }
 
+#[test]
+fn maps_and_registers() {
+    // A map read before the right side changes its variable.
+    prints("var m = [1: 1]\nprint m == {\n  m = [2: 2]\n  m\n}\nprint m", "false\n[2: 2]\n");
+    prints("var m = [1: 1, 2: 2]\nprint m[{\n  m = [3: 3]\n  1\n}]", "1\n");
+    prints("var m = [1: 1]\nvar k = 1\nm[k] = {\n  k = 2\n  m = [5: 5]\n  9\n}\nprint m", "[5: 5, 1: 9]\n");
+    prints("var m = [1: [1], 2: [2]]\nm[1] = m[2]\nm[1] = m[1] + m[2]\nprint m", "[1: [2, 2], 2: [2]]\n");
+    prints("var m = [1: 2]\nm = [1: m[1] + 1, 2: m[1]]\nprint m", "[1: 3, 2: 2]\n");
+    prints("var s = \"a\"\nprint [s: {\n  s = \"b\"\n  s\n}, s: s]", "[\"a\": \"b\", \"b\": \"b\"]\n");
+    // A pair that jumps away: there is never a map.
+    prints("fn f() -> Int {\n  let m = [1: 2, 3: { return 7 }]\n  8\n}\nprint f()", "7\n");
+    prints("fn f(c: Bool) -> [Int: Int] {\n  [1: if c { return [:] } else { 2 }]\n}\nprint f(true)\nprint f(false)", "[:]\n[1: 2]\n");
+    prints("print if 1 in [1: 2] and not 3 in [1: 2] { \"yes\" } else { \"no\" }", "yes\n");
+}
+
+/// Like lists, a map changes where it is, whatever happens around it.
+#[test]
+fn a_map_grows_where_it_is() {
+    let source = "\
+fn total(m: [Int: Int]) -> Int { len(m) }
+var m: [Int: Int] = [:]
+var g = [\"a\": [0: 0], \"b\": [0: 0]]
+var rows = [\"a\": [0]]
+for i in 0..100000 {
+  m[i] = i
+  m[i] = m[i] + total(m)
+  g[\"a\"][i] = i
+  g[\"b\"][0] = g[\"b\"][0] + len(g[\"a\"])
+  rows[\"a\"] = rows[\"a\"] + [i]
+  let n = {
+    let copy = m
+    len(copy)
+  }
+  if n < 0 or i in g[\"b\"] and i > 0 { print n }
+}
+print len(m)
+print m[99999]
+print g[\"b\"]
+print len(rows[\"a\"])
+";
+    let items = crate::compile(source, &Interpreter::new()).ok().unwrap();
+    let expected = "100000\n199999\n[0: 5000050000]\n100001\n".to_string();
+    assert_eq!(in_the_vm(&items), (expected, None));
+}
+
 // --- Random programs ---
 
-/// A list's type comes `LIST` after the one of its items.
-const TYPES: [&str; 9] = [
-    "Int", "Float", "Bool", "String", "[Int]", "[Float]", "[Bool]", "[String]", "[[Int]]",
+/// A list's type comes `LIST` after the one of its items. The maps come last.
+const TYPES: [&str; 14] = [
+    "Int",
+    "Float",
+    "Bool",
+    "String",
+    "[Int]",
+    "[Float]",
+    "[Bool]",
+    "[String]",
+    "[[Int]]",
+    "[Int: Int]",
+    "[String: Int]",
+    "[Bool: String]",
+    "[String: [Int]]",
+    "[Int: [Int: Int]]",
 ];
 const LIST: usize = 4;
+const MAP: usize = 9;
+/// The types of the keys and the values of each map.
+const PAIRS: [(usize, usize); 5] = [(0, 0), (3, 0), (2, 3), (3, 4), (0, 9)];
 
 /// Writes programs that use every type, with blocks, assignments and jumps
 /// in the middle of expressions.
@@ -208,6 +269,7 @@ impl Writer {
             0 => &["0", "1", "2", "-1", "7", "-3", "5000000000", "9223372036854775807"],
             1 => &["0.0", "0.5", "-2.0", "3.25", "1e300"],
             2 => &["true", "false"],
+            MAP.. => return self.map(ty, 0),
             LIST.. => return self.list(ty, 0),
             _ => &["\"\"", "\"a\"", "\"é\\n\""],
         };
@@ -219,6 +281,70 @@ impl Writer {
             .map(|_| self.expr(ty - LIST, depth))
             .collect();
         format!("[{}]", items.join(", "))
+    }
+
+    fn map(&mut self, ty: usize, depth: u32) -> String {
+        let (_, value) = PAIRS[ty - MAP];
+        let pairs: Vec<String> = (0..self.random.below(4))
+            .map(|_| format!("{}: {}", self.key(ty, depth), self.expr(value, depth)))
+            .collect();
+        match pairs.is_empty() {
+            true => "[:]".to_string(),
+            false => format!("[{}]", pairs.join(", ")),
+        }
+    }
+
+    /// One of a few keys, so they are often in the map.
+    fn key(&mut self, map: usize, depth: u32) -> String {
+        let (ty, _) = PAIRS[map - MAP];
+        if depth > 0 && self.random.below(8) == 0 {
+            return self.expr(ty, depth - 1);
+        }
+        let options: &[&str] = match ty {
+            0 => &["0", "1", "2", "-1"],
+            2 => &["true", "false"],
+            _ => &["\"\"", "\"a\"", "\"b\"", "(\"\" + \"a\")"],
+        };
+        self.random.pick(options).to_string()
+    }
+
+    /// A map in scope whose keys or values pass a test.
+    fn known_map(&mut self, mutable: bool, test: impl Fn((usize, usize)) -> bool) -> Option<(String, usize)> {
+        let types: Vec<usize> = (0..PAIRS.len()).filter(|&i| test(PAIRS[i])).collect();
+        if types.is_empty() {
+            return None;
+        }
+        let ty = MAP + types[self.random.below(types.len() as u64) as usize];
+        Some((self.known(ty, mutable)?, ty))
+    }
+
+    /// `m[k]`, mostly after making sure that it is there.
+    fn value(&mut self, ty: usize, depth: u32) -> Option<String> {
+        let (name, map) = self.known_map(false, |(_, value)| value == ty)?;
+        let key = self.key(map, depth);
+        Some(match self.random.below(4) {
+            0 => format!("{}[{}]", name, key),
+            _ => format!("(if {key} in {name} {{ {name}[{key}] }} else {{ {} }})", self.expr(ty, depth)),
+        })
+    }
+
+    /// `m[k] = v` in its different forms.
+    fn change_map(&mut self, depth: u32) -> Option<String> {
+        let (name, map) = self.known_map(true, |_| true)?;
+        let (_, value) = PAIRS[map - MAP];
+        let key = self.key(map, depth);
+        let guard = match self.random.below(4) {
+            0 => format!("{} = {{ {}\n {} }}\n", name, "print 0", name),
+            _ => format!("if not ({} in {}) {{ {}[{}] = {} }}\n", key, name, name, key, self.expr(value, depth)),
+        };
+        Some(match (value, self.random.below(3)) {
+            (_, 0) => format!("{}[{}] = {}", name, key, self.expr(value, depth)),
+            (0, _) => format!("{guard}{name}[{key}] = {name}[{key}] - {}", self.expr(0, 0)),
+            (3, _) => format!("{guard}{name}[{key}] = {name}[{key}] + {}", self.expr(3, 0)),
+            (4, 1) => format!("{guard}{name}[{key}][{}] = {}", self.index(depth), self.expr(0, depth)),
+            (4, _) => format!("{guard}{name}[{key}] = {name}[{key}] + {}", self.list(4, depth)),
+            _ => format!("{guard}{name}[{key}][{}] = {}", self.key(MAP, depth), self.expr(0, depth)),
+        })
     }
 
     /// Mostly in range: a list has around three items.
@@ -257,7 +383,11 @@ impl Writer {
                 let args = self.functions[i].0.map(|ty| self.expr(ty, d));
                 format!("f{}({})", i, args.join(", "))
             }
-            5 | 6 if ty + LIST < TYPES.len() => {
+            5 if self.random.below(2) == 0 => match self.value(ty, d) {
+                Some(value) => value,
+                None => self.expr(ty, d),
+            },
+            5 | 6 if ty + LIST < MAP => {
                 // `[]` alone has no type to index.
                 match self.known(ty + LIST, false) {
                     Some(list) => format!("{}[{}]", list, self.index(d)),
@@ -267,7 +397,7 @@ impl Writer {
             _ => match ty {
                 0 => {
                     let op = self.random.pick(&["+", "-", "*", "//", "+", "-"]);
-                    let list = LIST + self.random.below(5) as usize;
+                    let list = LIST + self.random.below(10) as usize;
                     match self.random.below(8) {
                         0 => format!("(-{})", self.expr(0, d)),
                         1 => match self.known(list, false) {
@@ -286,20 +416,24 @@ impl Writer {
                     };
                     format!("({} {} {})", self.expr(a, d), op, self.expr(b, d))
                 }
-                2 => match self.random.below(6) {
+                2 => match self.random.below(7) {
                     0 => format!("(not {})", self.expr(2, d)),
                     1 | 2 => {
                         let op = self.random.pick(&["and", "or"]);
                         format!("({} {} {})", self.expr(2, d), op, self.expr(2, d))
                     }
                     3 => {
-                        let ty = self.random.below(9) as usize;
+                        let ty = self.random.below(TYPES.len() as u64) as usize;
                         let op = self.random.pick(&["==", "!="]);
                         match self.known(ty, false) {
                             Some(name) => format!("({} {} {})", name, op, self.expr(ty, d)),
                             None => self.expr(2, d),
                         }
                     }
+                    4 => match self.known_map(false, |_| true) {
+                        Some((name, map)) => format!("({} in {})", self.key(map, d), name),
+                        None => self.expr(2, d),
+                    },
                     _ => {
                         let op = self.random.pick(&["<", "<=", ">", ">=", "==", "!="]);
                         let (a, b) = match self.random.below(4) {
@@ -310,9 +444,17 @@ impl Writer {
                         format!("({} {} {})", self.expr(a, d), op, self.expr(b, d))
                     }
                 },
-                LIST.. => match (self.random.below(3), self.known(ty, false)) {
+                MAP.. => self.map(ty, d),
+                LIST.. => match (self.random.below(4), self.known(ty, false)) {
+                    (3, _) => match self.known_map(false, |(key, _)| key + LIST == ty) {
+                        Some((name, _)) => format!("keys({})", name),
+                        None => self.list(ty, d),
+                    },
+                    // Not the same list twice in a loop: one that doubles on
+                    // each turn, with a turn for each item, never ends.
+                    (0, Some(name)) if self.in_loop => format!("({} + {})", name, self.list(ty, d)),
                     (0, Some(name)) => format!("({} + {})", name, self.expr(ty, d)),
-                    (1, Some(name)) => format!("({} + {})", self.expr(ty, d), name),
+                    (1, Some(name)) if !self.in_loop => format!("({} + {})", self.expr(ty, d), name),
                     _ => self.list(ty, d),
                 },
                 _ => format!("({} + {})", self.expr(3, d), self.expr(3, d)),
@@ -339,7 +481,7 @@ impl Writer {
     fn items(&mut self, count: u64, depth: u32) -> String {
         let mut out = String::new();
         for _ in 0..count {
-            let ty = self.random.below(9) as usize;
+            let ty = self.random.below(TYPES.len() as u64) as usize;
             let item = match self.random.below(if depth == 0 { 9 } else { 14 }) {
                 0 | 1 => {
                     let value = self.expr(ty, depth);
@@ -352,6 +494,10 @@ impl Writer {
                     None => self.print(ty, depth),
                 },
                 5 => self.print(ty, depth),
+                6 | 8 if self.random.below(2) == 0 => match self.change_map(depth) {
+                    Some(change) => change,
+                    None => self.print(ty, depth),
+                },
                 6 | 7 => {
                     let list = LIST + self.random.below(5) as usize;
                     match self.known(list, true) {
@@ -427,6 +573,9 @@ impl Writer {
                 let i = self.name(0, false);
                 format!("{}, {} in {}", i, self.name(list - LIST, false), name)
             }
+            (2, _) if let Some((name, map)) = self.known_map(false, |_| true) => {
+                format!("{} in keys({})", self.name(PAIRS[map - MAP].0, false), name)
+            }
             _ => {
                 let start = self.random.below(3);
                 let end = match self.random.below(4) {
@@ -455,8 +604,8 @@ impl Writer {
         let mut out = String::new();
         self.functions.clear();
         for i in 0..self.random.below(4) as usize {
-            let params: [usize; 3] = std::array::from_fn(|_| self.random.below(9) as usize);
-            let result = self.random.below(9) as usize;
+            let params: [usize; 3] = std::array::from_fn(|_| self.random.below(TYPES.len() as u64) as usize);
+            let result = self.random.below(TYPES.len() as u64) as usize;
             self.names = (0..3).map(|p| (format!("p{}", p), params[p], false)).collect();
             self.returns = Some(result);
             let (items, value) = (self.items(2, 2), self.expr(result, 2));
@@ -515,6 +664,8 @@ fn benchmark() {
         ("strings", include_str!("../benchmarks/strings.aura")),
         ("lists", include_str!("../benchmarks/lists.aura")),
         ("grid", include_str!("../benchmarks/grid.aura")),
+        ("words", include_str!("../benchmarks/words.aura")),
+        ("memo", include_str!("../benchmarks/memo.aura")),
     ];
     println!("{:<10}{:>14}{:>10}{:>10}", "", "tree-walker", "VM", "faster");
     for (name, source) in programs {
