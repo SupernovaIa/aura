@@ -195,3 +195,31 @@ fn only_programs_with_contracts_need_z3() {
     assert_eq!((contract.status.code(), text(&contract.stdout)), (Some(2), String::new()));
     assert!(text(&contract.stderr).contains("brew install z3"), "{}", text(&contract.stderr));
 }
+
+#[test]
+fn check_finds_where_a_program_can_stop() {
+    let source = "fn half(x: Int, parts: Int) -> Int {\n  x // parts\n}\nprint half(6, 2)\n";
+    let path = program("stops.aura", source);
+    let path = path.to_str().unwrap();
+    assert_eq!(aura(&["check", path]).status.code(), Some(0));
+
+    let out = aura(&["check", "--stops", "--json", path]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(text(&out.stdout), "");
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("\"code\":\"E302\""), "{}", stderr);
+    assert!(stderr.contains("parts = 0"), "{}", stderr);
+
+    // Running it doesn't look for them.
+    assert_eq!(aura(&["run", path]).status.code(), Some(0));
+    assert_eq!(aura(&["run", "--stops", path]).status.code(), Some(2));
+}
+
+#[test]
+fn check_accepts_a_program_that_never_stops() {
+    let source = "fn half(x: Int, parts: Int) -> Int\n  requires parts > 0\n{\n  x // parts\n}\nprint half(6, 2)\n";
+    let path = program("never-stops.aura", source);
+    let out = aura(&["check", "--stops", path.to_str().unwrap()]);
+    assert_eq!(text(&out.stderr), "");
+    assert_eq!(out.status.code(), Some(0));
+}

@@ -8,11 +8,20 @@ use crate::interpreter::Interpreter;
 use crate::verifier::{self, Failure};
 
 fn verify(source: &str) -> Vec<Diagnostic> {
+    ask(source, false)
+}
+
+/// Also about what can stop the program: `aura check --stops`.
+fn stops(source: &str) -> Vec<Diagnostic> {
+    ask(source, true)
+}
+
+fn ask(source: &str, stops: bool) -> Vec<Diagnostic> {
     let items = match crate::compile(source, &Interpreter::new()) {
         Ok(items) => items,
         Err(e) => panic!("doesn't check: {}\n{}", e[0].message, source),
     };
-    match verifier::verify(&items) {
+    match verifier::verify(&items, stops) {
         Ok(()) => Vec::new(),
         Err(Failure::Program(diagnostics)) => diagnostics,
         Err(Failure::Tool(message)) => panic!("{}\n{}", message, source),
@@ -21,7 +30,11 @@ fn verify(source: &str) -> Vec<Diagnostic> {
 
 #[track_caller]
 fn proves(source: &str) {
-    let found = verify(source);
+    accepted(source, verify(source));
+}
+
+#[track_caller]
+fn accepted(source: &str, found: Vec<Diagnostic>) {
     if let Some(error) = found.first() {
         panic!("{:?} {}\n{}", error.code, error.message, source);
     }
@@ -30,7 +43,11 @@ fn proves(source: &str) {
 /// The program must be rejected with exactly this error.
 #[track_caller]
 fn rejects(source: &str, code: Code, line: usize) -> String {
-    let found = verify(source);
+    rejected(source, verify(source), code, line)
+}
+
+#[track_caller]
+fn rejected(source: &str, found: Vec<Diagnostic>, code: Code, line: usize) -> String {
     let got: Vec<_> = found.iter().map(|d| (d.code, d.span.start.line)).collect();
     assert_eq!(got, [(code, line)], "{}", source);
     found[0].message.clone()
@@ -44,6 +61,17 @@ fn proves_unless(source: &str, broken: &[(&str, &str, Code, usize)]) {
     for (from, to, code, line) in broken {
         assert_eq!(source.matches(from).count(), 1, "`{}` must appear once", from);
         rejects(&source.replace(from, to), *code, *line);
+    }
+}
+
+/// The same, about what can stop the program.
+#[track_caller]
+fn never_stops_unless(source: &str, broken: &[(&str, &str, Code, usize)]) {
+    accepted(source, stops(source));
+    for (from, to, code, line) in broken {
+        assert_eq!(source.matches(from).count(), 1, "`{}` must appear once", from);
+        let source = source.replace(from, to);
+        rejected(&source, stops(&source), *code, *line);
     }
 }
 
@@ -539,6 +567,189 @@ fn a_counterexample_with_maps_is_small() {
     assert!(message.contains("m = [:]"), "{}", message);
 }
 
+// --- What can stop a program (D28) ---
+
+#[test]
+fn numbers_that_never_stop_it() {
+    never_stops_unless(
+        "\
+fn mid(lo: Int, hi: Int) -> Int
+  requires 0 <= lo and lo <= hi
+{
+  lo + (hi - lo) // 2
+}
+fn share(part: Int, all: Int) -> Int
+  requires all > 0
+{
+  part // all
+}
+fn minus(n: Int) -> Int { if n < 0 { n } else { -n } }
+print mid(1, 5)
+print 7 // 2
+",
+        &[
+            ("requires 0 <= lo and lo <= hi", "requires lo <= hi", Code::E301, 4),
+            ("(hi - lo) // 2", "(hi + lo) // 2", Code::E301, 4),
+            ("requires all > 0", "requires all >= 0", Code::E302, 9),
+            ("requires all > 0", "requires all != 0", Code::E301, 9),
+            ("n < 0", "n > 0", Code::E301, 11),
+            ("7 // 2", "7 // mid(0, 5)", Code::E302, 13),
+        ],
+    );
+}
+
+#[test]
+fn a_loop_that_never_stops_it() {
+    never_stops_unless(
+        "\
+fn sum(xs: [Int]) -> Int
+  requires len(xs) <= 1000000
+  requires forall x in xs: -1000 <= x and x <= 1000
+{
+  var total = 0
+  for i, x in xs
+    invariant -1000 * i <= total and total <= 1000 * i
+  {
+    total = total + x
+  }
+  total
+}
+var i = 0
+let xs = [3, 4]
+while i < len(xs)
+  invariant 0 <= i
+{
+  print xs[i] + sum(xs) // 2 // 2 // 2 // 2 // 2
+  i = i + 1
+}
+",
+        &[
+            ("xs) <= 1000000", "xs) >= 0", Code::E301, 9),
+            ("total and total <= 1000 * i", "total", Code::E301, 9),
+            ("invariant 0 <= i\n", "invariant i <= 2\n", Code::E306, 18),
+            ("while i < len(xs)", "while i <= len(xs)", Code::E306, 18),
+        ],
+    );
+}
+
+#[test]
+fn lists_and_maps_that_never_stop_it() {
+    never_stops_unless(
+        "\
+fn cell(g: [[Int]], i: Int, j: Int) -> Int
+  requires 0 <= i and i < len(g)
+  requires 0 <= j and j < len(g[i])
+{
+  g[i][j]
+}
+fn put(g: [[Int]], v: Int) -> [[Int]] {
+  var h = g
+  for i in 0..len(g)
+    invariant len(h) == len(g)
+  {
+    if len(h[i]) > 2 { h[i][2] = v }
+  }
+  h
+}
+fn count(words: [String]) -> [String: Int]
+  requires len(words) <= 1000
+{
+  var counts: [String: Int] = [:]
+  for i, word in words
+    invariant forall w in keys(counts): counts[w] <= i
+  {
+    counts[word] = if word in counts { counts[word] + 1 } else { 1 }
+  }
+  counts
+}
+let found = count([\"a\"])
+if \"a\" in found { print found[\"a\"] }
+",
+        &[
+            ("j < len(g[i])", "j <= len(g[i])", Code::E306, 5),
+            ("    invariant len(h) == len(g)\n  {", "    invariant len(h) > 0 or i == 0\n  {", Code::E306, 12),
+            ("len(h[i]) > 2", "len(h[i]) > 1", Code::E306, 12),
+            ("if \"a\" in found", "if \"b\" in found", Code::E307, 28),
+        ],
+    );
+}
+
+#[test]
+fn text_that_never_stops_it() {
+    never_stops_unless(
+        "\
+for line in input() {
+  let fields = split(line, \" \")
+  if len(fields) == 2 and is_int(fields[1]) {
+    let n = int(fields[1])
+    if -1000 < n and n < 1000 { print n * n }
+  }
+}
+print int(\"12\") + int(float(\"2.5\"))
+",
+        &[
+            ("== 2 and", "== 1 and", Code::E306, 3),
+            ("let n = int(fields[1])", "let n = int(fields[0])", Code::E308, 4),
+            ("and n < 1000 ", "", Code::E301, 5),
+            ("\"2.5\"", "\"2,5\"", Code::E308, 8),
+            ("\"2.5\"", "\"1e30\"", Code::E308, 8),
+        ],
+    );
+}
+
+#[test]
+fn floats_that_never_stop_it() {
+    never_stops_unless(
+        "\
+fn norm(x: Float, y: Float) -> Bool
+  requires -1000.0 <= x and x <= 1000.0
+  requires -1000.0 <= y and y <= 1000.0
+{
+  x * x + y * y < 4.0
+}
+fn inverse(x: Float) -> Float { if x == 0.0 { 0.0 } else { 1.0 / x } }
+fn average(total: Int, n: Int) -> Bool { n != 0 and total / n > 2.5 }
+fn whole(x: Float) -> Int { if x == x and -1e9 < x and x < 1e9 { int(x) } else { 0 } }
+print norm(1.0, 2.0)
+",
+        &[
+            ("x == 0.0 {", "x == 1.0 {", Code::E302, 7),
+            ("n != 0", "total != 0", Code::E302, 8),
+            ("x == x and ", "", Code::E305, 9),
+            ("x < 1e9", "x < 1e19", Code::E308, 9),
+        ],
+    );
+}
+
+#[test]
+fn what_stops_it_comes_with_values() {
+    let says = |source: &str, code| {
+        let found = stops(source);
+        assert_eq!(found.iter().map(|d| d.code).collect::<Vec<_>>(), [code], "{}", source);
+        found[0].message.clone()
+    };
+    assert_eq!(
+        says("let xs = [1, 2]\nlet i = 2\nprint xs[i]", Code::E306),
+        "`xs[i]` can be out of range (i = 2, len(xs) = 2)"
+    );
+    assert_eq!(
+        says("var g = [[1], []]\nlet i = 1\ng[i][0] = 3", Code::E306),
+        "`g[i][0]` can be out of range (len(g[i]) = 0)"
+    );
+    assert_eq!(
+        says("fn f(m: [Int: Int]) -> Int { m[4] }", Code::E307),
+        "`m[4]` can ask for a missing key (m = [:])"
+    );
+    assert_eq!(
+        says("fn g() -> Int\n  ensures result == 0\n{ 0 }\nprint 7 // g()", Code::E302),
+        "`7 // g()` can divide by zero (g() = 0)"
+    );
+    assert_eq!(
+        says("let most = 9223372036854775807\nprint most + 1", Code::E301),
+        "`most + 1` can overflow (most = 9223372036854775807)"
+    );
+}
+
 // --- Random programs ---
 
 /// A small pseudo-random generator, so a failure can be repeated.
@@ -906,10 +1117,16 @@ impl Random {
     }
 }
 
+fn is_clause(line: &str) -> bool {
+    ["requires ", "ensures ", "assert ", "invariant "].iter().any(|keyword| line.contains(keyword))
+}
+
 /// The contract errors that running `f` gives over every input it accepts,
 /// with the line of the clause or the call.
 /// `g` alone isn't tried: its inputs have no bounds.
-fn broken_when_run(source: &str) -> Vec<(Code, usize, String)> {
+///
+/// With `stops`, also the errors of the code itself.
+fn broken_when_run(source: &str, stops: bool) -> Vec<(Code, usize, String)> {
     let mut interpreter = Interpreter::capturing();
     assert!(crate::run(source, &mut interpreter).is_ok());
     let pairs = |limit: i64| {
@@ -941,12 +1158,9 @@ fn broken_when_run(source: &str) -> Vec<(Code, usize, String)> {
         if let Err(errors) = crate::run(&call, &mut interpreter) {
             let code = errors[0].code;
             let line = source.lines().nth(errors[0].span.start.line - 1).unwrap_or("");
-            let in_clause = ["requires ", "ensures ", "assert ", "invariant "]
-                .iter()
-                .any(|keyword| line.contains(keyword));
             // These stop a verified program too, but never while evaluating a
             // clause.
-            if in_clause || !matches!(code, Code::E301 | Code::E302 | Code::E306 | Code::E307) {
+            if stops || is_clause(line) || !matches!(code, Code::E301 | Code::E302 | Code::E306 | Code::E307) {
                 broken.push((code, errors[0].span.start.line, call));
             }
         }
@@ -957,12 +1171,22 @@ fn broken_when_run(source: &str) -> Vec<(Code, usize, String)> {
 /// `AURA_FUZZ=2000 AURA_SEED=7 cargo test random -- --nocapture` runs more.
 #[test]
 fn random_programs_behave_as_the_verifier_says() {
+    compare_random_programs(false);
+}
+
+/// The same with what can stop them.
+#[test]
+fn random_programs_stop_where_the_verifier_says() {
+    compare_random_programs(true);
+}
+
+fn compare_random_programs(stops: bool) {
     let mut random = Random::new(setting("AURA_SEED", 1));
     let (mut proven, mut refuted, mut unknown) = (0, 0, 0);
-    for _ in 0..setting("AURA_FUZZ", 60) {
+    for _ in 0..setting("AURA_FUZZ", if stops { 30 } else { 60 }) {
         let source = random.program();
-        let found = verify(&source);
-        let broken = broken_when_run(&source);
+        let found = ask(&source, stops);
+        let broken = broken_when_run(&source, stops);
         // The first clause that a run breaks must be one the verifier didn't
         // prove: it only relies on the ones before.
         for (code, line, call) in &broken {
@@ -971,7 +1195,9 @@ fn random_programs_behave_as_the_verifier_says() {
             // the call when it is proven.
             let reported = found.iter().any(|d| {
                 let call = matches!(d.code, Code::E403 | Code::E408);
-                d.span.start.line == *line || text.contains("requires ") && call
+                // What stops the code itself has the same code in both.
+                let same = d.code == *code || d.code == Code::E408 || is_clause(text) || code.as_str().starts_with("E4");
+                d.span.start.line == *line && same || text.contains("requires ") && call
             });
             assert!(reported, "line {} is proven, but {} gives {:?}:\n{}", line, call, code, source);
         }
@@ -988,5 +1214,22 @@ fn random_programs_behave_as_the_verifier_says() {
         }
     }
     println!("{} proven, {} refuted, {} unknown", proven, refuted, unknown);
-    assert!(proven > 0 && refuted > 0);
+    // A random program that never stops is rare.
+    assert!((proven > 0 || stops) && refuted > 0);
+}
+
+#[test]
+fn what_is_known_about_floats_is_true() {
+    // A wrong fact about them would prove things that aren't so.
+    let code = |source: &str| stops(source).iter().map(|d| d.code).collect::<Vec<_>>();
+    for product in ["0.0 * x", "x * 0.0"] {
+        let source = format!("fn f(x: Float) -> Bool\n  requires x == x\n{{\n  {} < 1.0\n}}", product);
+        assert_eq!(code(&source), [Code::E305], "{}", source);
+    }
+    // An Int as a Float reaches 2^63, on both sides.
+    for reached in ["x * 1.0 > 9.0e18", "x * 1.0 < -9.0e18"] {
+        let source = format!("fn f(x: Int, y: Int) -> Int {{\n  if {} {{ 7 // y }} else {{ 0 }}\n}}", reached);
+        let found = code(&source);
+        assert!(found.contains(&Code::E302), "{:?}: {}", found, source);
+    }
 }

@@ -10,6 +10,7 @@ aura run program.aura          # check and prove, then run
 aura run --vm program.aura     # the same, without machine code: slower
 aura check program.aura        # the same, without running
 aura check --json program.aura # errors as JSON, for tools and agents
+aura check --stops program.aura # also report where it can stop with an error
 aura fmt program.aura          # format in place (--check only reports)
 aura                           # start the REPL
 ```
@@ -569,6 +570,53 @@ are written in the program. If it shows values that can't happen, add an
 `if` that asks or a `requires`.
 
 See [what Aura guarantees](guarantees.md), and what it doesn't.
+
+## Where a program can stop
+
+A contract says what is true when a function returns. It may not get there: a sum can
+overflow, a divisor can be zero, an index can be out of range. `aura check --stops`
+looks for every place where that can happen:
+
+```aura
+fn average(xs: [Int]) -> Float {
+  var total = 0
+  for x in xs { total = total + x }
+  total / len(xs)
+}
+
+print average([3, 4])
+```
+
+```
+error[E302]: `total / len(xs)` can divide by zero (len(xs) = 0, xs = [])
+```
+
+It also says that `total + x` can overflow. Both are true for some list, so decide what
+the function should do with them: deal with the case (`if len(xs) == 0 { ... }`), or
+leave it out with a `requires`, which every caller then has to meet:
+
+```aura
+fn average(xs: [Int]) -> Float
+  requires 0 < len(xs) and len(xs) <= 1000000
+  requires forall x in xs: 0 <= x and x <= 1000000
+{
+  var total = 0
+  for i, x in xs
+    invariant 0 <= total and total <= i * 1000000
+  {
+    total = total + x
+  }
+  total / len(xs)
+}
+
+print average([3, 4])
+```
+
+Now `--stops` reports nothing, and that is a proof: none of these errors can
+happen. It doesn't cover too many nested calls, input that isn't text, running
+out of memory, or a program that never ends.
+
+`aura run` doesn't look for these places. It stops with the error if it gets to one.
 
 ## What's not here yet
 

@@ -166,14 +166,20 @@ place, which only knows which strings are equal. That is enough unless the
 question joins strings: then a proof still counts, and otherwise Aura asks
 again with real strings.
 
-The questions of the whole program go to one `z3` process, separated by
-`(reset)`. To prove a clause, Aura asks for values that meet the facts and
+With `aura check --stops` (D28), every operation that can stop the program is one more
+question, asked by `can_stop`. The facts it adds afterwards ("the sum fits in an `Int`")
+are there with or without the option. These questions get fewer steps from the solver than
+a contract does, because there are many more of them.
+
+The questions of the whole program are shared among up to eight `z3` processes, each
+one separated from the next by `(reset)`. No answer depends on how they are shared. To prove a clause, Aura asks for values that meet the facts and
 break the clause: "unsat" means there are none, so it is proven, and "sat"
 comes with the counterexample.
 
 The random programs run on every small input. The first clause that a run
 breaks must be one that the verifier reported, since it proves each clause
-relying only on the ones before.
+relying only on the ones before. The same goes for the first place where a run stops,
+with `--stops`.
 
 To try the verifier on many more random programs than the tests do:
 `AURA_FUZZ=600 AURA_SEED=7 cargo test random -- --nocapture`.

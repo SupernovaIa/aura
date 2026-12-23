@@ -170,8 +170,17 @@ Stage 2 of D10, designed in D25.
 - [x] Decide Q9 (native backend): our own
 - [x] Native backend for Apple Silicon (D27)
 - [ ] Native backend for x86-64 Linux
-- [ ] Overflow, division by zero and index bounds as implicit obligations
-      (D12); drop the runtime check when proven
+- Discarded: dropping the runtime checks that are proven. It gained nothing in
+  most programs (D28)
+
+## Milestone 12 — Where a program can stop (done)
+
+Designed in D28:
+
+- [x] `aura check --stops`: overflow, division by zero, index out of range, missing
+      key, failed conversion and ordering a NaN, proven or shown with values
+- [x] Several questions to Z3 at once
+- [x] Random programs, compared with running them on every small input
 
 ## Known problems
 

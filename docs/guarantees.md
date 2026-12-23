@@ -8,13 +8,17 @@ for every possible input, not only the ones you tried:
 - Every loop `invariant` and every `assert` is true whenever it is reached.
 - There are no type errors.
 
+`aura check --stops` proves one thing more, when it reports nothing: the program
+never stops with an overflow, a division by zero, an index out of range, a missing
+key, a conversion that doesn't work or a NaN being ordered.
+
 ## What it doesn't guarantee
 
 - **That the program ends.** A function that never returns never breaks its
   `ensures`, and neither does one that calls itself forever.
-- **That it never stops with an error.** Overflow, division by zero, an
-  index out of range, a missing key, a text that isn't a number, ordering a NaN and too many nested calls
-  still stop the program at runtime.
+- **That it never stops with an error**, unless you ask with `--stops`. Even
+  then, too many nested calls, input that isn't text and running out of memory can
+  still stop it.
 - **Anything you didn't write.** A function without an `ensures` promises
   nothing. A `requires` that no value can meet makes the rest of its contract
   meaningless: the function can never be called.

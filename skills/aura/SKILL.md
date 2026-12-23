@@ -24,7 +24,9 @@ error has a stable code.
    there.
 4. Run `aura run prog.aura`. Standard output carries only what the program
    prints; runtime errors (`E3xx`) go to standard error.
-5. Run `aura fmt prog.aura` before handing the file over. There are no style
+5. If the program has to work with any input, run `aura check --stops --json prog.aura`
+   too. See "Where it can stop" below.
+6. Run `aura fmt prog.aura` before handing the file over. There are no style
    options.
 
 Exit codes: `0` success, `1` the program has errors (or, with
@@ -203,6 +205,25 @@ really happen:
 - Never weaken or delete a contract to make a program pass. If you think the
   contract itself is wrong, say so and explain why.
 
+## Where it can stop
+
+`aura check --stops` reports every operation that can stop the program with an error,
+with values that cause it: overflow (`E301`), division by zero (`E302`), a NaN being ordered
+(`E305`), an index out of range (`E306`), a missing key (`E307`), a conversion that fails
+(`E308`). Nothing reported means it is proven that none can happen. It says nothing
+about recursion that goes too deep, memory, or loops that never end.
+
+For each report, decide which it is:
+
+- The values can happen and the program should work: handle the case in the code
+  (`if len(xs) == 0 { ... }`, `if k in m { ... }`, `if is_int(s) { ... }`).
+- The caller should never send them: add a `requires`, and check the callers again.
+- They can't happen: say why in the loop's `invariant` or the callee's `ensures`.
+
+An overflow is reported wherever nothing limits the numbers. Fix it where the numbers come
+from outside; in a small script, it is fine to leave it and say so. Don't add limits
+that aren't true just to silence it.
+
 ## Mistakes to avoid
 
 | Don't write | Write | Code |
@@ -248,7 +269,7 @@ invent them: if a task needs one, say so.
 
 ## Error codes
 
-`E1xx` are syntax errors, `E2xx` type errors, `E3xx` runtime errors and
+`E1xx` are syntax errors, `E2xx` type errors, `E3xx` runtime errors (also given by `--stops`) and
 `E4xx` contract errors;
 `E300` is a bug in Aura itself. Each code, with an example and its fix:
 <https://github.com/SupernovaIa/aura/blob/main/docs/errors.md>.

@@ -9,6 +9,9 @@ errors.
 running, with values that break the clause (D20). The REPL finds them as it
 runs, and a false invariant is `E303` there.
 
+`aura check --stops` also finds, before running, where a program can give `E301`,
+`E302`, `E305`, `E306`, `E307` or `E308`, with values that cause it (D28).
+
 Each entry has an example that produces the error and how to fix it. A test
 runs every example and checks that it gives its code, so this page can't
 drift from the language.
@@ -608,7 +611,8 @@ Fix the code before it, or the `assert`. Here it fails when `x` is 0 or less.
 
 ## E408 — The solver gave up
 
-Z3 could neither prove the clause nor find a case where it fails. It usually
+Z3 could neither prove the clause nor find a case where it fails. With
+`aura check --stops`, the same about an operation that can stop the program. It usually
 means multiplying variables together, or a `forall` or an `exists` that needs a
 step in between.
 

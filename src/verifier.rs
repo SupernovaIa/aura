@@ -38,8 +38,9 @@ pub enum Failure {
     Tool(String),
 }
 
-/// Prove every contract of a program that has passed the type checker.
-pub fn verify(items: &[Expr]) -> Result<(), Failure> {
+/// Prove every contract of a program that has passed the type checker. With
+/// `stops`, also that no operation can stop it (D28).
+pub fn verify(items: &[Expr], stops: bool) -> Result<(), Failure> {
     let functions: HashMap<String, Rc<Function>> = items
         .iter()
         .filter_map(|item| match &item.kind {
@@ -51,12 +52,12 @@ pub fn verify(items: &[Expr]) -> Result<(), Failure> {
     let mut claims = Vec::new();
     for item in items {
         if let ExprKind::Function(function) = &item.kind {
-            let mut verifier = Verifier::new(&functions, Some(function));
+            let mut verifier = Verifier::new(&functions, Some(function), stops);
             verifier.function(function);
             claims.append(&mut verifier.claims);
         }
     }
-    let mut verifier = Verifier::new(&functions, None);
+    let mut verifier = Verifier::new(&functions, None, stops);
     let _ = verifier.block(items);
     claims.append(&mut verifier.claims);
 
@@ -96,19 +97,32 @@ fn smaller(
     let mut places = Vec::new();
     for (i, (claim, mut question)) in claims.iter().zip(questions).enumerate() {
         let terms = || claim.names.iter().chain(&claim.params).map(|(_, term)| term);
-        if !matches!(answers[i], Answer::Proven) && terms().any(|term| term.ty.is_collection()) {
+        let collections = terms().any(|term| term.ty.is_collection());
+        let unknown = matches!(answers[i], Answer::Unknown) && !claim.collections.is_empty();
+        if !matches!(answers[i], Answer::Proven) && (collections || unknown) {
             // Where the solver gave up, very short ones may be within reach.
             let most = match answers[i] {
                 Answer::Unknown => FEW,
                 _ => SHOWN,
             };
-            for (nth, term) in terms().enumerate() {
-                if let Answer::Unknown = answers[i]
-                    && term.ty.is_collection()
-                {
-                    let written = written(&term.smt, term.ty, most);
-                    question.script.push_str(&format!("(assert (= {} {}))\n", term.smt, written));
+            let near = claim.code != Code::E301;
+            if let Answer::Unknown = answers[i] {
+                for (name, term) in &claim.collections {
+                    // Written one by one, its items need no `forall`, which is
+                    // what the solver gets lost in.
+                    if !has_maps(term.ty)
+                        && let Some(limits) = limits(name, term.ty)
+                    {
+                        question.script = question.script.replace(&format!("(assert {})\n", limits), "");
+                    }
+                    let written = written(name, term.ty, most);
+                    question.script.push_str(&format!("(assert (= {} {}))\n", name, written));
+                    for limit in small(name, term.ty, most, near) {
+                        question.script.push_str(&format!("(assert {})\n", limit));
+                    }
                 }
+            }
+            for (nth, term) in terms().enumerate() {
                 // Asked by its own name, a Bool comes back as true or false
                 // even when it stands for a `forall`.
                 if term.ty == Type::Bool
@@ -120,7 +134,7 @@ fn smaller(
                         term.smt
                     ));
                 }
-                for limit in small(&term.smt, term.ty, most) {
+                for limit in small(&term.smt, term.ty, most, near) {
                     question.script.push_str(&format!("(assert {})\n", limit));
                 }
             }
@@ -142,8 +156,8 @@ struct Claim {
     goal: String,
     code: Code,
     span: Span,
-    /// The clause as source text.
-    clause: String,
+    /// What to say if the solver gives up: "Can't prove ...".
+    unknown: String,
     /// What goes wrong: "This call can break ...".
     message: String,
     help: String,
@@ -151,6 +165,8 @@ struct Claim {
     names: Vec<(String, Term)>,
     /// The enclosing function's parameters that the clause doesn't mention.
     params: Vec<(String, Term)>,
+    /// Every list and map it can depend on of which only the type is known.
+    collections: Names,
     /// Whether the facts leave out something that is true of the real
     /// program, so the counterexample may be impossible.
     loose: bool,
@@ -159,6 +175,13 @@ struct Claim {
 impl Claim {
     fn question(&mut self) -> Question {
         Question {
+            // There are many questions about what stops a program. Real ones
+            // need much less than this, and the rest get no answer with more.
+            effort: match self.code {
+                Code::E403 | Code::E404 | Code::E406 | Code::E407 => solver::EFFORT,
+                Code::E305 => solver::EFFORT / 20,
+                _ => solver::EFFORT / 4,
+            },
             script: std::mem::take(&mut self.script),
             goal: std::mem::take(&mut self.goal),
             values: self
@@ -175,14 +198,7 @@ impl Claim {
             Answer::Proven => return None,
             Answer::Unknown => {
                 return Some(
-                    Diagnostic::new(
-                        Code::E408,
-                        self.span,
-                        format!(
-                            "Can't prove `{}`, or find a case where it fails",
-                            self.clause
-                        ),
-                    )
+                    Diagnostic::new(Code::E408, self.span, self.unknown)
                     .with_help("the solver gave up: add an `assert` with a simpler step before this point"),
                 );
             }
@@ -637,14 +653,24 @@ fn parts(smt: &str, ty: Type, most: usize) -> Vec<String> {
     found
 }
 
-/// What makes a value small enough to read at a glance.
-fn small(smt: &str, ty: Type, most: usize) -> Vec<String> {
+fn has_maps(ty: Type) -> bool {
     match ty {
-        Type::Int => vec![format!("(<= (- 100) {} 100)", smt)],
+        Type::List(inner) => has_maps(*inner),
+        ty => matches!(ty, Type::Map(_)),
+    }
+}
+
+/// What makes a value small enough to read at a glance. Its Ints are near zero
+/// only if asked: what overflows never is.
+fn small(smt: &str, ty: Type, most: usize, near: bool) -> Vec<String> {
+    let inside = most.div_ceil(2).max(FEW.min(most));
+    match ty {
+        Type::Int if near => vec![format!("(<= (- 100) {} 100)", smt)],
+        Type::Int => vec![in_range(smt)],
         Type::List(inner) => {
-            let mut found = vec![format!("(<= (size {}) {})", smt, most)];
+            let mut found = vec![format!("(<= 0 (size {}) {})", smt, most)];
             for i in 0..most {
-                found.extend(small(&item(smt, &i.to_string()), *inner, most.div_ceil(2)));
+                found.extend(small(&item(smt, &i.to_string()), *inner, inside, near));
             }
             found
         }
@@ -653,8 +679,8 @@ fn small(smt: &str, ty: Type, most: usize) -> Vec<String> {
             let mut found = vec![format!("(<= {} {})", size(&keys), most)];
             for i in 0..most {
                 let one = item(&keys, &i.to_string());
-                found.extend(small(&one, *key, 0));
-                found.extend(small(&value_of(smt, &one), *value, most.div_ceil(2)));
+                found.extend(small(&one, *key, 0, near));
+                found.extend(small(&value_of(smt, &one), *value, inside, near));
             }
             found
         }
@@ -933,11 +959,15 @@ fn binary(left: &Term, op: BinaryOp, right: &Term) -> (String, Term) {
         let float = |smt: String| Term::new(smt, Type::Float);
         let ordered = |symbol: &str| {
             (
-                format!("(not (or (fp.isNaN {}) (fp.isNaN {})))", l, r),
+                and(&not_nan(left, &l), &not_nan(right, &r)),
                 Term::new(format!("({} {} {})", symbol, l, r), Type::Bool),
             )
         };
-        let nonzero = not(&format!("(fp.isZero {})", r));
+        // Only a zero becomes one.
+        let nonzero = match (right.ty, right.number()) {
+            (Type::Int, None) => not(&format!("(= {} 0)", right.smt)),
+            _ => not(&format!("(fp.isZero {})", r)),
+        };
         return match op {
             Add => (always(), float(format!("(fp.add RNE {} {})", l, r))),
             Sub => (always(), float(format!("(fp.sub RNE {} {})", l, r))),
@@ -968,6 +998,44 @@ fn binary(left: &Term, op: BinaryOp, right: &Term) -> (String, Term) {
         Add => (always(), Term::new(format!("(str.++ {} {})", l, r), Type::String)),
         _ => (always(), Term::new(equal(left, right), Type::Bool)),
     }
+}
+
+/// `float` is the term as a Float: an Int never gives a NaN.
+fn not_nan(term: &Term, float: &str) -> String {
+    match (term.ty, term.value()) {
+        (Type::Int, _) => "true".to_string(),
+        (_, Some(Value::Float(x))) if !x.is_nan() => "true".to_string(),
+        _ => not(&format!("(fp.isNaN {})", float)),
+    }
+}
+
+/// What is true of an Int turned into a Float, which the solver doesn't know.
+fn conversion(term: &Term) -> String {
+    let limit = i64::MIN as f64;
+    match (term.ty, term.number()) {
+        (Type::Int, None) => {
+            let float_term = promote(term);
+            format!("(and (fp.leq {} {float_term}) (fp.leq {float_term} {}))", float(limit).smt, float(-limit).smt)
+        }
+        _ => "true".to_string(),
+    }
+}
+
+/// Exactly when an operation with two Floats gives a NaN. The solver could work it
+/// out, but it gets there bit by bit.
+fn gives_nan(left: &Term, op: BinaryOp, right: &Term) -> Option<String> {
+    let (l, r) = (promote(left), promote(right));
+    let both = |a: &str, b: &str| format!("(and (fp.{} {}) (fp.{} {}))", a, l, b, r);
+    let infinite = both("isInfinite", "isInfinite");
+    let same_sign = format!("(= (fp.isNegative {}) (fp.isNegative {}))", l, r);
+    let special = match op {
+        BinaryOp::Add => and(&infinite, &not(&same_sign)),
+        BinaryOp::Sub => and(&infinite, &same_sign),
+        BinaryOp::Mul => format!("(or {} {})", both("isInfinite", "isZero"), both("isZero", "isInfinite")),
+        BinaryOp::Div | BinaryOp::FloorDiv => infinite,
+        _ => return None,
+    };
+    Some(format!("(or (fp.isNaN {}) (fp.isNaN {}) {})", l, r, special))
 }
 
 fn negate(right: &Term) -> Term {
@@ -1191,6 +1259,9 @@ struct Loop<'a> {
 /// nothing after a `None`.
 type Eval = Option<Term>;
 
+/// Names to show in a counterexample, with their values.
+type Names = Vec<(String, Term)>;
+
 /// What a turn of a `for` adds: see `Verifier::turn`.
 type Each<'a> = (Option<(String, Term)>, Option<(&'a str, Term)>);
 
@@ -1198,25 +1269,35 @@ struct Verifier<'a> {
     functions: &'a HashMap<String, Rc<Function>>,
     /// `None` for the code at the top level.
     current: Option<&'a Function>,
+    /// Whether to prove that operations can't stop the program.
+    stops: bool,
     /// SMT declarations. They only give names to values, so they are valid
     /// on every path; what depends on the path goes in `State::facts`.
     declarations: String,
     count: usize,
+    /// The lists and maps of which only the type is known.
+    collections: Names,
     state: State,
     loops: Vec<Loop<'a>>,
     claims: Vec<Claim>,
 }
 
 impl<'a> Verifier<'a> {
-    fn new(functions: &'a HashMap<String, Rc<Function>>, current: Option<&'a Function>) -> Self {
+    fn new(
+        functions: &'a HashMap<String, Rc<Function>>,
+        current: Option<&'a Function>,
+        stops: bool,
+    ) -> Self {
         Verifier {
             functions,
             current,
+            stops,
             declarations: format!(
                 "(declare-fun to_float (Int) {})\n",
                 sort(Type::Float)
             ),
             count: 0,
+            collections: Vec::new(),
             state: State {
                 scopes: vec![Vec::new()],
                 facts: Vec::new(),
@@ -1265,7 +1346,9 @@ impl<'a> Verifier<'a> {
     // --- Facts and claims ---
 
     fn assume(&mut self, fact: String) {
-        if fact != "true" {
+        // What has just been proven comes twice.
+        let known = self.state.facts.iter().rev().take(2).any(|other| *other == fact);
+        if fact != "true" && !known {
             self.state.facts.push(fact);
         }
     }
@@ -1313,6 +1396,21 @@ impl<'a> Verifier<'a> {
             .filter_map(|name| Some((name.to_string(), find(name)?)))
             .filter(|(_, term)| term.ty != Type::Nil)
             .collect();
+        let unknown = format!("Can't prove `{}`, or find a case where it fails", contract::text(clause));
+        self.ask(goal, shown, code, span, [message, unknown, help]);
+    }
+
+    /// Record a formula that must be proven here, and then rely on it. The
+    /// texts are what to say if it can be false, what to say if the solver gives
+    /// up, and how to fix it.
+    fn ask(
+        &mut self,
+        goal: String,
+        shown: Vec<(String, Term)>,
+        code: Code,
+        span: Span,
+        [message, unknown, help]: [String; 3],
+    ) {
         let params: Vec<(String, Term)> = match self.current {
             Some(_) => self.state.scopes[0]
                 .iter()
@@ -1338,7 +1436,9 @@ impl<'a> Verifier<'a> {
             script.insert_str(0, LISTS);
         }
         // With plain numbers there is nothing to doubt: `divide(7, 0)`.
-        let fixed = params.is_empty() && shown.iter().all(|(_, term)| !term.smt.starts_with('v'));
+        let fixed = params.is_empty() && shown
+                .iter()
+                .all(|(_, term)| !term.smt.trim_start_matches("(size ").starts_with('v'));
         // The solver doesn't know which Float an Int becomes.
         let converts = script.contains("(to_float ") || goal.contains("(to_float ");
         self.claims.push(Claim {
@@ -1346,14 +1446,77 @@ impl<'a> Verifier<'a> {
             goal: goal.clone(),
             code,
             span,
-            clause: contract::text(clause),
+            unknown,
             message,
             help,
             names: shown,
             params,
+            collections: self.collections.clone(),
             loose: !fixed && (self.state.loose || converts) || !texts.is_empty(),
         });
         self.assume(goal);
+    }
+
+    /// An operation that stops the program unless `works`. `says` is what goes
+    /// wrong and what can't be proven: "can overflow", "never overflows".
+    fn can_stop(&mut self, works: &str, code: Code, operation: &Expr, says: [&str; 2], names: Names) {
+        if !self.stops || works == "true" {
+            return;
+        }
+        let text = match contract::text(operation) {
+            text if text.len() <= 60 => format!("`{}`", text),
+            _ => "this".to_string(),
+        };
+        let help = match code {
+            Code::E301 | Code::E306 => "check the values first, or limit them with a `requires` or an `invariant`",
+            Code::E302 => "check the divisor first, or say it isn't zero with a `requires` or an `invariant`",
+            Code::E305 => "a Float that is a NaN isn't equal to itself: `x == x` says that it isn't one",
+            Code::E307 => "check it first: `if k in m { ... }`",
+            _ => "ask `is_int` or `is_float` first, or check that it isn't too big",
+        };
+        let message = match text.as_str() {
+            "this" => format!("This {}", says[0]),
+            _ => format!("{} {}", text, says[0]),
+        };
+        let unknown = format!("Can't prove that {} {}, or find a case where it does", text, says[1]);
+        self.ask(works.to_string(), names, code, operation.span, [message, unknown, help.to_string()]);
+    }
+
+    /// The result of a call or an index, to show it: nothing else says it.
+    fn result(&self, expr: &Expr, value: &Term) -> Names {
+        match &expr.kind {
+            ExprKind::Grouping(inner) => self.result(inner, value),
+            ExprKind::Call { .. } | ExprKind::Index { .. } if value.value().is_none() => {
+                vec![(contract::text(expr), value.clone())]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The variables in some expressions, with their values. If one of them assigns
+    /// something, the values now aren't the ones it used.
+    fn seen(&self, exprs: &[&Expr]) -> Names {
+        let mut assigned = Vec::new();
+        exprs.iter().for_each(|expr| assignments(expr, &mut assigned));
+        let mut found: Names = Vec::new();
+        for name in exprs.iter().flat_map(|expr| contract::names(expr)) {
+            if assigned.is_empty() && !found.iter().any(|(other, _)| other == name) {
+                found.push((name.to_string(), self.lookup(name)));
+            }
+        }
+        found
+    }
+
+    /// `list[index]` or `map[key]` when it has to be there.
+    fn must_have(&mut self, works: &str, place: &Term, operation: &Expr, list: &Expr, index: &Expr) {
+        let mut names = self.seen(&[index]);
+        if let Type::Map(_) = place.ty {
+            names.extend(self.seen(&[list]).into_iter().filter(|(_, term)| term.ty.is_collection()));
+            self.can_stop(works, Code::E307, operation, ["can ask for a missing key", "never asks for a missing key"], names);
+        } else {
+            names.push((format!("len({})", contract::text(list)), len(place)));
+            self.can_stop(works, Code::E306, operation, ["can be out of range", "is never out of range"], names);
+        }
     }
 
     /// A new value of which only the type is known.
@@ -1369,12 +1532,16 @@ impl<'a> Verifier<'a> {
             // True of every value of its type, whatever the path.
             self.declarations.push_str(&format!("(assert {})\n", limits));
         }
+        if ty.is_collection() {
+            self.collections.push((name.clone(), Term::new(name.clone(), ty)));
+        }
         Term::new(name, ty)
     }
 
     /// Give a name to a value, so using it twice doesn't repeat its formula.
     fn named(&mut self, term: Term) -> Term {
-        if !term.smt.starts_with('(') || term.number().is_some() {
+        let written = term.number().is_some() || term.ty == Type::Float && term.value().is_some();
+        if !term.smt.starts_with('(') || written {
             return term;
         }
         self.count += 1;
@@ -1520,13 +1687,45 @@ impl<'a> Verifier<'a> {
                 let right = self.expr(right)?;
                 match op {
                     UnaryOp::Not => Some(Term::new(not(&right.smt), Type::Bool)),
-                    UnaryOp::Negate => Some(self.checked("true".to_string(), negate(&right))),
+                    UnaryOp::Negate => {
+                        let value = self.arithmetic(negate(&right), expr, Vec::new());
+                        Some(self.checked("true".to_string(), value))
+                    }
                 }
             }
             ExprKind::Binary { left, op, right } => {
-                let left = self.expr(left)?;
-                let right = self.expr(right)?;
-                let (works, value) = binary(&left, *op, &right);
+                let (l, r) = (self.expr(left)?, self.expr(right)?);
+                let (works, value) = binary(&l, *op, &r);
+                let divides = matches!(op, BinaryOp::Div | BinaryOp::FloorDiv);
+                let (code, says, mut seen) = match divides {
+                    true => (Code::E302, ["can divide by zero", "never divides by zero"], Vec::new()),
+                    false => (Code::E305, ["can compare a NaN", "never compares a NaN"], self.result(left, &l)),
+                };
+                seen.extend(self.result(right, &r));
+                let operands: [&Expr; 2] = [left, right];
+                seen.extend(self.seen(&operands[usize::from(divides)..]));
+                if value.ty == Type::Float || works.contains("fp.") || value.smt.contains("(fp.") {
+                    self.assume(conversion(&l));
+                    self.assume(conversion(&r));
+                }
+                self.can_stop(&works, code, expr, says, seen);
+                self.assume(works.clone());
+                let value = match divides && r.number().is_some_and(|n| n > 0) {
+                    true => value,
+                    false => {
+                        let results = [self.result(left, &l), self.result(right, &r)].concat();
+                        self.arithmetic(value, expr, results)
+                    }
+                };
+                if self.stops
+                    && value.ty == Type::Float
+                    && let Some(nan) = gives_nan(&l, *op, &r)
+                {
+                    let value = self.named(value);
+                    self.assume(works);
+                    self.assume(format!("(= (fp.isNaN {}) {})", value.smt, nan));
+                    return Some(value);
+                }
                 Some(self.checked(works, value))
             }
             ExprKind::Logical { left, op, right } => {
@@ -1573,6 +1772,13 @@ impl<'a> Verifier<'a> {
                     let (works, inner) = at(&place, index);
                     // The last index can add a key to a map.
                     if i + 1 < path.len() || matches!(place.ty, Type::List(_)) {
+                        // `name[a][b]`, up to this index.
+                        let mut changed = Expr::new(ExprKind::Variable(name.clone()), expr.span);
+                        for index in &indexes[..i] {
+                            changed = indexed(changed, index, expr.span);
+                        }
+                        let operation = indexed(changed.clone(), &indexes[i], expr.span);
+                        self.must_have(&works, &place, &operation, &changed, &indexes[i]);
                         self.assume(works);
                     }
                     place = inner;
@@ -1593,11 +1799,12 @@ impl<'a> Verifier<'a> {
                 Some(list(values, ty))
             }
             ExprKind::Index { list, index } => {
-                let list = self.expr(list)?;
-                let list = self.named(list);
-                let index = self.expr(index)?;
-                let index = self.named(index);
-                let (works, value) = at(&list, &index);
+                let place = self.expr(list)?;
+                let place = self.named(place);
+                let position = self.expr(index)?;
+                let position = self.named(position);
+                let (works, value) = at(&place, &position);
+                self.must_have(&works, &place, expr, list, index);
                 Some(self.checked(works, value))
             }
             ExprKind::Map {
@@ -1626,6 +1833,16 @@ impl<'a> Verifier<'a> {
                 }
                 let (works, value) = about_text(name, &terms);
                 let known = value.value().is_some();
+                if name == "float" {
+                    self.assume(conversion(&terms[0]));
+                }
+                let args: Vec<&Expr> = args.iter().collect();
+                let seen = self.seen(&args);
+                let says = match terms[0].ty {
+                    Type::Float => ["can be too big for an Int", "is never too big for an Int"],
+                    _ => ["can get something that isn't a number", "never gets something that isn't a number"],
+                };
+                self.can_stop(&works, Code::E308, expr, says, seen);
                 let value = self.checked(works, value);
                 if known {
                     return Some(value);
@@ -1713,6 +1930,17 @@ impl<'a> Verifier<'a> {
             }
             ExprKind::Call { name, args } => self.call(name, args, expr.span),
         }
+    }
+
+    /// The result of an operation with numbers, which can overflow.
+    fn arithmetic(&mut self, value: Term, operation: &Expr, mut names: Names) -> Term {
+        if value.ty != Type::Int || value.number().is_some() {
+            return value;
+        }
+        let value = self.named(value);
+        names.extend(self.seen(&[operation]));
+        self.can_stop(&in_range(&value.smt), Code::E301, operation, ["can overflow", "never overflows"], names);
+        value
     }
 
     /// The result of an operation that has passed its runtime checks.
@@ -2019,4 +2247,10 @@ pub fn assignments(expr: &Expr, found: &mut Vec<String>) {
             assignments(body, found);
         }
     }
+}
+
+/// `list[index]`, to talk about it.
+fn indexed(list: Expr, index: &Expr, span: Span) -> Expr {
+    let (list, index) = (Box::new(list), Box::new(index.clone()));
+    Expr::new(ExprKind::Index { list, index }, span)
 }

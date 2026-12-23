@@ -5,6 +5,7 @@
 //!   aura run [--json] FILE     check a file, then run it
 //!   aura run --vm FILE         the same, without machine code
 //!   aura check [--json] FILE   check a file without running it
+//!   aura check --stops FILE    also report where it can stop with an error
 //!   aura fmt [--check] FILE... format files in place, or only report
 
 #![deny(unsafe_code)]
@@ -61,6 +62,7 @@ Usage:
   aura run [--json] FILE     check a file and prove its contracts, then run it
   aura run --vm FILE         the same, in the VM instead of as machine code
   aura check [--json] FILE   the same, without running it
+  aura check --stops FILE    also report where it can stop with an error
   aura fmt FILE...           format files in place
   aura fmt --check FILE...   only report the files that aren't formatted
   aura help                  show this message
@@ -105,11 +107,13 @@ fn cli(args: &[String]) -> ExitCode {
 
     let mut json = false;
     let mut in_vm = false;
+    let mut stops = false;
     let mut file = None;
     for arg in &args[1..] {
         match arg.as_str() {
             "--json" => json = true,
             "--vm" if command == "run" => in_vm = true,
+            "--stops" if command == "check" => stops = true,
             flag if flag.starts_with('-') => {
                 return usage_error(&format!("Unknown flag '{}'", flag));
             }
@@ -127,7 +131,7 @@ fn cli(args: &[String]) -> ExitCode {
 
     let result = compile(&source, &Interpreter::new())
         .map_err(verifier::Failure::Program)
-        .and_then(|items| verifier::verify(&items).map(|()| items))
+        .and_then(|items| verifier::verify(&items, stops).map(|()| items))
         .and_then(|items| {
             if command == "run" {
                 execute(&items, in_vm)?;

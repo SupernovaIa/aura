@@ -575,7 +575,7 @@ fn every_documented_example_gives_its_code() {
                 let example = example.split("```").next().unwrap();
                 // As `aura run` does, but E303 is only for the REPL.
                 let items = crate::compile(example, &Interpreter::new());
-                let found = match items.map(|items| crate::verifier::verify(&items)) {
+                let found = match items.map(|items| crate::verifier::verify(&items, false)) {
                     Ok(Err(crate::verifier::Failure::Program(found))) if code != "E303" => found,
                     Ok(Err(crate::verifier::Failure::Tool(message))) => panic!("{}", message),
                     _ => diagnostics(example),

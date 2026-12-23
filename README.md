@@ -24,6 +24,9 @@ cargo run -- run examples/hello.aura
 # Check a file without running it (add --json for machine-readable errors)
 cargo run -- check examples/hello.aura
 
+# Also find every place where it can stop with an error, such as an overflow
+cargo run -- check --stops examples/hello.aura
+
 # Format files in place (--check only reports)
 cargo run -- fmt examples/*.aura
 
@@ -131,8 +134,8 @@ every type error before running, errors with stable codes and positions
 execution, and contracts (`requires` / `ensures` / `assert`) proven before the
 program runs, a bytecode compiler and VM, lists with `for`, `forall` and
 `exists`, maps, and functions for text, conversions and the standard input.
-Milestone 11, native code, is done for Apple Silicon. Next are x86-64 Linux and dropping
-the runtime checks that are proven.
+Milestone 11, native code, is done for Apple Silicon, and x86-64 Linux is next. With
+milestone 12, `aura check --stops` finds where a program can stop with an error.
 See the [roadmap](docs/roadmap.md) for details. Run the tests with
 `cargo test`.
 

@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 
 /// How much work Z3 may put into one question. It counts steps, not time,
 /// so the same program gets the same answer on any machine.
-const EFFORT: u32 = 10_000_000;
+pub const EFFORT: u32 = 10_000_000;
 /// A safety net in milliseconds, for the few steps Z3 doesn't count.
 const TIMEOUT: u32 = 20_000;
 
@@ -16,6 +16,8 @@ pub struct Question {
     /// SMT-LIB declarations and assertions, without the goal.
     pub script: String,
     pub goal: String,
+    /// How much work it is worth.
+    pub effort: u32,
     /// The terms to evaluate in a counterexample.
     pub values: Vec<String>,
 }
@@ -32,7 +34,7 @@ pub enum Answer {
 pub fn ask(questions: &[Question]) -> Result<Vec<Answer>, String> {
     let simple: Vec<(Question, Vec<String>)> = questions.iter().map(without_texts).collect();
     let first: Vec<&Question> = simple.iter().map(|(question, _)| question).collect();
-    let mut answers = ask_z3(&first)?;
+    let mut answers = ask_together(&first)?;
     let mut again = Vec::new();
     for (i, (question, texts)) in simple.iter().enumerate() {
         // Without knowing what joining does, only a proof means something.
@@ -44,7 +46,7 @@ pub fn ask(questions: &[Question]) -> Result<Vec<Answer>, String> {
         }
     }
     let second: Vec<&Question> = again.iter().map(|&i| &questions[i]).collect();
-    for (i, answer) in again.into_iter().zip(ask_z3(&second)?) {
+    for (i, answer) in again.into_iter().zip(ask_together(&second)?) {
         answers[i] = answer;
     }
     Ok(answers)
@@ -76,7 +78,7 @@ fn without_texts(question: &Question) -> (Question, Vec<String>) {
             values.extend(names);
         }
     }
-    (Question { script: before + &script, goal, values }, texts)
+    (Question { script: before + &script, goal, values, effort: question.effort }, texts)
 }
 
 /// Replace every string and every mention of their type in a formula.
@@ -144,6 +146,29 @@ fn name_texts(values: &mut Vec<String>, texts: &[String]) {
     }
 }
 
+/// Several `z3` at once when there is much to ask. Each question starts from
+/// nothing, so how they are shared out changes no answer.
+fn ask_together(questions: &[&Question]) -> Result<Vec<Answer>, String> {
+    let most = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    let count = (questions.len() / 4).clamp(1, most);
+    if count == 1 {
+        return ask_z3(questions);
+    }
+    // In turns: the hard ones are often next to each other.
+    let shares: Vec<Vec<&Question>> = (0..count)
+        .map(|first| questions.iter().skip(first).step_by(count).copied().collect())
+        .collect();
+    let answers: Result<Vec<_>, String> = std::thread::scope(|scope| {
+        let workers: Vec<_> = shares.iter().map(|share| scope.spawn(|| ask_z3(share))).collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap_or_else(|_| Err("Could not talk to z3".to_string())))
+            .collect()
+    });
+    let mut answers: Vec<_> = answers?.into_iter().map(Vec::into_iter).collect();
+    Ok((0..questions.len()).filter_map(|i| answers[i % count].next()).collect())
+}
+
 fn ask_z3(questions: &[&Question]) -> Result<Vec<Answer>, String> {
     if questions.is_empty() {
         return Ok(Vec::new());
@@ -153,7 +178,7 @@ fn ask_z3(questions: &[&Question]) -> Result<Vec<Answer>, String> {
         // Each one starts from nothing, so answers don't depend on the rest.
         script.push_str(&format!(
             "(reset)\n(echo \"@question\")\n(set-option :rlimit {})\n(set-option :timeout {})\n{}(assert (not {}))\n(check-sat)\n",
-            EFFORT, TIMEOUT, question.script, question.goal
+            question.effort, TIMEOUT, question.script, question.goal
         ));
         if !question.values.is_empty() {
             script.push_str(&format!("(get-value ({}))\n", question.values.join(" ")));
