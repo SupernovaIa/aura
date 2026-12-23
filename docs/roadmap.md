@@ -154,15 +154,24 @@ Maps, designed in D24:
 - [x] Clauses about strings without Z3's theory of strings, which gave up on them
 - [x] Random programs with maps, for the verifier and the VM
 
-## Milestone 10 — Native code
+## Milestone 10 — Library
 
-Stage 2 of D10.
+Designed in D26:
 
-- [ ] Decide Q9 (native backend)
-- [ ] Native backend
+- [ ] `str`, `int`, `float`, `is_int`, `is_float`
+- [ ] `split` and `join`
+- [ ] `input`
+- [ ] All of them in contracts, except `input`
+
+## Milestone 11 — Native code
+
+Stage 2 of D10, designed in D25.
+
+- [x] Decide Q9 (native backend): our own
+- [ ] Native backend for Apple Silicon
+- [ ] Native backend for x86-64 Linux
 - [ ] Overflow, division by zero and index bounds as implicit obligations
       (D12); drop the runtime check when proven
-- [ ] Standard library basics (`input`, type conversions, ...)
 
 ## Known problems
 

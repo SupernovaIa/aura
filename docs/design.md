@@ -963,6 +963,94 @@ programs:
 
 *Left out for now:* removing a key, joining two maps, and `in` for lists.
 
+### D25 — Our own native backend, after the library *(2026-12-23, resolves Q9)*
+
+Stage 2 of D10 will be **our own**: it translates the bytecode straight to
+machine code, one machine register per VM register as far as they go, with no
+optimizer. First for Apple Silicon, then for x86-64 Linux. Anywhere else, the VM
+keeps running programs, and it stays as what the native code is tested against.
+
+We measured it before deciding, with the benchmarks made larger and every
+check in place. "Own" is hand-written code of the kind a direct translation would
+give, so the real one can be somewhat slower:
+
+| | VM | Own | Cranelift | `clang -O2` |
+|---|--:|--:|--:|--:|
+| calls | 1555 ms | 106 ms | 197 ms | 91 ms |
+| loops | 420 ms | 39 ms | 60 ms | 22 ms |
+| primes | 519 ms | 42 ms | 51 ms | 39 ms |
+| floats | 741 ms | 60 ms | 42 ms | 36 ms |
+
+*Why not Cranelift:* it isn't clearly faster than that, it brings 39 packages to a
+project with none, and building Aura would go from 4 seconds to a minute.
+*Why not LLVM:* calling `clang` adds about 40 ms to each program, more than most of
+ours take to run.
+
+*What it costs:* `unsafe` code, whatever the choice. Today a compiler bug can't
+corrupt memory; then it could. The random programs, compared with the VM, are
+the defence.
+
+Dropping the checks that are proven (D12) would save 13% to 33% more. It comes
+after, as a second step.
+
+**The library comes first.** A program that can't read its data or turn a number into
+text is limited by that, not by its speed, and every operation added after
+the native backend has to be written twice.
+
+### D26 — Text, conversions and input *(2026-12-23)*
+
+Eight functions that Aura brings, like `len` and `keys`:
+
+| Function | What it gives |
+|----------|---------------|
+| `str(x)` | any value as text, as `print` writes it |
+| `int(x)` | the `Int` in a String, or a `Float` without its decimals |
+| `float(x)` | the `Float` in a String, or an `Int` as a `Float` |
+| `is_int(s)`, `is_float(s)` | whether `int(s)` or `float(s)` works |
+| `split(s, separator)` | the parts of `s`, as a list |
+| `join(parts, separator)` | the parts in one String |
+| `input()` | the lines of the standard input, as a list |
+
+```
+for line in input() {
+  for word in split(line, " ") {
+    if is_int(word) { print "number " + str(int(word) * 2) }
+  }
+}
+```
+
+**What can fail stops the program, and there is a way to ask first**, as with
+indexes and keys (D23, D24). `int("abc")` is `E308`, and `is_int` asks. With no
+special result for a failure there is nothing to forget to look at, and a contract can
+say it: `requires is_int(s)`.
+
+**A number in a String** is written as in Aura, with an optional `-`: `"42"`, `"-7"`,
+and for `float` also `"2.5"` and `"1e3"`. No spaces and no `+`. A number that
+doesn't fit in an `Int` isn't one for `is_int`.
+
+**Nothing converts on its own.** `"total: " + 3` is still an error, and its help
+says `str`.
+
+**`split` with an empty separator gives the characters**, so a String needs no
+indexes, no length and no loop of its own: `split(s, "")` is a list, and lists
+have all that. A character is a Unicode code point. Whatever the separator,
+`join(split(s, x), x)` is `s`.
+
+**`input()` gives all the lines at once**, without their line breaks. Calling it again
+gives the same list, so it is a value like any other: the verifier needs no
+notion of time, and a program with the same input does the same. The price is
+that a program can't have a conversation; that isn't what agents write. In the
+REPL, where the standard input is what you type, it is an error (`E309`).
+
+**In contracts** they can all be used, except `input`. To the solver they are functions
+of which it only knows what we tell it: that `int(str(n))` is `n`, that joining
+undoes splitting, that `split` gives at least one part, and their result when
+the arguments are written in the program. So it can prove what follows from
+that, and a counterexample may be impossible; the error says so.
+
+*Left out for now:* ordering Strings, upper and lower case, removing spaces, part of a
+String or a list, files and the arguments of the command.
+
 ## Values (current)
 
 | Type    | Notes                                   |
@@ -991,15 +1079,16 @@ programs:
   result is the last expression plus early `return`, top level only, not
   values (for now), immutable parameters, no outside variables, positional
   calls.
-- **Q5 — Error handling:** exceptions vs a `Result`-like value vs panics.
+- **Q5 — Error handling:** exceptions vs a `Result`-like value vs panics. So far,
+  what can fail stops the program and there is a way to ask first (D23, D24,
+  D26). Open until something can't be asked before, such as writing a file.
 - ~~**Q6 — Collections**~~ → resolved by **D23** (lists) and **D24** (maps).
   Function values and lambdas (D16) stay out until something needs them.
 - **Q7 — Naming conventions:** `snake_case` vs `camelCase`; keyword list.
 - ~~**Q8 — Equality & ordering**~~ → resolved by **D17** and **D23**:
   structural, between values of one type or two numbers. Lists and maps have
   no order.
-- **Q9 — Native backend:** Cranelift, LLVM or our own, and when it pays off
-  over the VM (D10).
+- ~~**Q9 — Native backend**~~ → resolved by **D25**: our own, after the library.
 - ~~**Q10 — Memory model**~~ → resolved by **D23**: values that are never
   shared, with reference counting underneath.
 - ~~**Q11 — Contract syntax**~~ → resolved by **D19**: `requires` /
@@ -1012,5 +1101,6 @@ Design decisions gate implementation. Milestones 2 (control flow, D15),
 3 (functions, D16), 4 (the type checker, D17), 5 (the agent toolkit, D18),
 6 (contracts at runtime, D19) and 7 (the verifier, D20) are done. Milestone 8
 (the bytecode VM, D22) is done too. Milestone 9 brings
-collections: lists (D23) and maps (D24).
+collections: lists (D23) and maps (D24). Milestone 10 is the library (D26), and
+native code (D25) is milestone 11.
 See [roadmap.md](roadmap.md).
