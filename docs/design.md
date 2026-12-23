@@ -1207,6 +1207,64 @@ runs them too.
 
 On Apple Silicon nothing changed: programs run as many instructions as before.
 
+### D30 — What the first programs missed *(2026-12-24)*
+
+Three agents that had never seen Aura wrote nine programs with only its skill. All nine
+worked. This is the first part of what they had to work around: `%`, ordering strings,
+sorting, removing and slices, and two mistakes in the tools. Records and named
+conditions, which they missed more, come later and each with its own design.
+
+**`%` is the remainder of `//`.** `a == a // b * b + a % b` always holds, so the result has the
+sign of `b`: `-7 % 3` is `2`. Only between two `Int`s. It stops the program when `b` is zero
+and it never overflows.
+
+*Why not with Floats:* no program needed it, and rounding breaks the equality above.
+
+**Strings have an order**, character by character by their Unicode number: `"B" < "a"`,
+and `"a" < "ab"`. It is the order that sorting bytes gives, it depends on no language or country,
+and it is the same on every machine. It isn't how a dictionary sorts `"Ñ"`.
+
+**`sort(xs)`** gives a new list, from smallest to largest. It takes a list of `Int`, `Float` or
+`String`; a NaN stops the program, as comparing it does. A clause can use it. What the
+verifier knows about the result: it is in order, and it has the items of `xs`, each one
+as many times. Sorting by something else (the amount of an expense) waits for
+records: today what is sorted is a number or a text, with nothing attached.
+
+**`remove(m, k)`** gives the map without that key, and **`remove(xs, i)`** the list without the
+item at that position. As when reading, a key or a position that isn't there stops the
+program (`E307`, `E306`): `if k in m { m = remove(m, k) }`. The other keys keep their order.
+
+*Why a function and not a statement:* a change is always `x = ...`, as with `xs = xs + [v]`. When
+the value has no other owner it changes where it is, without a copy.
+
+**`xs[a..b]`** gives the items from position `a` up to `b`, which is left out, as in `for i in a..b`.
+Both ends are written always: `xs[1..len(xs)]`. It stops the program (`E306`) unless
+`0 <= a <= b <= len(xs)`. In Python a slice that goes too far gives fewer items and nobody finds
+out; here that would be the only access that hides a mistake. Only for lists: a string has no
+positions (`split(s, "")` gives its characters). It can't be assigned.
+
+**A long condition breaks at `and` and `or`.** A line can end in an operator, or start with
+`and` or `or`; inside brackets it can break before any operator. `aura fmt` writes
+
+```
+  ensures len(result) == len(xs)
+    and forall i in 0..len(xs):
+      result[i] == xs[len(xs) - 1 - i]
+```
+
+Until now it could only break inside the arguments of a call, and the only call was often `len`.
+
+**In the solver.** `%`, slices and removing are written out exactly. `sort` is a
+function of which only the facts above are known, with the position each item comes from
+and goes to, so that "it has the same items" needs no search. The order of strings is a
+number for each one: that is enough for all that clauses ask, and avoids Z3's theory of
+strings (D24). The numbers also say which made-up strings to show in a counterexample.
+
+**Two mistakes, fixed.** The verifier didn't know that every part of `split(s, "")` is a
+character and that there is at least one unless `s` is empty: it gave counterexamples that can't
+happen. And when `--stops` can't decide whether a number overflows, the advice now says first
+that it may be real.
+
 ## Values (current)
 
 | Type    | Notes                                   |
@@ -1242,8 +1300,8 @@ On Apple Silicon nothing changed: programs run as many instructions as before.
   Function values and lambdas (D16) stay out until something needs them.
 - **Q7 — Naming conventions:** `snake_case` vs `camelCase`; keyword list.
 - ~~**Q8 — Equality & ordering**~~ → resolved by **D17** and **D23**:
-  structural, between values of one type or two numbers. Lists and maps have
-  no order.
+  structural, between values of one type or two numbers. Strings have an order
+  since **D30**; lists and maps don't.
 - ~~**Q9 — Native backend**~~ → resolved by **D25**: our own, after the library.
 - ~~**Q10 — Memory model**~~ → resolved by **D23**: values that are never
   shared, with reference counting underneath.
@@ -1259,5 +1317,6 @@ Design decisions gate implementation. Milestones 2 (control flow, D15),
 (the bytecode VM, D22) is done too. Milestone 9 brings
 collections: lists (D23) and maps (D24). Milestone 10 is the library (D26), and
 native code (D25, D27) is milestone 11. Milestone 12 is finding where a program can stop
-(D28). The second half of milestone 11, x86-64, is designed in D29.
+(D28). The second half of milestone 11, x86-64, is designed in D29. Milestone 13, what the
+first programs written by agents missed, starts with D30.
 See [roadmap.md](roadmap.md).
