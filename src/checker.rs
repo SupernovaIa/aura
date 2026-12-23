@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::ast::{BinaryOp, Expr, ExprKind, Function, LogicalOp, Type, UnaryOp};
+use crate::ast::{BinaryOp, Expr, ExprKind, Function, Header, LogicalOp, Type, UnaryOp};
 use crate::contract;
 use crate::diagnostic::{Code, Diagnostic, Span};
 
@@ -20,6 +20,7 @@ enum Ty {
     Bool,
     String,
     Nil,
+    List(&'static Type),
     /// `return`, `break` and `continue`: nothing comes out of them, so they
     /// fit wherever a value is expected (D17).
     Never,
@@ -36,13 +37,28 @@ impl From<Type> for Ty {
             Type::Bool => Ty::Bool,
             Type::String => Ty::String,
             Type::Nil => Ty::Nil,
+            Type::List(item) => Ty::List(item),
         }
     }
 }
 
 impl Ty {
-    fn name(self) -> &'static str {
+    /// The type as a program writes it, if it can.
+    fn written(self) -> Option<Type> {
         match self {
+            Ty::Int => Some(Type::Int),
+            Ty::Float => Some(Type::Float),
+            Ty::Bool => Some(Type::Bool),
+            Ty::String => Some(Type::String),
+            Ty::Nil => Some(Type::Nil),
+            Ty::List(item) => Some(Type::List(item)),
+            Ty::Never | Ty::Unknown => None,
+        }
+    }
+
+    fn name(self) -> String {
+        let name = match self {
+            Ty::List(item) => return Type::List(item).name(),
             Ty::Int => "Int",
             Ty::Float => "Float",
             Ty::Bool => "Bool",
@@ -50,13 +66,17 @@ impl Ty {
             Ty::Nil => "Nil",
             Ty::Never => "Never",
             Ty::Unknown => "Unknown",
-        }
+        };
+        name.to_string()
     }
 
     /// The name with an article, for messages: "an Int", "a String".
     fn a(self) -> String {
-        let article = if self == Ty::Int { "an" } else { "a" };
-        format!("{} {}", article, self.name())
+        match self {
+            Ty::Int => "an Int".to_string(),
+            Ty::List(_) => format!("a list {}", self.name()),
+            _ => format!("a {}", self.name()),
+        }
     }
 
     /// Whether a mismatch involving this type should stay silent.
@@ -79,6 +99,8 @@ enum Kind {
     Let,
     Var,
     Param,
+    /// A name that a `for` or a quantifier gives values to.
+    Each,
 }
 
 #[derive(Clone, Copy)]
@@ -116,6 +138,7 @@ pub fn check(
             .collect(),
         current: None,
         in_contract: false,
+        in_clause: false,
         errors: Vec::new(),
     };
     checker.program(items);
@@ -135,6 +158,8 @@ struct Checker {
     /// Whether a function's contract is being checked, for the hint about
     /// which names it sees.
     in_contract: bool,
+    /// Whether a clause is being checked, where `forall` can be used.
+    in_clause: bool,
     errors: Vec<Diagnostic>,
 }
 
@@ -143,7 +168,13 @@ impl Checker {
         // Functions first, so they can be called before their declaration.
         for item in items {
             if let ExprKind::Function(function) = &item.kind {
-                if self.functions.contains_key(&function.name) {
+                if function.name == "len" {
+                    self.error(Diagnostic::new(
+                        Code::E213,
+                        function.name_span,
+                        "'len' is a function that Aura already has",
+                    ));
+                } else if self.functions.contains_key(&function.name) {
                     self.error(Diagnostic::new(
                         Code::E213,
                         function.name_span,
@@ -186,7 +217,7 @@ impl Checker {
         self.contract(function);
 
         let expected = Ty::from(function.return_type);
-        let body = self.expr(&function.body, expected != Ty::Nil);
+        let body = self.typed(&function.body, expected != Ty::Nil, Some(function.return_type));
         if !body.fits(expected) {
             let error = Self::wrong_result(function, body, function.body.value_span());
             self.error(error);
@@ -237,7 +268,9 @@ impl Checker {
     fn clause(&mut self, clause: &Expr, what: &str) {
         let violations = contract::violations(clause);
         if violations.is_empty() {
+            self.in_clause = true;
             let ty = self.expr(clause, true);
+            self.in_clause = false;
             self.expect_bool(ty, clause.span, what);
         } else {
             self.errors.extend(violations);
@@ -273,6 +306,12 @@ impl Checker {
     /// The type of an expression. `used` says whether its value is needed,
     /// which matters for an `if` without `else` (D15).
     fn expr(&mut self, expr: &Expr, used: bool) -> Ty {
+        self.typed(expr, used, None)
+    }
+
+    /// `expr`, when the place it goes in already has a type. Only an empty
+    /// list needs to know: everything else has a type of its own.
+    fn typed(&mut self, expr: &Expr, used: bool, wanted: Option<Type>) -> Ty {
         let span = expr.span;
         match &expr.kind {
             ExprKind::Int(_) => Ty::Int,
@@ -297,7 +336,7 @@ impl Checker {
                     Ty::Unknown
                 }
             },
-            ExprKind::Grouping(inner) => self.expr(inner, used),
+            ExprKind::Grouping(inner) => self.typed(inner, used, wanted),
             ExprKind::Unary { op, right } => {
                 let right_ty = self.expr(right, true);
                 if right_ty.is_open() {
@@ -320,8 +359,14 @@ impl Checker {
                 }
             }
             ExprKind::Binary { left, op, right } => {
-                let left = self.expr(left, true);
-                let right = self.expr(right, true);
+                // `[] + xs`, `xs == []`: each side can tell the other's type.
+                let (left, right) = if is_bare(left) && !is_bare(right) {
+                    let right = self.typed(right, true, wanted);
+                    (self.typed(left, true, right.written()), right)
+                } else {
+                    let left = self.typed(left, true, wanted);
+                    (left, self.typed(right, true, left.written()))
+                };
                 self.binary(left, *op, right, span)
             }
             ExprKind::Logical { left, op, right } => {
@@ -346,13 +391,30 @@ impl Checker {
             ExprKind::Declare {
                 name,
                 mutable,
+                annotation,
                 value,
             } => {
-                let ty = match self.expr(value, true) {
+                let mut ty = match self.typed(value, true, *annotation) {
                     // The rest of the block never runs; don't pin a type.
                     Ty::Never => Ty::Unknown,
                     ty => ty,
                 };
+                if let Some(annotation) = annotation {
+                    let annotation = Ty::from(*annotation);
+                    if !ty.fits(annotation) {
+                        self.error(Diagnostic::new(
+                            Code::E209,
+                            value.value_span(),
+                            format!(
+                                "'{}' is declared as {}, but this is {}",
+                                name,
+                                annotation.a(),
+                                ty.a()
+                            ),
+                        ));
+                    }
+                    ty = annotation;
+                }
                 let scope = self.scopes.last_mut().expect("there is always a scope");
                 if scope.contains_key(name) {
                     self.error(Diagnostic::new(
@@ -367,28 +429,10 @@ impl Checker {
                 Ty::Nil
             }
             ExprKind::Assign { name, value } => {
-                let value_ty = self.expr(value, true);
-                let error = match self.lookup(name) {
-                    None => Some(self.undefined(name, span)),
-                    Some(Binding { kind: Kind::Let, .. }) => Some(
-                        Diagnostic::new(
-                            Code::E207,
-                            span,
-                            format!("Cannot assign to '{}': it was declared with `let`", name),
-                        )
-                        .with_help("declare it with `var` to make it mutable"),
-                    ),
-                    Some(Binding {
-                        kind: Kind::Param, ..
-                    }) => Some(
-                        Diagnostic::new(
-                            Code::E208,
-                            span,
-                            format!("Cannot assign to '{}': parameters are immutable", name),
-                        )
-                        .with_help(format!("copy it into a `var` first: `var copy = {}`", name)),
-                    ),
-                    Some(Binding { ty, .. }) if !value_ty.fits(ty) => Some(Diagnostic::new(
+                let variable = self.lookup(name);
+                let value_ty = self.typed(value, true, variable.and_then(|v| v.ty.written()));
+                let error = match variable {
+                    Some(Binding { ty, kind: Kind::Var }) if !value_ty.fits(ty) => Some(Diagnostic::new(
                         Code::E209,
                         value.span,
                         format!(
@@ -398,16 +442,71 @@ impl Checker {
                             ty.a()
                         ),
                     )),
-                    Some(_) => None,
+                    variable => self.immutable(name, variable, span),
                 };
                 if let Some(error) = error {
                     self.error(error);
                 }
                 Ty::Nil
             }
+            ExprKind::AssignItem {
+                name,
+                indexes,
+                value,
+            } => self.assign_item(name, indexes, value, span),
+            ExprKind::List { items, item } => {
+                let ty = self.list(items, wanted, span);
+                if let Ty::List(ty) = ty {
+                    let _ = item.set(*ty);
+                }
+                ty
+            }
+            ExprKind::Index { list, index } => {
+                let list_ty = self.expr(list, true);
+                self.expect_int(index, "An index");
+                self.item_of(list_ty, list.span, "Only a list can be indexed")
+            }
+            ExprKind::Quantifier { all, header, body } => {
+                if !self.in_clause {
+                    let keyword = if *all { "forall" } else { "exists" };
+                    self.error(
+                        Diagnostic::new(
+                            Code::E409,
+                            span,
+                            format!("`{}` only works in a contract, an invariant or an `assert`", keyword),
+                        )
+                        .with_help("use a `for` loop"),
+                    );
+                }
+                self.header(header, span);
+                let ty = self.expr(body, true);
+                self.expect_bool(ty, body.span, "What a `forall` or `exists` says");
+                self.scopes.pop();
+                Ty::Bool
+            }
+            ExprKind::For {
+                header,
+                invariants,
+                body,
+            } => {
+                self.header(header, span);
+                // An invariant is about the position, not about one item.
+                let item = header
+                    .item_name()
+                    .and_then(|name| self.scopes.last_mut()?.remove_entry(name));
+                for invariant in invariants {
+                    self.clause(invariant, "A loop invariant");
+                }
+                if let (Some((name, binding)), Some(scope)) = (item, self.scopes.last_mut()) {
+                    scope.insert(name, binding);
+                }
+                self.expr(body, false);
+                self.scopes.pop();
+                Ty::Nil
+            }
             ExprKind::Block(items) => {
                 self.scopes.push(HashMap::new());
-                let ty = self.block(items, used);
+                let ty = self.block(items, used, wanted);
                 self.scopes.pop();
                 ty
             }
@@ -420,8 +519,14 @@ impl Checker {
                 self.expect_bool(condition_ty, condition.span, "An `if` condition");
                 match else_branch {
                     Some(else_branch) => {
-                        let then_ty = self.expr(then_branch, used);
-                        let else_ty = self.expr(else_branch, used);
+                        // An empty list in one takes its type from the other.
+                        let (then_ty, else_ty) = if is_bare(then_branch) {
+                            let ty = self.typed(else_branch, used, wanted);
+                            (self.typed(then_branch, used, wanted.or(ty.written())), ty)
+                        } else {
+                            let ty = self.typed(then_branch, used, wanted);
+                            (ty, self.typed(else_branch, used, wanted.or(ty.written())))
+                        };
                         self.join(then_ty, else_ty, else_branch.value_span())
                     }
                     None => {
@@ -459,7 +564,10 @@ impl Checker {
             ExprKind::Function(_) => Ty::Nil,
             ExprKind::Return(value) => {
                 let found = match value {
-                    Some(value) => self.expr(value, true),
+                    Some(value) => {
+                        let wanted = self.current.as_ref().map(|function| function.return_type);
+                        self.typed(value, true, wanted)
+                    }
                     None => Ty::Nil,
                 };
                 if let Some(function) = self.current.clone() {
@@ -488,19 +596,30 @@ impl Checker {
 
     /// A block's type is its last item's, or `Never` if some item always
     /// jumps away, since then the block never finishes normally.
-    fn block(&mut self, items: &[Expr], used: bool) -> Ty {
+    fn block(&mut self, items: &[Expr], used: bool, wanted: Option<Type>) -> Ty {
         let mut ty = Ty::Nil;
         let mut jumps = false;
         for (i, item) in items.iter().enumerate() {
             let is_last = i + 1 == items.len();
-            ty = self.expr(item, used && is_last);
+            ty = self.typed(item, used && is_last, if is_last { wanted } else { None });
             jumps |= ty == Ty::Never;
         }
         if jumps { Ty::Never } else { ty }
     }
 
     fn call(&mut self, name: &str, args: &[Expr], span: Span) -> Ty {
-        let arg_types: Vec<Ty> = args.iter().map(|arg| self.expr(arg, true)).collect();
+        if name == "len" {
+            return self.len(args, span);
+        }
+        let params = self.functions.get(name).map(Rc::clone);
+        let arg_types: Vec<Ty> = args
+            .iter()
+            .enumerate()
+            .map(|(i, arg)| {
+                let param = params.as_ref().and_then(|function| function.params.get(i));
+                self.typed(arg, true, param.map(|param| param.ty))
+            })
+            .collect();
         let function = match self.functions.get(name) {
             Some(function) => Rc::clone(function),
             None => {
@@ -544,6 +663,169 @@ impl Checker {
         function.return_type.into()
     }
 
+    /// `len(list)`, the only function Aura brings (D23).
+    fn len(&mut self, args: &[Expr], span: Span) -> Ty {
+        let types: Vec<Ty> = args.iter().map(|arg| self.expr(arg, true)).collect();
+        match types.as_slice() {
+            [ty] => {
+                self.item_of(*ty, args[0].span, "`len` takes a list");
+            }
+            _ => self.error(Diagnostic::new(
+                Code::E214,
+                span,
+                format!("'len' takes 1 argument, got {}", args.len()),
+            )),
+        }
+        Ty::Int
+    }
+
+    /// The type of a list's items, or an error if it isn't a list.
+    fn item_of(&mut self, ty: Ty, span: Span, what: &str) -> Ty {
+        match ty {
+            Ty::List(item) => (*item).into(),
+            ty if ty.is_open() => ty,
+            ty => {
+                self.error(Diagnostic::new(
+                    Code::E218,
+                    span,
+                    format!("{}, and this is {}", what, ty.a()),
+                ));
+                Ty::Unknown
+            }
+        }
+    }
+
+    fn expect_int(&mut self, expr: &Expr, what: &str) {
+        let ty = self.expr(expr, true);
+        if !ty.fits(Ty::Int) {
+            self.error(Diagnostic::new(
+                Code::E219,
+                expr.span,
+                format!("{} must be an Int, found {}", what, ty.a()),
+            ));
+        }
+    }
+
+    /// `[a, b, c]`: every item has the type of the first one, or the one the
+    /// place wants.
+    fn list(&mut self, items: &[Expr], wanted: Option<Type>, span: Span) -> Ty {
+        let mut item_ty = match wanted {
+            Some(Type::List(item)) => Some(*item),
+            _ => None,
+        };
+        if items.is_empty() && item_ty.is_none() {
+            self.error(
+                Diagnostic::new(Code::E217, span, "The type of this empty list isn't known")
+                    .with_help("write it where the list is declared: `var xs: [Int] = []`"),
+            );
+            return Ty::Unknown;
+        }
+        let mut open = false;
+        for item in items {
+            let found = self.typed(item, true, item_ty);
+            let Some(ty) = found.written() else {
+                open = true;
+                continue;
+            };
+            if ty == Type::Nil {
+                self.error(Diagnostic::new(
+                    Code::E220,
+                    item.span,
+                    "A list can't hold `nil`",
+                ));
+                open = true;
+            } else if ty != *item_ty.get_or_insert(ty) {
+                let expected = Ty::from(item_ty.unwrap_or(ty));
+                self.error(Diagnostic::new(
+                    Code::E220,
+                    item.value_span(),
+                    format!("This list holds {} items, and this is {}", expected.name(), found.a()),
+                ));
+            }
+        }
+        match item_ty {
+            Some(ty) if !open => Type::list(ty).into(),
+            _ => Ty::Unknown,
+        }
+    }
+
+    /// What a `for` or a quantifier goes through. Opens a scope with its
+    /// names, which the caller closes.
+    fn header(&mut self, header: &Header, span: Span) {
+        let item = match &header.end {
+            Some(end) => {
+                self.expect_int(&header.over, "The start of a range");
+                self.expect_int(end, "The end of a range");
+                Ty::Unknown
+            }
+            None => {
+                let list = self.expr(&header.over, true);
+                let help = "to count, use a range: `for i in 0..n`";
+                let errors = self.errors.len();
+                let item = self.item_of(list, header.over.span, "It can only go through a list or a range");
+                if let Some(error) = self.errors.get_mut(errors) {
+                    error.help = Some(help.to_string());
+                }
+                match item {
+                    Ty::Never => Ty::Unknown,
+                    item => item,
+                }
+            }
+        };
+        if header.second.as_ref() == Some(&header.first) {
+            self.error(Diagnostic::new(
+                Code::E206,
+                span,
+                format!("'{}' is used for both the position and the item", header.first),
+            ));
+        }
+        let mut scope = HashMap::new();
+        for (name, ty) in [(header.item_name(), item), (header.index_name(), Ty::Int)] {
+            if let Some(name) = name {
+                scope.insert(name.to_string(), Binding { ty, kind: Kind::Each });
+            }
+        }
+        self.scopes.push(scope);
+    }
+
+    fn assign_item(&mut self, name: &str, indexes: &[Expr], value: &Expr, span: Span) -> Ty {
+        let variable = self.lookup(name);
+        let mut ty = variable.map_or(Ty::Unknown, |variable| variable.ty);
+        for index in indexes {
+            self.expect_int(index, "An index");
+            ty = self.item_of(ty, span, "Only a list can be indexed");
+        }
+        let found = self.typed(value, true, ty.written());
+        if let Some(error) = self.immutable(name, variable, span) {
+            self.error(error);
+        } else if !found.fits(ty) {
+            self.error(Diagnostic::new(
+                Code::E209,
+                value.value_span(),
+                format!("Cannot put {} in '{}' here: the item is {}", found.a(), name, ty.a()),
+            ));
+        }
+        Ty::Nil
+    }
+
+    /// Why a name can't be assigned, unless it is a `var`.
+    fn immutable(&self, name: &str, variable: Option<Binding>, span: Span) -> Option<Diagnostic> {
+        let copy = format!("copy it into a `var` first: `var copy = {}`", name);
+        let (code, why, help) = match variable.map(|variable| variable.kind) {
+            None => return Some(self.undefined(name, span)),
+            Some(Kind::Var) => return None,
+            Some(Kind::Let) => (
+                Code::E207,
+                "it was declared with `let`",
+                "declare it with `var` to make it mutable".to_string(),
+            ),
+            Some(Kind::Param) => (Code::E208, "parameters are immutable", copy),
+            Some(Kind::Each) => (Code::E221, "the loop gives it its value", copy),
+        };
+        let message = format!("Cannot assign to '{}': {}", name, why);
+        Some(Diagnostic::new(code, span, message).with_help(help))
+    }
+
     /// The type of an `if` with both branches: they must agree (D17).
     fn join(&mut self, a: Ty, b: Ty, else_span: Span) -> Ty {
         match (a, b) {
@@ -582,6 +864,7 @@ impl Checker {
         };
         match op {
             Add if left == Ty::String && right == Ty::String => Ty::String,
+            Add if matches!(left, Ty::List(_)) && left == right => left,
             Add | Sub | Mul | FloorDiv if numbers => promoted,
             Div if numbers => Ty::Float,
             Add | Sub | Mul | Div | FloorDiv => {
@@ -592,11 +875,17 @@ impl Checker {
                     Div => "divide",
                     _ => "floor-divide",
                 };
-                self.error(Diagnostic::new(
+                let mut error = Diagnostic::new(
                     Code::E203,
                     span,
                     format!("Cannot {} {} and {}", verb, left.name(), right.name()),
-                ));
+                );
+                if let (Add, Ty::List(item)) = (op, left)
+                    && right == Ty::from(*item)
+                {
+                    error = error.with_help("to add one item, put it in a list: `xs + [item]`");
+                }
+                self.error(error);
                 Ty::Unknown
             }
             Equal | NotEqual if left == right || numbers => Ty::Bool,
@@ -663,5 +952,16 @@ impl Checker {
 
     fn error(&mut self, diagnostic: Diagnostic) {
         self.errors.push(diagnostic);
+    }
+}
+
+/// Whether an expression is an empty list, or a list of them: nothing in it
+/// tells its type.
+fn is_bare(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Grouping(inner) => is_bare(inner),
+        ExprKind::List { items, .. } => items.iter().all(is_bare),
+        ExprKind::Block(items) => items.last().is_some_and(is_bare),
+        _ => false,
     }
 }

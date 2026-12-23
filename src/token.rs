@@ -21,6 +21,10 @@ pub enum Token {
     If,
     Else,
     While,
+    For,
+    In,
+    Forall,
+    Exists,
     Invariant,
     Break,
     Continue,
@@ -48,12 +52,15 @@ pub enum Token {
     Arrow, // ->
     Colon, // :
     Comma, // ,
+    DotDot, // ..
 
     // Grouping
     LParen,
     RParen,
     LBrace,
     RBrace,
+    LBracket,
+    RBracket,
 
     // Structural
     Newline,
@@ -96,6 +103,10 @@ impl Token {
             Token::If => "if",
             Token::Else => "else",
             Token::While => "while",
+            Token::For => "for",
+            Token::In => "in",
+            Token::Forall => "forall",
+            Token::Exists => "exists",
             Token::Invariant => "invariant",
             Token::Break => "break",
             Token::Continue => "continue",
@@ -125,6 +136,9 @@ impl Token {
             Token::RParen => ")",
             Token::LBrace => "{",
             Token::RBrace => "}",
+            Token::LBracket => "[",
+            Token::RBracket => "]",
+            Token::DotDot => "..",
         };
         format!("`{}`", symbol)
     }

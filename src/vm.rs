@@ -2,15 +2,16 @@
 //!
 //! It only gets programs that have been checked and verified, so it doesn't
 //! look at types or contracts. What it still checks is what nobody has
-//! proven: overflow, division by zero, ordering a NaN and too many nested
-//! calls. Its errors are the same as the tree-walker's.
+//! proven: overflow, division by zero, ordering a NaN, indexes out of range
+//! and too many nested calls. Its errors are the same as the tree-walker's.
 
 use std::io::{self, Write};
 use std::rc::Rc;
 
+use crate::ast::Type;
 use crate::bytecode::{Instr, Program};
 use crate::diagnostic::{Code, Diagnostic};
-use crate::interpreter::{MAX_CALL_DEPTH, Value, too_many_calls};
+use crate::interpreter::{MAX_CALL_DEPTH, Value, out_of_range, too_many_calls};
 
 /// Why a program stopped before its end.
 pub enum Stop {
@@ -25,12 +26,108 @@ impl From<io::Error> for Stop {
     }
 }
 
+/// What an object register holds. Cloning one shares it.
+#[derive(Clone, Default)]
+enum Object {
+    #[default]
+    Empty,
+    Text(Rc<str>),
+    /// A list of Int, Float or Bool.
+    Numbers(Rc<Vec<u64>>),
+    /// A list of anything else.
+    Objects(Rc<Vec<Object>>),
+}
+
+impl Object {
+    fn text(&self) -> &Rc<str> {
+        match self {
+            Object::Text(text) => text,
+            _ => unreachable!("the compiler knows this is a string"),
+        }
+    }
+
+    fn numbers(&self) -> &Vec<u64> {
+        match self {
+            Object::Numbers(items) => items,
+            _ => unreachable!("the compiler knows this is a list of numbers"),
+        }
+    }
+
+    fn objects(&self) -> &Vec<Object> {
+        match self {
+            Object::Objects(items) => items,
+            _ => unreachable!("the compiler knows this is a list of objects"),
+        }
+    }
+
+    /// The items, to change them: a copy of its own if they are shared.
+    fn numbers_mut(&mut self) -> &mut Vec<u64> {
+        match self {
+            Object::Numbers(items) => Rc::make_mut(items),
+            _ => unreachable!("the compiler knows this is a list of numbers"),
+        }
+    }
+
+    fn objects_mut(&mut self) -> &mut Vec<Object> {
+        match self {
+            Object::Objects(items) => Rc::make_mut(items),
+            _ => unreachable!("the compiler knows this is a list of objects"),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Object::Numbers(items) => items.len(),
+            _ => self.objects().len(),
+        }
+    }
+
+    fn equals(&self, other: &Object, floats: bool) -> bool {
+        match self {
+            Object::Numbers(items) if floats => {
+                let other = other.numbers();
+                items.len() == other.len()
+                    && items
+                        .iter()
+                        .zip(other)
+                        .all(|(a, b)| f64::from_bits(*a) == f64::from_bits(*b))
+            }
+            Object::Numbers(items) => **items == *other.numbers(),
+            Object::Objects(items) => {
+                let other = other.objects();
+                items.len() == other.len()
+                    && items.iter().zip(other).all(|(a, b)| a.equals(b, floats))
+            }
+            _ => self.text() == other.text(),
+        }
+    }
+
+    /// The same value as the tree-walker has it, to print it.
+    fn value(&self, ty: Type) -> Value {
+        let Type::List(item) = ty else {
+            return Value::Str(self.text().to_string());
+        };
+        let items = match self {
+            Object::Numbers(items) => items
+                .iter()
+                .map(|&n| match item {
+                    Type::Float => Value::Float(f64::from_bits(n)),
+                    Type::Bool => Value::Bool(n != 0),
+                    _ => Value::Int(n as i64),
+                })
+                .collect(),
+            _ => self.objects().iter().map(|object| object.value(*item)).collect(),
+        };
+        Value::List(*item, Rc::new(items))
+    }
+}
+
 /// A call waiting for the one it made.
 struct Caller {
     routine: usize,
     pc: usize,
     numbers: usize,
-    texts: usize,
+    objects: usize,
 }
 
 /// Run a program, writing what it prints to `out`.
@@ -42,16 +139,15 @@ pub fn run(program: &Program, out: &mut dyn Write) -> Result<(), Stop> {
 }
 
 fn execute(program: &Program, out: &mut dyn Write) -> Result<(), Stop> {
-    let empty: Rc<str> = Rc::from("");
     // The registers of every call in progress, one after another.
     let mut all_numbers: Vec<u64> = vec![0; 1024];
-    let mut all_texts: Vec<Rc<str>> = Vec::new();
+    let mut all_objects: Vec<Object> = Vec::new();
     let mut callers: Vec<Caller> = Vec::new();
 
     let mut routine = program.routines.len() - 1;
     let mut pc = 0;
     // Where the registers of the current call start.
-    let (mut numbers, mut texts) = (0, 0);
+    let (mut numbers, mut objects) = (0, 0);
 
     // One turn of this loop per call and per return.
     loop {
@@ -61,12 +157,12 @@ fn execute(program: &Program, out: &mut dyn Write) -> Result<(), Stop> {
         if all_numbers.len() < end {
             all_numbers.resize(end * 2, 0);
         }
-        let end_texts = texts + current.texts as usize;
-        if all_texts.len() < end_texts {
-            all_texts.resize(end_texts * 2, Rc::clone(&empty));
+        let end_objects = objects + current.objects as usize;
+        if all_objects.len() < end_objects {
+            all_objects.resize(end_objects * 2, Object::Empty);
         }
         let n = &mut all_numbers[numbers..end];
-        let t = &mut all_texts[texts..end_texts];
+        let t = &mut all_objects[objects..end_objects];
 
         macro_rules! fail {
             ($code:expr, $message:expr) => {
@@ -86,6 +182,18 @@ fn execute(program: &Program, out: &mut dyn Write) -> Result<(), Stop> {
             ($reg:expr) => {
                 f64::from_bits(n[$reg as usize])
             };
+        }
+        /// The position an index asks for, if the list has it.
+        macro_rules! position {
+            ($list:expr, $index:expr) => {{
+                let (i, len) = (int!($index), t[$list as usize].len());
+                if (i as u64) < len as u64 {
+                    i as usize
+                } else {
+                    let span = current.spans[pc - 1];
+                    return Err(Stop::Error(out_of_range(i, len, span)));
+                }
+            }};
         }
         macro_rules! set_int {
             ($reg:expr, $result:expr) => {
@@ -118,9 +226,11 @@ fn execute(program: &Program, out: &mut dyn Write) -> Result<(), Stop> {
             match instr {
                 Instr::Int(d, k) => n[d as usize] = k as u64,
                 Instr::Float(d, k) => n[d as usize] = k.to_bits(),
-                Instr::Text(d, k) => t[d as usize] = Rc::clone(&program.constants[k as usize]),
+                Instr::Text(d, k) => {
+                    t[d as usize] = Object::Text(Rc::clone(&program.constants[k as usize]));
+                }
                 Instr::Move(d, a) => n[d as usize] = n[a as usize],
-                Instr::MoveText(d, a) => t[d as usize] = Rc::clone(&t[a as usize]),
+                Instr::MoveObject(d, a) => t[d as usize] = t[a as usize].clone(),
                 Instr::ToFloat(d, a) => n[d as usize] = (int!(a) as f64).to_bits(),
 
                 Instr::Add(d, a, b) => set_int!(d, int!(a).checked_add(int!(b))),
@@ -162,9 +272,65 @@ fn execute(program: &Program, out: &mut dyn Write) -> Result<(), Stop> {
                 Instr::NegateFloat(d, a) => n[d as usize] = (-float!(a)).to_bits(),
 
                 Instr::Join(d, a, b) => {
-                    let joined = [&*t[a as usize], &*t[b as usize]].concat();
-                    t[d as usize] = Rc::from(joined);
+                    let joined = [&**t[a as usize].text(), &**t[b as usize].text()].concat();
+                    t[d as usize] = Object::Text(Rc::from(joined));
                 }
+
+                Instr::NewNumbers { d, first, count } => {
+                    let first = first as usize;
+                    let items = n[first..first + count as usize].to_vec();
+                    t[d as usize] = Object::Numbers(Rc::new(items));
+                }
+                Instr::NewObjects { d, first, count } => {
+                    let first = first as usize;
+                    let items = t[first..first + count as usize].iter_mut().map(std::mem::take);
+                    t[d as usize] = Object::Objects(Rc::new(items.collect()));
+                }
+                Instr::Len(d, a) => n[d as usize] = t[a as usize].len() as u64,
+                Instr::GetNumber(d, a, b) => {
+                    n[d as usize] = t[a as usize].numbers()[position!(a, b)];
+                }
+                Instr::GetObject(d, a, b) => {
+                    let item = t[a as usize].objects()[position!(a, b)].clone();
+                    t[d as usize] = item;
+                }
+                Instr::TakeObject(d, a, b) => {
+                    let i = position!(a, b);
+                    let item = std::mem::take(&mut t[a as usize].objects_mut()[i]);
+                    t[d as usize] = item;
+                }
+                Instr::SetNumber(d, a, b) => {
+                    let i = position!(d, a);
+                    t[d as usize].numbers_mut()[i] = n[b as usize];
+                }
+                Instr::SetObject(d, a, b) => {
+                    let i = position!(d, a);
+                    let item = t[b as usize].clone();
+                    t[d as usize].objects_mut()[i] = item;
+                }
+                Instr::PushNumber(d, a) => t[d as usize].numbers_mut().push(n[a as usize]),
+                Instr::PushObject(d, a) => {
+                    let item = t[a as usize].clone();
+                    t[d as usize].objects_mut().push(item);
+                }
+                Instr::Concat(d, a, b) => {
+                    // The left list grows where it is, if this is its only
+                    // owner: `xs = xs + ys`.
+                    let other = t[b as usize].clone();
+                    let mut list = match d == a {
+                        true => std::mem::take(&mut t[a as usize]),
+                        false => t[a as usize].clone(),
+                    };
+                    match other {
+                        Object::Numbers(items) => list.numbers_mut().extend_from_slice(&items),
+                        _ => list.objects_mut().extend_from_slice(other.objects()),
+                    }
+                    t[d as usize] = list;
+                }
+                Instr::EqualList(d, a, b, floats) => {
+                    n[d as usize] = u64::from(t[a as usize].equals(&t[b as usize], floats));
+                }
+                Instr::Drop(a) => t[a as usize] = Object::Empty,
 
                 Instr::Equal(d, a, b) => {
                     n[d as usize] = u64::from(n[a as usize] == n[b as usize]);
@@ -178,7 +344,7 @@ fn execute(program: &Program, out: &mut dyn Write) -> Result<(), Stop> {
                 Instr::LessFloat(d, a, b) => order!(d, a, b, <),
                 Instr::LessEqualFloat(d, a, b) => order!(d, a, b, <=),
                 Instr::EqualText(d, a, b) => {
-                    n[d as usize] = u64::from(t[a as usize] == t[b as usize]);
+                    n[d as usize] = u64::from(t[a as usize].text() == t[b as usize].text());
                 }
                 Instr::Not(d, a) => n[d as usize] = n[a as usize] ^ 1,
 
@@ -199,7 +365,7 @@ fn execute(program: &Program, out: &mut dyn Write) -> Result<(), Stop> {
                 Instr::Call {
                     function,
                     numbers: first,
-                    texts: first_text,
+                    objects: first_object,
                 } => {
                     if callers.len() >= MAX_CALL_DEPTH {
                         let name = &program.routines[function as usize].name;
@@ -210,28 +376,36 @@ fn execute(program: &Program, out: &mut dyn Write) -> Result<(), Stop> {
                         routine,
                         pc,
                         numbers,
-                        texts,
+                        objects,
                     });
                     routine = function as usize;
                     pc = 0;
                     numbers += first as usize;
-                    texts += first_text as usize;
+                    objects += first_object as usize;
                     break false;
                 }
                 Instr::Return(a) => {
                     n[0] = n[a as usize];
+                    t.fill(Object::Empty);
                     break true;
                 }
-                Instr::ReturnText(a) => {
+                Instr::ReturnObject(a) => {
                     t.swap(0, a as usize);
+                    t[1..].fill(Object::Empty);
                     break true;
                 }
-                Instr::ReturnNil => break true,
+                Instr::ReturnNil => {
+                    t.fill(Object::Empty);
+                    break true;
+                }
 
                 Instr::PrintInt(a) => writeln!(out, "{}", int!(a))?,
                 Instr::PrintFloat(a) => writeln!(out, "{}", Value::Float(float!(a)))?,
                 Instr::PrintBool(a) => writeln!(out, "{}", n[a as usize] != 0)?,
-                Instr::PrintText(a) => writeln!(out, "{}", t[a as usize])?,
+                Instr::PrintText(a) => writeln!(out, "{}", t[a as usize].text())?,
+                Instr::PrintList(a, ty) => {
+                    writeln!(out, "{}", t[a as usize].value(program.types[ty as usize]))?;
+                }
                 Instr::PrintNil => writeln!(out, "nil")?,
             }
         };
@@ -240,7 +414,7 @@ fn execute(program: &Program, out: &mut dyn Write) -> Result<(), Stop> {
             routine = caller.routine;
             pc = caller.pc;
             numbers = caller.numbers;
-            texts = caller.texts;
+            objects = caller.objects;
         }
     }
 }

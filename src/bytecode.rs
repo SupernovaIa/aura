@@ -2,7 +2,8 @@
 //!
 //! A register machine. Each call has its own registers, in two files: one of
 //! 64-bit numbers (`Int`, `Float` as its bits, `Bool` as 0 or 1) and one of
-//! strings. The compiler knows every type, so registers carry no tag and each
+//! objects (strings and lists, which live elsewhere and are shared until one
+//! of their owners changes them). The compiler knows every type, so registers carry no tag and each
 //! instruction works on one type. `nil` takes no register at all.
 //!
 //! In the comments, `d` is where the result goes, `a` and `b` are operands,
@@ -10,6 +11,7 @@
 
 use std::rc::Rc;
 
+use crate::ast::Type;
 use crate::diagnostic::Span;
 
 pub type Reg = u32;
@@ -21,7 +23,7 @@ pub enum Instr {
     Float(Reg, f64),
     Text(Reg, u32), // from the program's constants
     Move(Reg, Reg),
-    MoveText(Reg, Reg),
+    MoveObject(Reg, Reg),
     ToFloat(Reg, Reg),
 
     // Int arithmetic: stops the program on overflow or division by zero.
@@ -43,6 +45,31 @@ pub enum Instr {
     NegateFloat(Reg, Reg),
 
     Join(Reg, Reg, Reg), // of strings
+
+    // Lists. An index out of range stops the program. Changing a list that
+    // something else also holds changes a copy.
+    /// A list with `count` items, which are in registers one after another.
+    NewNumbers { d: Reg, first: Reg, count: u32 },
+    NewObjects { d: Reg, first: Reg, count: u32 },
+    Len(Reg, Reg),
+    /// `d = a[b]`
+    GetNumber(Reg, Reg, Reg),
+    GetObject(Reg, Reg, Reg),
+    /// The same, leaving nothing in the list: its item is about to change,
+    /// and it must have no other owner by then.
+    TakeObject(Reg, Reg, Reg),
+    /// `d[a] = b`
+    SetNumber(Reg, Reg, Reg),
+    SetObject(Reg, Reg, Reg),
+    /// Add `a` at the end of `d`.
+    PushNumber(Reg, Reg),
+    PushObject(Reg, Reg),
+    /// `d = a + b`. When `d` is `a`, it grows where it is.
+    Concat(Reg, Reg, Reg),
+    /// The last one says whether the numbers are Floats.
+    EqualList(Reg, Reg, Reg, bool),
+    /// Forget an object nobody will use, so it doesn't count as an owner.
+    Drop(Reg),
 
     // Comparisons, giving a Bool. `a > b` is `b < a`. The first two also
     // compare Bools. Ordering a NaN stops the program.
@@ -73,15 +100,16 @@ pub enum Instr {
 
     /// Call a function. Its registers start at these two of the caller, where
     /// the arguments already are, and its result ends up in the first one.
-    Call { function: u32, numbers: Reg, texts: Reg },
+    Call { function: u32, numbers: Reg, objects: Reg },
     Return(Reg),
-    ReturnText(Reg),
+    ReturnObject(Reg),
     ReturnNil,
 
     PrintInt(Reg),
     PrintFloat(Reg),
     PrintBool(Reg),
     PrintText(Reg),
+    PrintList(Reg, u32), // and its type, from the program's types
     PrintNil,
 }
 
@@ -92,11 +120,13 @@ pub struct Routine {
     pub spans: Vec<Span>,
     /// How many registers of each file it uses.
     pub numbers: u32,
-    pub texts: u32,
+    pub objects: u32,
 }
 
 pub struct Program {
     /// The functions and, last, the code at the top level.
     pub routines: Vec<Routine>,
     pub constants: Vec<Rc<str>>,
+    /// The types of the lists it prints.
+    pub types: Vec<Type>,
 }

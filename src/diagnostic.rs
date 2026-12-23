@@ -80,6 +80,11 @@ pub enum Code {
     E214,
     E215,
     E216,
+    E217,
+    E218,
+    E219,
+    E220,
+    E221,
     // Runtime: the interpreter.
     E300,
     E301,
@@ -87,6 +92,7 @@ pub enum Code {
     E303,
     E304,
     E305,
+    E306,
     // Contracts: the checker, the verifier and the interpreter.
     E401,
     E402,
@@ -96,6 +102,7 @@ pub enum Code {
     E406,
     E407,
     E408,
+    E409,
 }
 
 impl Code {
@@ -128,12 +135,18 @@ impl Code {
         Code::E214,
         Code::E215,
         Code::E216,
+        Code::E217,
+        Code::E218,
+        Code::E219,
+        Code::E220,
+        Code::E221,
         Code::E300,
         Code::E301,
         Code::E302,
         Code::E303,
         Code::E304,
         Code::E305,
+        Code::E306,
         Code::E401,
         Code::E402,
         Code::E403,
@@ -142,6 +155,7 @@ impl Code {
         Code::E406,
         Code::E407,
         Code::E408,
+        Code::E409,
     ];
 
     /// The code as written: `E203`.

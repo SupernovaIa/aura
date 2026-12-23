@@ -6,6 +6,7 @@
 //!
 //! Every node records the span of source it came from (D18).
 
+use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 
 use crate::diagnostic::Span;
@@ -61,16 +62,36 @@ pub enum ExprKind {
     /// `assert <clause>`: something that must be true here, and that the
     /// verifier may use from here on (D20).
     Assert(Box<Expr>),
-    /// `let name = <expr>` (immutable) or `var name = <expr>` (mutable).
+    /// `let name = <expr>` (immutable) or `var name = <expr>` (mutable),
+    /// maybe with a type: `var name: Type = <expr>` (D23).
     Declare {
         name: String,
         mutable: bool,
+        annotation: Option<Type>,
         value: Box<Expr>,
     },
     /// `name = <expr>`, for a binding declared with `var`.
     Assign {
         name: String,
         value: Box<Expr>,
+    },
+    /// `name[i] = <expr>` or `name[i][j] = <expr>`: change one item of the
+    /// list a `var` holds.
+    AssignItem {
+        name: String,
+        indexes: Vec<Expr>,
+        value: Box<Expr>,
+    },
+    /// `[a, b, c]`. The checker writes down the type of its items, which an
+    /// empty list doesn't show.
+    List {
+        items: Vec<Expr>,
+        item: OnceCell<Type>,
+    },
+    /// `list[index]`
+    Index {
+        list: Box<Expr>,
+        index: Box<Expr>,
     },
     /// `{ ... }`: a new scope; evaluates to its last expression (D2).
     Block(Vec<Expr>),
@@ -87,6 +108,18 @@ pub enum ExprKind {
         invariants: Vec<Expr>,
         body: Box<Expr>,
     },
+    /// `for x in list`, its `invariant` clauses and `{ ... }`.
+    For {
+        header: Header,
+        invariants: Vec<Expr>,
+        body: Box<Expr>,
+    },
+    /// `forall x in list: clause` or `exists ...`, only in contracts.
+    Quantifier {
+        all: bool,
+        header: Header,
+        body: Box<Expr>,
+    },
     Break,
     Continue,
     /// `fn name(params) -> Type { body }`, top level only (D16). Functions
@@ -99,6 +132,37 @@ pub enum ExprKind {
     },
     /// `return` or `return <expr>`, only inside a function.
     Return(Option<Box<Expr>>),
+}
+
+/// What a `for`, a `forall` or an `exists` goes through (D23):
+///
+/// - `x in list`: each item;
+/// - `i, x in list`: each position and its item;
+/// - `i in a..b`: each `Int` from `a` up to, but not including, `b`.
+#[derive(Debug, Clone)]
+pub struct Header {
+    pub first: String,
+    pub second: Option<String>,
+    /// The list, or where the range starts.
+    pub over: Box<Expr>,
+    /// Where the range ends. `None` for a list.
+    pub end: Option<Box<Expr>>,
+}
+
+impl Header {
+    /// The name that holds the position (or the number of a range).
+    pub fn index_name(&self) -> Option<&str> {
+        (self.end.is_some() || self.second.is_some()).then_some(self.first.as_str())
+    }
+
+    /// The name that holds the item.
+    pub fn item_name(&self) -> Option<&str> {
+        match (&self.end, &self.second) {
+            (Some(_), _) => None,
+            (None, Some(second)) => Some(second),
+            (None, None) => Some(&self.first),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -123,7 +187,7 @@ pub struct Param {
     pub span: Span,
 }
 
-/// The types a signature can name (D16).
+/// The types a program can write (D16, D23).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Type {
     Int,
@@ -131,9 +195,27 @@ pub enum Type {
     Bool,
     String,
     Nil,
+    /// `[Int]`: a list, with the type of its items. See `Type::list`.
+    List(&'static Type),
 }
 
 impl Type {
+    /// The type of a list of `item`. Each one is made once and kept until the
+    /// program ends, so a `Type` can be copied around like a number.
+    pub fn list(item: Type) -> Type {
+        thread_local! {
+            static ITEMS: RefCell<Vec<&'static Type>> = const { RefCell::new(Vec::new()) };
+        }
+        ITEMS.with_borrow_mut(|items| {
+            let known = items.iter().find(|known| ***known == item).copied();
+            Type::List(known.unwrap_or_else(|| {
+                let new: &'static Type = Box::leak(Box::new(item));
+                items.push(new);
+                new
+            }))
+        })
+    }
+
     pub fn from_name(name: &str) -> Option<Type> {
         match name {
             "Int" => Some(Type::Int),
@@ -145,14 +227,16 @@ impl Type {
         }
     }
 
-    pub fn name(&self) -> &'static str {
-        match self {
+    pub fn name(&self) -> String {
+        let name = match self {
+            Type::List(item) => return format!("[{}]", item.name()),
             Type::Int => "Int",
             Type::Float => "Float",
             Type::Bool => "Bool",
             Type::String => "String",
             Type::Nil => "Nil",
-        }
+        };
+        name.to_string()
     }
 }
 

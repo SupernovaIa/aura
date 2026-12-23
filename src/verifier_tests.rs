@@ -244,10 +244,157 @@ fn giving_up_is_not_a_counterexample() {
     assert!(rejects(source, Code::E408, 4).starts_with("Can't prove `a * a * a"));
 }
 
+// --- Lists (D23) ---
+
+#[test]
+fn the_largest_item() {
+    proves_unless(
+        "\
+fn max(xs: [Int]) -> Int
+  requires len(xs) > 0
+  ensures forall x in xs: x <= result
+  ensures exists x in xs: x == result
+{
+  var best = xs[0]
+  for i, x in xs
+    invariant forall k in 0..i: xs[k] <= best
+    invariant exists y in xs: y == best
+  {
+    if x > best { best = x }
+  }
+  best
+}
+print max([1, 2])
+",
+        &[
+            ("x > best", "x < best", Code::E406, 8),
+            ("= xs[0]", "= xs[0] + 1", Code::E406, 9),
+            ("invariant exists y in xs: y == best", "invariant true", Code::E404, 4),
+            ("invariant forall k in 0..i: xs[k] <= best", "invariant true", Code::E404, 3),
+            ("([1, 2])", "([])", Code::E403, 15),
+            ("{ best = x }", "{ break }", Code::E404, 3),
+        ],
+    );
+}
+
+#[test]
+fn building_and_changing_a_list() {
+    proves_unless(
+        "\
+fn doubled(xs: [Int]) -> [Int]
+  ensures len(result) == len(xs)
+  ensures forall i in 0..len(xs): result[i] == xs[i] * 2
+{
+  var out: [Int] = []
+  for i, x in xs
+    invariant len(out) == i
+    invariant forall k in 0..i: out[k] == xs[k] * 2
+  {
+    out = out + [x * 2]
+  }
+  out
+}
+",
+        &[
+            ("[x * 2]", "[x * 3]", Code::E406, 8),
+            ("[x * 2]", "[x * 2, 0]", Code::E406, 7),
+            ("  out\n}", "  out + [0]\n}", Code::E404, 2),
+        ],
+    );
+    proves_unless(
+        "\
+fn swapped(xs: [Int], i: Int, j: Int) -> [Int]
+  requires 0 <= i and i < len(xs) and 0 <= j and j < len(xs)
+  ensures len(result) == len(xs)
+  ensures result[i] == xs[j] and result[j] == xs[i]
+  ensures forall k in 0..len(xs): k == i or k == j or result[k] == xs[k]
+{
+  var ys = xs
+  ys[i] = xs[j]
+  ys[j] = xs[i]
+  ys
+}
+",
+        &[
+            ("ys[i] = xs[j]", "ys[i] = xs[i]", Code::E404, 4),
+            ("ys[j] = xs[i]", "ys[j] = ys[i]", Code::E404, 4),
+            ("  ys\n}", "  ys + [0]\n}", Code::E404, 3),
+        ],
+    );
+}
+
+#[test]
+fn list_facts() {
+    // A copy is independent, and changing one item leaves the rest.
+    proves("fn f(xs: [Int])\n  requires len(xs) > 2\n{\n  var ys = xs\n  ys[0] = 5\n  assert ys[1] == xs[1] and ys[0] == 5 and len(ys) == len(xs)\n}");
+    rejects("fn f(xs: [Int])\n  requires len(xs) > 2\n{\n  var ys = xs\n  ys[0] = 5\n  assert ys == xs\n}", Code::E407, 6);
+    // Joining.
+    proves("fn f(xs: [Int], ys: [Int])\n{\n  let zs = xs + ys\n  assert len(zs) == len(xs) + len(ys)\n  assert forall i in 0..len(xs): zs[i] == xs[i]\n  assert forall i in 0..len(ys): zs[len(xs) + i] == ys[i]\n  assert xs + [] == xs\n}");
+    rejects("fn f(xs: [Int], ys: [Int])\n{\n  assert xs + ys == ys + xs\n}", Code::E407, 3);
+    // Lists of every type.
+    proves("let g = [[1, 2], [3]]\nassert g[0][1] == 2 and len(g[1]) == 1\nassert g != [[1, 2], [4]]\nassert [\"a\"] + [\"b\"] == [\"a\", \"b\"]\nassert [true] != [false]\nassert [1.5] == [1.5]");
+    proves("fn f(g: [[Int]], i: Int)\n  requires len(g) == 2 and len(g[0]) == 3\n{\n  var h = g\n  h[0][1] = 7\n  assert h[0][1] == 7 and h[0][2] == g[0][2] and h[1] == g[1] and len(h[0]) == 3\n}");
+    // A NaN isn't equal to itself, also in a list.
+    rejects("fn f(xs: [Float])\n{\n  assert xs == xs\n}", Code::E407, 3);
+    proves("fn f(xs: [Int])\n{\n  assert xs == xs\n}");
+}
+
+#[test]
+fn indexes_in_code_and_in_clauses() {
+    // Getting past an index means it was in range.
+    proves("fn f(xs: [Int], i: Int)\n{\n  let x = xs[i]\n  assert 0 <= i and i < len(xs)\n}");
+    proves("fn f(xs: [Int], i: Int)\n{\n  var ys = xs\n  ys[i] = 1\n  assert 0 <= i and i < len(xs)\n}");
+    // In a clause, it must be proven, for every item.
+    rejects("fn f(xs: [Int], i: Int)\n{\n  assert xs[i] == xs[i]\n}", Code::E407, 3);
+    rejects("fn f(xs: [Int])\n{\n  assert forall i in 0..len(xs) + 1: xs[i] == xs[i]\n}", Code::E407, 3);
+    rejects("fn f(xs: [Int])\n  requires len(xs) == 2\n{\n  assert exists i in 0..3: xs[i] == xs[0]\n}", Code::E407, 4);
+    proves("fn f(xs: [Int])\n{\n  assert forall i in -5..len(xs): i < 0 or xs[i] == xs[i]\n}");
+}
+
+#[test]
+fn for_positions() {
+    // The verifier knows where the position can be, also with no turns.
+    proves("fn f(n: Int) -> Int\n  requires n >= 0\n  ensures result == n\n{\n  var c = 0\n  for i in 0..n\n    invariant c == i\n  {\n    c = c + 1\n  }\n  c\n}");
+    proves("var last = 7\nfor i in 5..2\n  invariant i == 5\n{ last = i }");
+    rejects("fn f(n: Int) -> Int\n  ensures result == n\n{\n  var c = 0\n  for i in 0..n\n    invariant c == i\n  {\n    c = c + 1\n  }\n  c\n}", Code::E404, 2);
+    proves("for i in 2..5 { assert 2 <= i and i < 5 }");
+    rejects("for i in 2..5 { assert i < 4 }", Code::E407, 1);
+    proves("fn f(xs: [Int])\n{\n  for i, x in xs { assert x == xs[i] and i < len(xs) }\n}");
+    // The list is read once.
+    proves("var xs = [1, 2]\nfor x in xs {\n  xs = [3]\n  assert x == 1 or x == 2\n}");
+    rejects("var xs = [1, 2]\nfor i, x in xs {\n  xs = [3]\n  assert x == xs[i]\n}", Code::E407, 4);
+    // `continue` goes to the next position.
+    proves("var c = 0\nfor i in 0..9\n  invariant c <= i\n{\n  if i == 3 { continue }\n  c = c + 1\n}\nassert c <= 9");
+}
+
+#[test]
+fn a_loop_forgets_the_lists_it_changes() {
+    let source = "var xs = [1, 2]\nfor i in 0..2 { xs[i] = 5 }\nassert xs[0] == 1";
+    rejects(source, Code::E407, 3);
+    rejects(&source.replace("xs[i] = 5", "xs = xs + [5]"), Code::E407, 3);
+    rejects(&source.replace("for i in 0..2 {", "var i = 0\nwhile i < 2 {\n  i = i + 1\n").replace("xs[i]", "xs[0]"), Code::E407, 6);
+    rejects("var g = [[1], [2]]\nfor i in 0..2 { g[i][0] = 5 }\nassert g[0] == [1]", Code::E407, 3);
+    // Its length too, unless an invariant keeps it.
+    rejects("var xs = [1, 2]\nfor i in 0..2 { xs[i] = 5 }\nassert len(xs) == 2", Code::E407, 3);
+    proves("var xs = [1, 2]\nfor i in 0..2\n  invariant len(xs) == 2\n{\n  xs[i] = 5\n}\nassert len(xs) == 2");
+}
+
+#[test]
+fn a_counterexample_with_lists_is_small() {
+    let message = rejects("fn f(xs: [Int], i: Int)\n  requires 0 <= i and i < len(xs)\n{\n  assert xs[i] > 0\n}", Code::E407, 4);
+    assert!(message.contains("xs = [") && !message.contains("more"), "{}", message);
+    let message = rejects("fn f(xs: [[Int]])\n  requires len(xs) == 9\n{\n  assert xs[0] == [1]\n}", Code::E407, 4);
+    assert!(message.contains("... 3 more]"), "{}", message);
+}
+
 // --- Random programs ---
 
 /// A small pseudo-random generator, so a failure can be repeated.
-pub struct Random(u64);
+pub struct Random {
+    state: u64,
+    /// The lists a program can use where it is being written.
+    lists: &'static [&'static str],
+}
 
 /// A number from the environment, to run more random programs than usual.
 pub fn setting(name: &str, default: u64) -> u64 {
@@ -256,14 +403,17 @@ pub fn setting(name: &str, default: u64) -> u64 {
 
 impl Random {
     pub fn new(seed: u64) -> Self {
-        Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+        Random {
+            state: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+            lists: &[],
+        }
     }
 
     pub fn below(&mut self, n: u64) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 >> 11) % n
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        (self.state >> 11) % n
     }
 
     pub fn pick<'a>(&mut self, options: &[&'a str]) -> &'a str {
@@ -272,6 +422,14 @@ impl Random {
 
     fn int(&mut self, names: &[&str], depth: u32) -> String {
         if depth == 0 || self.below(4) == 0 {
+            if !self.lists.is_empty() && self.below(4) == 0 {
+                let list = self.pick(self.lists);
+                return match self.below(3) {
+                    0 => format!("len({})", list),
+                    1 => format!("{}[{}]", list, self.pick(&["0", "1", "len(xs) - 1"])),
+                    _ => format!("{}[{}]", list, self.pick(names)),
+                };
+            }
             return match self.below(3) {
                 0 => self.pick(&["0", "1", "2", "3", "-1", "-2"]).to_string(),
                 _ => self.pick(names).to_string(),
@@ -301,6 +459,9 @@ impl Random {
 
     /// A clause likely enough to be true that some get proven.
     fn clause(&mut self, names: &[&str]) -> String {
+        if !self.lists.is_empty() && self.below(2) == 0 {
+            return self.about_a_list(names);
+        }
         let bound = self.below(30);
         let name = names[names.len() - 1];
         match self.below(4) {
@@ -311,11 +472,89 @@ impl Random {
         }
     }
 
+    fn about_a_list(&mut self, names: &[&str]) -> String {
+        let list = self.pick(self.lists);
+        let which = self.pick(&["forall", "forall", "exists"]);
+        let mut inner = names.to_vec();
+        match self.below(6) {
+            0 if self.lists.len() > 1 && self.below(4) > 0 => {
+                self.pick(&["zs == xs", "zs != xs", "len(zs) == len(xs)", "len(zs) == 0 or len(xs) == 0 or zs[0] == xs[0]"]).to_string()
+            }
+            0 => format!("len({}) <= {}", list, self.below(7)),
+            1 => format!("{} == {}", list, self.list(names)),
+            2 => {
+                inner.push("k");
+                let end = self.pick(&["", "", " + 1"]);
+                format!("{} k in 0..len({}){}: {}[k] {} {}", which, list, end, list, self.pick(&["<=", ">=", "!="]), self.int(&inner, 1))
+            }
+            3 => {
+                inner.extend(["k", "v"]);
+                format!("{} k, v in {}: {}", which, list, self.bool(&inner, 1))
+            }
+            _ => {
+                inner.push("v");
+                format!("{} v in {}: v {} {}", which, list, self.pick(&["<=", ">=", "!="]), self.int(&inner, 0))
+            }
+        }
+    }
+
+    fn list(&mut self, names: &[&str]) -> String {
+        let list = self.pick(self.lists);
+        match self.below(4) {
+            0 => list.to_string(),
+            1 => format!("{} + [{}]", list, self.int(names, 1)),
+            2 => format!("[{}] + {}", self.int(names, 1), list),
+            _ => format!("[{}, {}]", self.int(names, 1), self.int(names, 0)),
+        }
+    }
+
+    /// Items that change `zs`, or go through a list.
+    fn list_item(&mut self, names: &[&str], depth: u32, calls: bool) -> String {
+        let list = self.pick(self.lists);
+        match self.below(if depth == 0 { 5 } else { 9 }) {
+            0 => format!("zs = {}", self.list(names)),
+            1 | 2 => format!("zs = zs + [{}]", self.int(names, 1)),
+            3 | 4 => format!("zs[{}] = {}", self.int(names, 0), self.int(names, 1)),
+            kind => {
+                let (i, v) = (format!("i{}", depth), format!("v{}", depth));
+                let mut inside = names.to_vec();
+                let mut in_clauses = names.to_vec();
+                let header = match kind {
+                    5 | 6 => {
+                        inside.splice(0..0, [i.as_str(), v.as_str()]);
+                        in_clauses.push(&i);
+                        format!("{}, {} in {}", i, v, list)
+                    }
+                    7 => {
+                        inside.insert(0, &v);
+                        format!("{} in {}", v, list)
+                    }
+                    _ => {
+                        inside.insert(0, &i);
+                        in_clauses.push(&i);
+                        format!("{} in {}..len({})", i, self.below(3), list)
+                    }
+                };
+                let mut out = format!("for {}", header);
+                for _ in 0..self.below(3) {
+                    out.push_str(&format!("\ninvariant {}", self.clause(&in_clauses)));
+                }
+                out.push_str(if out.contains('\n') { "\n" } else { " " });
+                out + &format!("{{\n{}}}", self.items(&inside, depth - 1, calls, true))
+            }
+        }
+    }
+
     /// Items that may change `x` and `y`. `turn` is inside a loop.
     fn items(&mut self, names: &[&str], depth: u32, calls: bool, turn: bool) -> String {
         let mut out = String::new();
         for _ in 0..1 + self.below(3) {
             let var = self.pick(&["x", "y"]);
+            if !self.lists.is_empty() && self.below(2) == 0 {
+                out.push_str(&self.list_item(names, depth, calls));
+                out.push('\n');
+                continue;
+            }
             let item = match self.below(if depth == 0 { 6 } else { 12 }) {
                 0..=2 => format!("{} = {}", var, self.int(names, 2)),
                 3 => format!("assert {}", self.clause(names)),
@@ -371,6 +610,8 @@ impl Random {
 
     fn program(&mut self) -> String {
         let calls = self.below(3) == 0;
+        let lists = self.below(2) == 0;
+        self.lists = &[];
         let mut out = String::new();
         if calls {
             out.push_str(&format!(
@@ -380,38 +621,70 @@ impl Random {
                 self.int(&["a"], 2)
             ));
         }
-        out.push_str("fn f(a: Int, b: Int) -> Int\n  requires -3 <= a and a <= 3 and -3 <= b and b <= 3\n");
+        if lists {
+            self.lists = &["xs"];
+            out.push_str("fn f(a: Int, b: Int, xs: [Int]) -> Int\n  requires len(xs) <= 2\n  requires forall x in xs: -2 <= x and x <= 2\n  requires -2 <= a and a <= 2 and -2 <= b and b <= 2\n");
+        } else {
+            out.push_str("fn f(a: Int, b: Int) -> Int\n  requires -3 <= a and a <= 3 and -3 <= b and b <= 3\n");
+        }
         for _ in 0..1 + self.below(2) {
             out.push_str(&format!("  ensures {}\n", self.clause(&["a", "b", "result"])));
         }
-        out.push_str(&format!(
-            "{{\nvar x = {}\nvar y = b\n{}x\n}}\n",
-            self.int(&["a", "b"], 1),
-            self.items(&["a", "b", "x", "y"], 2, calls, false)
-        ));
+        let start = self.int(&["a", "b"], 1);
+        let zs = if lists { "var zs = xs\n" } else { "" };
+        if lists {
+            self.lists = &["xs", "zs", "zs"];
+        }
+        // Shorter with lists, and always with something to say about them:
+        // more get proven, which is where a mistake of the verifier shows.
+        let names = ["a", "b", "x", "y"];
+        let mut items = match lists {
+            true => self.list_item(&names, 1, calls) + "\n",
+            false => self.items(&names, 2, calls, false),
+        };
+        if lists {
+            if self.below(2) == 0 {
+                items.push_str(&self.items(&names, 0, calls, false));
+            }
+            items.push_str(&format!("assert {}\n", self.about_a_list(&names)));
+        }
+        out.push_str(&format!("{{\nvar x = {}\nvar y = b\n{}{}x\n}}\n", start, zs, items));
         out
     }
 }
 
-/// The contract errors that running `f` gives over every input it accepts.
+/// The contract errors that running `f` gives over every input it accepts,
+/// with the line of the clause or the call.
 /// `g` alone isn't tried: its inputs have no bounds.
-fn broken_when_run(source: &str) -> Vec<(Code, i64, i64)> {
+fn broken_when_run(source: &str) -> Vec<(Code, usize, String)> {
     let mut interpreter = Interpreter::capturing();
     assert!(crate::run(source, &mut interpreter).is_ok());
+    let pairs = |limit: i64| {
+        (-limit..=limit).flat_map(move |a| (-limit..=limit).map(move |b| format!("{}, {}", a, b)))
+    };
+    let calls: Vec<String> = match source.contains("xs: [Int]") {
+        true => {
+            let mut lists = vec!["[]".to_string()];
+            lists.extend((-2..=2).map(|a| format!("[{}]", a)));
+            lists.extend(pairs(2).map(|pair| format!("[{}]", pair)));
+            pairs(2)
+                .flat_map(|pair| lists.iter().map(move |list| format!("f({}, {})", pair, list)))
+                .collect()
+        }
+        false => pairs(3).map(|pair| format!("f({})", pair)).collect(),
+    };
     let mut broken = Vec::new();
-    for a in -3..=3 {
-        for b in -3..=3 {
-            if let Err(errors) = crate::run(&format!("f({}, {})", a, b), &mut interpreter) {
-                let code = errors[0].code;
-                let line = source.lines().nth(errors[0].span.start.line - 1).unwrap_or("");
-                let in_clause = ["requires ", "ensures ", "assert ", "invariant "]
-                    .iter()
-                    .any(|keyword| line.contains(keyword));
-                // Overflow and division by zero stop a verified program too,
-                // but never while evaluating a clause.
-                if in_clause || !matches!(code, Code::E301 | Code::E302) {
-                    broken.push((code, a, b));
-                }
+    for call in calls {
+        if let Err(errors) = crate::run(&call, &mut interpreter) {
+            let code = errors[0].code;
+            let line = source.lines().nth(errors[0].span.start.line - 1).unwrap_or("");
+            let in_clause = ["requires ", "ensures ", "assert ", "invariant "]
+                .iter()
+                .any(|keyword| line.contains(keyword));
+            // These stop a verified program too, but never while evaluating a
+            // clause.
+            if in_clause || !matches!(code, Code::E301 | Code::E302 | Code::E306) {
+                broken.push((code, errors[0].span.start.line, call));
             }
         }
     }
@@ -427,14 +700,25 @@ fn random_programs_behave_as_the_verifier_says() {
         let source = random.program();
         let found = verify(&source);
         let broken = broken_when_run(&source);
+        // The first clause that a run breaks must be one the verifier didn't
+        // prove: it only relies on the ones before.
+        for (code, line, call) in &broken {
+            let text = source.lines().nth(line - 1).unwrap_or("");
+            // An error inside a `requires` points there when it runs, and at
+            // the call when it is proven.
+            let reported = found.iter().any(|d| {
+                let call = matches!(d.code, Code::E403 | Code::E408);
+                d.span.start.line == *line || text.contains("requires ") && call
+            });
+            assert!(reported, "line {} is proven, but {} gives {:?}:\n{}", line, call, code, source);
+        }
         if found.is_empty() {
-            assert!(broken.is_empty(), "proven, but running it gives {:?}:\n{}", broken, source);
             proven += 1;
         } else if found.iter().any(|d| d.code == Code::E408) {
             unknown += 1;
         } else {
             // Without loops or calls, a counterexample must be real.
-            if !source.contains("while") && !source.contains("fn g") {
+            if !["while", "for ", "fn g"].iter().any(|loose| source.contains(loose)) {
                 assert!(!broken.is_empty(), "{}, but it always works:\n{}", found[0].message, source);
             }
             refuted += 1;

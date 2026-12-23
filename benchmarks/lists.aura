@@ -1,0 +1,21 @@
+# Primes with a sieve, many times: lists that grow, change and are read.
+fn primes(limit: Int) -> [Int] {
+  var sieve: [Bool] = []
+  for i in 0..limit { sieve = sieve + [i >= 2] }
+  var found: [Int] = []
+  for i in 0..limit {
+    if sieve[i] {
+      found = found + [i]
+      var multiple = i * i
+      while multiple < limit {
+        sieve[multiple] = false
+        multiple = multiple + i
+      }
+    }
+  }
+  found
+}
+
+var total = 0
+for round in 0..200 { total = total + len(primes(2000 + round)) }
+print total

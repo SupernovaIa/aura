@@ -122,9 +122,55 @@ fn deep_calls_stop_at_the_same_place() {
     assert_eq!(in_the_vm(&items).1.unwrap().code, Code::E304);
 }
 
+#[test]
+fn lists_and_registers() {
+    // A list read before the right side changes its variable.
+    prints("var xs = [1]\nprint xs + {\n  xs = [2]\n  xs\n}\nprint xs", "[1, 2]\n[2]\n");
+    prints("var xs = [1, 2]\nprint xs[{\n  xs = [3]\n  1\n}]", "2\n");
+    prints("var xs = [1, 2]\nvar i = 0\nxs[i] = {\n  i = 1\n  xs = [5, 6]\n  9\n}\nprint xs", "[9, 6]\n");
+    prints("var g = [[1], [2]]\ng[0] = g[1]\ng[0] = g[0] + g[1]\nprint g", "[[2, 2], [2]]\n");
+    prints("var xs = [\"a\"]\nxs = xs + { let ys = xs + xs\n ys }\nprint xs", "[\"a\", \"a\", \"a\"]\n");
+    prints("fn f(c: Bool) -> [Int] {\n  var xs = [1]\n  xs = xs + [if c { return xs } else { 2 }]\n  xs\n}\nprint f(true)\nprint f(false)", "[1]\n[1, 2]\n");
+    prints("for row in [[1, 2], [3]] {\n  for x in row {\n    if x == 2 { break }\n    print x\n  }\n}", "1\n3\n");
+}
+
+/// Adding an item must not copy the list, whatever happens around it. With a
+/// copy each time, this would copy 20,000 million items. The tree-walker
+/// does copy it, so this runs only in the VM.
+#[test]
+fn a_list_grows_where_it_is() {
+    let source = "\
+fn total(xs: [Int]) -> Int { len(xs) }
+fn same(xs: [Int]) -> [Int] { xs }
+var xs: [Int] = []
+var g = [[0], [0]]
+for i in 0..200000 {
+  xs = xs + [i]
+  g[1] = g[1] + [i]
+  g[0][0] = g[0][0] + len(g[1])
+  let n = total(xs) + len(same(xs)) + len({
+    let ys = xs
+    ys
+  })
+  if xs == [n] or g[1] == [n] { print n }
+  xs[i] = xs[i] + 1
+}
+print len(xs)
+print xs[199999]
+print g[0][0]
+";
+    let items = crate::compile(source, &Interpreter::new()).ok().unwrap();
+    let expected = "200000\n200000\n20000300000\n".to_string();
+    assert_eq!(in_the_vm(&items), (expected, None));
+}
+
 // --- Random programs ---
 
-const TYPES: [&str; 4] = ["Int", "Float", "Bool", "String"];
+/// A list's type comes `LIST` after the one of its items.
+const TYPES: [&str; 9] = [
+    "Int", "Float", "Bool", "String", "[Int]", "[Float]", "[Bool]", "[String]", "[[Int]]",
+];
+const LIST: usize = 4;
 
 /// Writes programs that use every type, with blocks, assignments and jumps
 /// in the middle of expressions.
@@ -162,9 +208,27 @@ impl Writer {
             0 => &["0", "1", "2", "-1", "7", "-3", "5000000000", "9223372036854775807"],
             1 => &["0.0", "0.5", "-2.0", "3.25", "1e300"],
             2 => &["true", "false"],
+            LIST.. => return self.list(ty, 0),
             _ => &["\"\"", "\"a\"", "\"é\\n\""],
         };
         self.random.pick(options).to_string()
+    }
+
+    fn list(&mut self, ty: usize, depth: u32) -> String {
+        let items: Vec<String> = (0..self.random.below(4))
+            .map(|_| self.expr(ty - LIST, depth))
+            .collect();
+        format!("[{}]", items.join(", "))
+    }
+
+    /// Mostly in range: a list has around three items.
+    fn index(&mut self, depth: u32) -> String {
+        match self.random.below(12) {
+            0 if depth > 0 => self.expr(0, depth - 1),
+            1 => "2".to_string(),
+            2..=4 => "1".to_string(),
+            _ => "0".to_string(),
+        }
     }
 
     fn expr(&mut self, ty: usize, depth: u32) -> String {
@@ -193,11 +257,23 @@ impl Writer {
                 let args = self.functions[i].0.map(|ty| self.expr(ty, d));
                 format!("f{}({})", i, args.join(", "))
             }
+            5 | 6 if ty + LIST < TYPES.len() => {
+                // `[]` alone has no type to index.
+                match self.known(ty + LIST, false) {
+                    Some(list) => format!("{}[{}]", list, self.index(d)),
+                    None => self.expr(ty, d),
+                }
+            }
             _ => match ty {
                 0 => {
                     let op = self.random.pick(&["+", "-", "*", "//", "+", "-"]);
+                    let list = LIST + self.random.below(5) as usize;
                     match self.random.below(8) {
                         0 => format!("(-{})", self.expr(0, d)),
+                        1 => match self.known(list, false) {
+                            Some(list) => format!("len({})", list),
+                            None => format!("len([{}])", self.expr(0, d)),
+                        },
                         _ => format!("({} {} {})", self.expr(0, d), op, self.expr(0, d)),
                     }
                 }
@@ -217,9 +293,12 @@ impl Writer {
                         format!("({} {} {})", self.expr(2, d), op, self.expr(2, d))
                     }
                     3 => {
-                        let ty = self.random.below(4) as usize;
+                        let ty = self.random.below(9) as usize;
                         let op = self.random.pick(&["==", "!="]);
-                        format!("({} {} {})", self.expr(ty, d), op, self.expr(ty, d))
+                        match self.known(ty, false) {
+                            Some(name) => format!("({} {} {})", name, op, self.expr(ty, d)),
+                            None => self.expr(2, d),
+                        }
                     }
                     _ => {
                         let op = self.random.pick(&["<", "<=", ">", ">=", "==", "!="]);
@@ -230,6 +309,11 @@ impl Writer {
                         };
                         format!("({} {} {})", self.expr(a, d), op, self.expr(b, d))
                     }
+                },
+                LIST.. => match (self.random.below(3), self.known(ty, false)) {
+                    (0, Some(name)) => format!("({} + {})", name, self.expr(ty, d)),
+                    (1, Some(name)) => format!("({} + {})", self.expr(ty, d), name),
+                    _ => self.list(ty, d),
                 },
                 _ => format!("({} + {})", self.expr(3, d), self.expr(3, d)),
             },
@@ -255,21 +339,49 @@ impl Writer {
     fn items(&mut self, count: u64, depth: u32) -> String {
         let mut out = String::new();
         for _ in 0..count {
-            let ty = self.random.below(4) as usize;
-            let item = match self.random.below(if depth == 0 { 6 } else { 9 }) {
+            let ty = self.random.below(9) as usize;
+            let item = match self.random.below(if depth == 0 { 9 } else { 14 }) {
                 0 | 1 => {
                     let value = self.expr(ty, depth);
                     let mutable = self.random.below(3) > 0;
                     let keyword = if mutable { "var" } else { "let" };
-                    format!("{} {} = {}", keyword, self.name(ty, mutable), value)
+                    format!("{} {}: {} = {}", keyword, self.name(ty, mutable), TYPES[ty], value)
                 }
                 2..=4 => match self.known(ty, true) {
                     Some(name) => format!("{} = {}", name, self.expr(ty, depth)),
-                    None => format!("print {}", self.expr(ty, depth)),
+                    None => self.print(ty, depth),
                 },
-                5 => format!("print {}", self.expr(ty, depth)),
-                6 => format!("if {} {}", self.expr(2, depth - 1), self.block(depth - 1)),
-                7 => format!(
+                5 => self.print(ty, depth),
+                6 | 7 => {
+                    let list = LIST + self.random.below(5) as usize;
+                    match self.known(list, true) {
+                        Some(name) if list == 8 && self.random.below(3) > 0 => format!(
+                            "{}[{}][{}] = {}",
+                            name,
+                            self.index(depth),
+                            self.index(depth),
+                            self.expr(0, depth)
+                        ),
+                        Some(name) => {
+                            format!("{}[{}] = {}", name, self.index(depth), self.expr(list - LIST, depth))
+                        }
+                        None => self.print(ty, depth),
+                    }
+                }
+                8 => {
+                    let list = LIST + self.random.below(5) as usize;
+                    match self.known(list, true) {
+                        Some(name) if list == 8 => {
+                            let i = self.index(0);
+                            format!("{}[{}] = {}[{}] + {}", name, i, name, i, self.list(4, depth))
+                        }
+                        Some(name) => format!("{} = {} + {}", name, name, self.list(list, depth)),
+                        None => self.print(ty, depth),
+                    }
+                }
+                9..=11 => self.for_each(depth - 1),
+                12 => format!("if {} {}", self.expr(2, depth - 1), self.block(depth - 1)),
+                13 if self.random.below(2) == 0 => format!(
                     "if {} {} else {}",
                     self.expr(2, depth - 1),
                     self.block(depth - 1),
@@ -298,6 +410,39 @@ impl Writer {
         out
     }
 
+    fn print(&mut self, ty: usize, depth: u32) -> String {
+        match self.known(ty, false) {
+            Some(name) if ty >= LIST => format!("print {}", name),
+            _ => format!("print {}", self.expr(ty % LIST, depth)),
+        }
+    }
+
+    fn for_each(&mut self, depth: u32) -> String {
+        let scope = self.names.len();
+        let list = LIST + self.random.below(5) as usize;
+        let name = self.known(list, false);
+        let header = match (self.random.below(3), name) {
+            (0, Some(name)) => format!("{} in {}", self.name(list - LIST, false), name),
+            (1, Some(name)) => {
+                let i = self.name(0, false);
+                format!("{}, {} in {}", i, self.name(list - LIST, false), name)
+            }
+            _ => {
+                let start = self.random.below(3);
+                let end = match self.random.below(4) {
+                    0 => format!("({} // 1000000000000000000)", self.expr(0, depth)),
+                    _ => self.random.below(5).to_string(),
+                };
+                format!("{} in {}..{}", self.name(0, false), start, end)
+            }
+        };
+        let was_in_loop = std::mem::replace(&mut self.in_loop, true);
+        let body = self.block(depth);
+        self.in_loop = was_in_loop;
+        self.names.truncate(scope);
+        format!("for {} {}", header, body)
+    }
+
     fn block(&mut self, depth: u32) -> String {
         let scope = self.names.len();
         let count = 1 + self.random.below(2);
@@ -310,8 +455,8 @@ impl Writer {
         let mut out = String::new();
         self.functions.clear();
         for i in 0..self.random.below(4) as usize {
-            let params: [usize; 3] = std::array::from_fn(|_| self.random.below(4) as usize);
-            let result = self.random.below(4) as usize;
+            let params: [usize; 3] = std::array::from_fn(|_| self.random.below(9) as usize);
+            let result = self.random.below(9) as usize;
             self.names = (0..3).map(|p| (format!("p{}", p), params[p], false)).collect();
             self.returns = Some(result);
             let (items, value) = (self.items(2, 2), self.expr(result, 2));
@@ -368,6 +513,8 @@ fn benchmark() {
         ("primes", include_str!("../benchmarks/primes.aura")),
         ("floats", include_str!("../benchmarks/floats.aura")),
         ("strings", include_str!("../benchmarks/strings.aura")),
+        ("lists", include_str!("../benchmarks/lists.aura")),
+        ("grid", include_str!("../benchmarks/grid.aura")),
     ];
     println!("{:<10}{:>14}{:>10}{:>10}", "", "tree-walker", "VM", "faster");
     for (name, source) in programs {

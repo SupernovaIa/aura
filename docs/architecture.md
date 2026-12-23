@@ -62,7 +62,7 @@ collapse into one). This is what lets Aura drop semicolons, Python/Ruby style.
 ### Precedence lives in the parser
 
 Each precedence level is its own function in the parser (`or`, `and`, `not`,
-`equality`, `comparison`, `term`, `factor`, `unary`, `primary`), each calling the next one
+`equality`, `comparison`, `term`, `factor`, `unary`, `index`, `primary`), each calling the next one
 up. Higher-precedence operators are parsed deeper in the tree, so they bind
 tighter. This is the standard recursive-descent technique.
 
@@ -85,7 +85,7 @@ caller's scopes come back when the call ends, whatever happens.
 
 The checker walks the whole AST once, with the same scope stack and function
 table as the interpreter, but it holds types instead of values. Besides the
-five types a program can write, it has two of its own: `Never`, the type of
+types a program can write, it has two of its own: `Never`, the type of
 `return`, `break` and `continue` (they fit anywhere, because nothing comes
 out of them), and `Unknown`, the type of something that already failed, which
 is accepted everywhere so one mistake is reported once.
@@ -128,12 +128,23 @@ the size of the function, not to its number of paths. A path that ends in
 join.
 
 At a loop, every variable it assigns becomes unknown, and the invariant is
-the only thing known about it. The body is then walked once, for any turn.
+the only thing known about it. The body is then walked once, for any turn. A
+`for` also has a position, unknown but between the start and the end.
+
+A list is an array plus a size (D23): `xs[i] = v` is a `store`, adding known
+items is one `store` each, and joining two unknown lists is a `lambda`. A
+list written as `[a, b]` keeps its items apart, so comparing it with another
+one or indexing it with a number needs no quantifier. What the array has
+outside the size is never looked at.
 
 The questions of the whole program go to one `z3` process, separated by
 `(reset)`. To prove a clause, Aura asks for values that meet the facts and
 break the clause: "unsat" means there are none, so it is proven, and "sat"
 comes with the counterexample.
+
+The random programs run on every small input. The first clause that a run
+breaks must be one that the verifier reported, since it proves each clause
+relying only on the ones before.
 
 To try the verifier on many more random programs than the tests do:
 `AURA_FUZZ=600 AURA_SEED=7 cargo test random -- --nocapture`.
@@ -154,6 +165,14 @@ Conditions compile to jumps, not to values: `if a < b and c` needs no `Bool`
 in a register. A loop's condition goes after its body, so each turn takes one
 jump.
 
+Numbers and objects (strings and lists) have separate registers. A list is
+shared by every register that holds it, and a change copies it only if it has
+another owner (`Rc::make_mut`). So a forgotten register would make every
+change copy the whole list: the compiler emits a `Drop` when it releases a
+register with a list, and a call empties its own registers when it returns.
+For the same reason, `grid[i][j] = v` takes the row out, changes it and puts it
+back. `xs = xs + [v]` has its own instruction.
+
 The VM keeps the registers of all calls in one array, and a call only moves
 where its part starts. It uses no native stack, so deep recursion ends in
 `E304`, never in a crash. Every instruction has a span next to it, which is
@@ -172,7 +191,7 @@ cargo test --release benchmark -- --ignored --nocapture
 `aura fmt` lexes with `tokenize_with_comments`, which keeps the comments
 the parser never sees, parses, and prints the AST back out. Literals are
 copied from the source by their span, so `1e3` and `"\t"` stay as written.
-Each block, `if`, `while` and call first tries its one-line form and falls
+Each block, `if`, loop, call and list first tries its one-line form and falls
 back to several lines when it doesn't fit in 100 columns or holds a comment.
 Comments are written in source order: those before an item go above it, the
 one at the end of its line after it, and any left at the end of a block

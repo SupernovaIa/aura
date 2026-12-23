@@ -1,0 +1,23 @@
+# Multiply two 80 x 80 matrices: lists inside lists.
+fn matrix(size: Int, seed: Int) -> [[Int]] {
+  var rows: [[Int]] = []
+  for i in 0..size {
+    var row: [Int] = []
+    for j in 0..size { row = row + [i * seed - j] }
+    rows = rows + [row]
+  }
+  rows
+}
+
+let size = 80
+let a = matrix(size, 3)
+let b = matrix(size, 7)
+var c = matrix(size, 0)
+for i in 0..size {
+  for j in 0..size {
+    c[i][j] = 0
+    for k in 0..size { c[i][j] = c[i][j] + a[i][k] * b[k][j] }
+  }
+}
+print c[0][0]
+print c[79][79]

@@ -1,6 +1,6 @@
 ---
 name: aura
-description: Write, check, run and format programs in Aura, a small statically typed language with Python/Ruby-flavored syntax (`.aura` files). Use when creating or editing `.aura` files, running the `aura` command, or fixing Aura errors (codes E101 to E408).
+description: Write, check, run and format programs in Aura, a small statically typed language with Python/Ruby-flavored syntax (`.aura` files). Use when creating or editing `.aura` files, running the `aura` command, or fixing Aura errors (codes E101 to E409).
 ---
 
 # Writing Aura
@@ -63,7 +63,35 @@ fn greet(who: String) {
 # `if` is an expression: both branches must have the same type
 let larger = if count > 5 { count } else { 5 }
 
-# One loop, `while`, with optional invariants, `break` and `continue`
+# Lists are values: changing `scores` never changes a copy of it
+var scores = [3, 9, 2]
+scores[0] = 4
+scores = scores + [7]
+var names: [String] = []  # an empty list needs its type
+print len(scores)
+
+# `for`: each item, each position and item, or a range (the end is left out)
+for score in scores { print score }
+for i, score in scores { scores[i] = score * 2 }
+for k in 0..3 { print k }
+
+# `forall` and `exists`, in contracts, invariants and asserts only
+fn max(xs: [Int]) -> Int
+  requires len(xs) > 0
+  ensures forall x in xs: x <= result
+  ensures exists x in xs: x == result
+{
+  var best = xs[0]
+  for i, x in xs
+    invariant forall j in 0..i: xs[j] <= best
+    invariant exists y in xs: y == best
+  {
+    if x > best { best = x }
+  }
+  best
+}
+
+# `while`, with optional invariants, `break` and `continue`
 var i = 0
 while i < 3
   invariant 0 <= i
@@ -83,13 +111,14 @@ The rules that matter:
 - Everything is an expression. A block `{ ... }` is a scope and its value is
   its last item; a function returns its body's last expression, and
   `return` leaves early.
-- The types are `Int`, `Float`, `Bool`, `String` and `Nil`. Write them only
-  on function signatures; everything else is inferred.
+- The types are `Int`, `Float`, `Bool`, `String`, `Nil` and lists (`[Int]`,
+  `[[Int]]`). Write them only on function signatures and on empty lists;
+  everything else is inferred.
 - Conditions and `and`, `or`, `not` take a `Bool`. `0`, `""` and `nil` are
   not false.
 - `==` and `!=` take two values of the same type, or two numbers.
   `< <= > >=` take numbers only.
-- `+` adds numbers or joins two strings. Nothing converts automatically:
+- `+` adds numbers, or joins two strings or two lists. Nothing converts automatically:
   there is no number-to-string conversion.
 - Functions live at the top level only, in any order (a call may come before
   the declaration). A function sees its parameters and the other functions,
@@ -101,6 +130,10 @@ The rules that matter:
 - An `if` without `else` is `nil`, and its value can't be used.
 - An inner block may reuse an outer name; the same block can't declare a
   name twice.
+- List positions start at 0; a negative index is an error. There are no
+  methods: add with `xs = xs + [v]`, change with `xs[i] = v`, and that is all.
+  `len` works on lists, not on strings.
+- A `for` reads its list once, at the start. Its names can't be assigned.
 - `print expr` is the only output.
 
 ## Contracts
@@ -109,17 +142,22 @@ The rules that matter:
   Several clauses must all hold. They are proven before the program runs, for
   every input.
 - A clause, like a loop `invariant`, is a `Bool` formula: values, names,
-  arithmetic, comparisons, `and`, `or`, `not`. No calls, `if` or blocks. For
-  "if a then b", write `not a or b`.
+  arithmetic, comparisons, `and`, `or`, `not`, lists, `len`, `forall`, `exists`.
+  No other calls, `if` or blocks. For "if a then b", write `not a or b`.
 - It sees only the parameters and, in an `ensures`, `result`. Its integers
   never overflow.
 - A call is seen only through the callee's contract. If a caller needs a fact
   about the result, the callee has to `ensures` it.
 - A loop is seen only through its `invariant` clauses, one per line. They must
-  hold before the first turn and after each one, and together with the exit condition it must imply
-  what comes next. Say everything you need about each variable the loop
+  hold before the first turn and after each one, and together with the exit
+  condition they must imply what comes next. Say everything you need about each variable the loop
   assigns: its bounds (`0 <= i and i <= n`) and its meaning
   (`total == i * (i + 1) // 2`).
+- In the invariants of a `for`, the position `i` means "the items before `i` are
+  done", and its bounds are already known. The item isn't available: write
+  `xs[k]` with `forall k in 0..i`. When the loop builds or changes a list, also
+  state its length: `invariant len(out) == i`, `invariant len(xs) == n`.
+- An index inside a clause must be in range for the clause to hold.
 - `assert clause` is proven where it stands and can be used afterwards. Use
   it as a step when the solver gives up (`E408`).
 
@@ -151,14 +189,20 @@ really happen:
 | `half(3)` when `half` takes a `Float` | `half(3.0)` | E215 |
 | `fn` inside a block or another function | declare it at the top level | E109 |
 | `elif` | `else if` | E106 |
+| `var xs = []` | `var xs: [Int] = []` | E217 |
+| `for i in n` | `for i in 0..n` | E218 |
+| `xs + 4` | `xs + [4]` | E203 |
+| `xs.append(4)` | `xs = xs + [4]` | E101 |
+| `xs[-1]` | `xs[len(xs) - 1]` | E306 |
+| `x = 0` inside `for x in xs` | `xs[i] = 0` with `for i, x in xs` | E221 |
 | `requires is_ok(x)` | the condition itself: `requires x > 0` | E401 |
 | `requires 0 <= x <= 9` | `requires 0 <= x and x <= 9` | E204 |
-| `{` on the line after `if` or `while` | `{` on the same line | E105 |
+| `{` on the line after `if`, `while` or `for` | `{` on the same line | E105 |
 
 ## Not in Aura yet
 
-Lists and maps, `for`, string conversion or formatting, reading input,
-function values, `match` and modules are planned but don't exist. Don't
+Maps, slices, removing items from a list, string conversion or formatting,
+`%`, reading input, function values, `match` and modules are planned but don't exist. Don't
 invent them: if a task needs one, say so.
 
 ## Error codes

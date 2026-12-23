@@ -134,12 +134,21 @@ implementation and runs the REPL.
 - [x] Measure what dropping proven checks would give: too little in a VM, so
       it moves to milestone 10
 
-## Milestone 9 — Richer data (next)
+## Milestone 9 — Richer data (in progress)
 
-- [ ] Decide Q10 (memory model)
-- [ ] Lists and dictionaries / maps
-- [ ] Indexing and iteration
-- [ ] Index bounds as implicit obligations
+Lists, designed in D23:
+
+- [x] Decide Q10 (memory model): values that are never shared
+- [x] Lists: literals, indexing, changing an item, `+`, `==`, `len`
+- [x] `for` over a list, its positions or a range, with invariants
+- [x] `forall` and `exists` in contracts, proven
+- [x] Small counterexamples
+- [x] Random programs with lists, for the verifier and the VM
+
+Maps:
+
+- [ ] Design: what reading a missing key does
+- [ ] Maps in every stage
 
 ## Milestone 10 — Native code
 
@@ -147,9 +156,9 @@ Stage 2 of D10.
 
 - [ ] Decide Q9 (native backend)
 - [ ] Native backend
-- [ ] Overflow and division by zero as implicit obligations (D12); drop the
-      runtime check when proven
-- [ ] Standard library basics (`len`, `input`, type conversions, ...)
+- [ ] Overflow, division by zero and index bounds as implicit obligations
+      (D12); drop the runtime check when proven
+- [ ] Standard library basics (`input`, type conversions, ...)
 
 ## Known problems
 
@@ -166,4 +175,5 @@ Things worth considering later, no commitment:
 - Pattern matching
 - A module / import system
 - Recursion with termination proofs
-- Quantifiers over collections in contracts (`forall`)
+- Slices, removing items from a list, `len` of a string
+- Knowing without an invariant that `xs[i] = v` keeps the length of `xs`

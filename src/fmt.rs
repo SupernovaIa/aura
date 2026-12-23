@@ -13,7 +13,7 @@
 //!   and blocks with several items always take several lines.
 //! - Each clause of a contract or a loop (`invariant`) goes on its own line,
 //!   one level in, and the body's `{` on the line after the last one.
-//! - A signature or a call stays on one line if it fits in 100 characters;
+//! - A signature, a call or a list stays on one line if it fits in 100 characters;
 //!   otherwise one element per line with a trailing comma. A list with a
 //!   comment inside is always split.
 //! - At most one blank line in a row, never at the start or end of a block,
@@ -21,7 +21,7 @@
 //! - A trailing comment is kept on its line. Trailing comments on
 //!   consecutive lines line up, two spaces after the longest line's code.
 
-use crate::ast::{BinaryOp, Expr, ExprKind, Function, LogicalOp, UnaryOp};
+use crate::ast::{BinaryOp, Expr, ExprKind, Function, Header, LogicalOp, Type, UnaryOp};
 use crate::diagnostic::{Diagnostic, Pos, Span};
 use crate::lexer::Lexer;
 use crate::parser::Parser;
@@ -163,6 +163,7 @@ fn has_construct(expr: &Expr) -> bool {
         ExprKind::Block(_)
         | ExprKind::If { .. }
         | ExprKind::While { .. }
+        | ExprKind::For { .. }
         | ExprKind::Function(_) => true,
         ExprKind::Unary { right, .. } => has_construct(right),
         ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
@@ -171,7 +172,13 @@ fn has_construct(expr: &Expr) -> bool {
         ExprKind::Grouping(inner) | ExprKind::Print(inner) | ExprKind::Assert(inner) => has_construct(inner),
         ExprKind::Declare { value, .. } | ExprKind::Assign { value, .. } => has_construct(value),
         ExprKind::Return(value) => value.as_deref().is_some_and(has_construct),
-        ExprKind::Call { args, .. } => args.iter().any(has_construct),
+        ExprKind::Call { args: parts, .. } | ExprKind::List { items: parts, .. } => {
+            parts.iter().any(has_construct)
+        }
+        ExprKind::Index { list, index } => has_construct(list) || has_construct(index),
+        ExprKind::AssignItem { indexes, value, .. } => {
+            indexes.iter().any(has_construct) || has_construct(value)
+        }
         _ => false,
     }
 }
@@ -197,6 +204,27 @@ pub fn logical_symbol(op: LogicalOp) -> &'static str {
         LogicalOp::And => "and",
         LogicalOp::Or => "or",
     }
+}
+
+/// `let name: Type = `, up to the value.
+fn declaration(name: &str, mutable: bool, annotation: Option<Type>) -> String {
+    let keyword = if mutable { "var" } else { "let" };
+    match annotation {
+        Some(ty) => format!("{} {}: {} = ", keyword, name, ty.name()),
+        None => format!("{} {} = ", keyword, name),
+    }
+}
+
+/// `for x in `, up to what it goes through.
+fn opening(keyword: &str, header: &Header) -> String {
+    match &header.second {
+        Some(second) => format!("{} {}, {} in ", keyword, header.first, second),
+        None => format!("{} {} in ", keyword, header.first),
+    }
+}
+
+fn quantifier(all: bool) -> &'static str {
+    if all { "forall" } else { "exists" }
 }
 
 struct Formatter {
@@ -331,6 +359,8 @@ impl Formatter {
             ExprKind::Block(_)
             | ExprKind::If { .. }
             | ExprKind::While { .. }
+            | ExprKind::For { .. }
+            | ExprKind::List { .. }
             | ExprKind::Call { .. } => {
                 if let Some(flat) = self.flat(expr)
                     && col + width(&flat) <= WIDTH
@@ -365,10 +395,33 @@ impl Formatter {
             ExprKind::Declare {
                 name,
                 mutable,
+                annotation,
+                value,
+            } => self.prefixed(&declaration(name, *mutable, *annotation), value, level, col),
+            ExprKind::Index { list, index } => {
+                let list = self.expr(list, level, col);
+                let index_col = advance(col, &list) + 1;
+                format!("{}[{}]", list, self.expr(index, level, index_col))
+            }
+            ExprKind::AssignItem {
+                name,
+                indexes,
                 value,
             } => {
-                let keyword = if *mutable { "var" } else { "let" };
-                self.prefixed(&format!("{} {} = ", keyword, name), value, level, col)
+                let mut place = name.clone();
+                for index in indexes {
+                    let index_col = advance(col, &place) + 1;
+                    place = format!("{}[{}]", place, self.expr(index, level, index_col));
+                }
+                place.push_str(" = ");
+                let col = advance(col, &place);
+                format!("{}{}", place, self.expr(value, level, col))
+            }
+            ExprKind::Quantifier { all, header, body } => {
+                let mut text = self.header(quantifier(*all), header, level, col);
+                text.push_str(": ");
+                let col = advance(col, &text);
+                format!("{}{}", text, self.expr(body, level, col))
             }
             ExprKind::Assign { name, value } => {
                 self.prefixed(&format!("{} = ", name), value, level, col)
@@ -380,6 +433,24 @@ impl Formatter {
 
     fn prefixed(&mut self, prefix: &str, value: &Expr, level: usize, col: usize) -> String {
         format!("{}{}", prefix, self.expr(value, level, col + width(prefix)))
+    }
+
+    fn header(&mut self, keyword: &str, header: &Header, level: usize, col: usize) -> String {
+        let mut text = self.prefixed(&opening(keyword, header), &header.over, level, col);
+        if let Some(end) = &header.end {
+            text.push_str("..");
+            let col = advance(col, &text);
+            text.push_str(&self.expr(end, level, col));
+        }
+        text
+    }
+
+    fn flat_header(&self, keyword: &str, header: &Header) -> Option<String> {
+        let mut text = format!("{}{}", opening(keyword, header), self.flat(&header.over)?);
+        if let Some(end) = &header.end {
+            text.push_str(&format!("..{}", self.flat(end)?));
+        }
+        Some(text)
     }
 
     fn infix(&mut self, left: &Expr, symbol: &str, right: &Expr, level: usize, col: usize) -> String {
@@ -415,10 +486,40 @@ impl Formatter {
             ExprKind::Declare {
                 name,
                 mutable,
+                annotation,
+                value,
+            } => format!("{}{}", declaration(name, *mutable, *annotation), self.flat(value)?),
+            ExprKind::Index { list, index } => format!("{}[{}]", self.flat(list)?, self.flat(index)?),
+            ExprKind::AssignItem {
+                name,
+                indexes,
                 value,
             } => {
-                let keyword = if *mutable { "var" } else { "let" };
-                format!("{} {} = {}", keyword, name, self.flat(value)?)
+                let mut text = name.clone();
+                for index in indexes {
+                    text.push_str(&format!("[{}]", self.flat(index)?));
+                }
+                format!("{} = {}", text, self.flat(value)?)
+            }
+            ExprKind::Quantifier { all, header, body } => {
+                format!("{}: {}", self.flat_header(quantifier(*all), header)?, self.flat(body)?)
+            }
+            ExprKind::List { items, .. } => {
+                if self.comment_in(expr.span) {
+                    return None;
+                }
+                let items: Option<Vec<String>> = items.iter().map(|item| self.flat(item)).collect();
+                format!("[{}]", items?.join(", "))
+            }
+            ExprKind::For {
+                header,
+                invariants,
+                body,
+            } => {
+                if !invariants.is_empty() || self.comment_in(expr.span) {
+                    return None;
+                }
+                format!("{} {}", self.flat_header("for", header)?, self.flat(body)?)
             }
             ExprKind::Assign { name, value } => format!("{} = {}", name, self.flat(value)?),
             ExprKind::Return(None) => "return".to_string(),
@@ -502,14 +603,31 @@ impl Formatter {
                     invariants.iter().map(|clause| ("invariant", clause)).collect();
                 self.with_clauses(text, condition.span.end.line, &clauses, body, level)
             }
-            ExprKind::Call { name, args } => {
-                let elements: Vec<(&Expr, Span)> = args.iter().map(|arg| (arg, arg.span)).collect();
-                let close = expr.span.end;
-                format!("{}({}", name, self.list(&elements, level, close, |f, arg, level| {
-                    f.expr(arg, level, level * INDENT.len())
-                }))
+            ExprKind::For {
+                header,
+                invariants,
+                body,
+            } => {
+                let text = self.header("for", header, level, col);
+                let last = header.end.as_ref().unwrap_or(&header.over);
+                let clauses: Vec<(&str, &Expr)> =
+                    invariants.iter().map(|clause| ("invariant", clause)).collect();
+                self.with_clauses(text, last.span.end.line, &clauses, body, level)
             }
-            _ => unreachable!("only blocks, if, while and calls expand"),
+            ExprKind::Call { args: parts, .. } | ExprKind::List { items: parts, .. } => {
+                let open = match &expr.kind {
+                    ExprKind::Call { name, .. } => format!("{}(", name),
+                    _ => "[".to_string(),
+                };
+                let elements: Vec<(&Expr, Span)> =
+                    parts.iter().map(|part| (part, part.span)).collect();
+                let list = self.list(&elements, level, expr.span.end, |f, part, level| {
+                    f.expr(part, level, level * INDENT.len())
+                });
+                let close = if open == "[" { "]" } else { ")" };
+                format!("{}{}{}", open, list, close)
+            }
+            _ => unreachable!("only blocks, if, loops, lists and calls expand"),
         }
     }
 
@@ -528,7 +646,7 @@ impl Formatter {
     }
 
     /// The elements of a split list, one per line with a trailing comma,
-    /// then the closing `)`. The caller writes the opening `(`.
+    /// up to where the closing `)` goes. The caller writes both brackets.
     fn list<T>(
         &mut self,
         elements: &[(T, Span)],
@@ -553,7 +671,7 @@ impl Formatter {
             text.push('\n');
         }
         text.push_str(&self.comments_before(close, inner));
-        text.push_str(&format!("{})", indent(level)));
+        text.push_str(&indent(level));
         text
     }
 
@@ -595,7 +713,7 @@ impl Formatter {
                 .map(|(param, text)| (text, param.span))
                 .collect();
             let list = self.list(&elements, 0, close, |_, text, _| text.clone());
-            format!("fn {}({}{}", function.name, list, return_type)
+            format!("fn {}({}){}", function.name, list, return_type)
         };
         // Function bodies always take several lines, unless empty.
         self.with_clauses(signature, close.line, &clauses, &function.body, 0)

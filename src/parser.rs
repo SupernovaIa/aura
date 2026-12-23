@@ -14,14 +14,17 @@
 //!   term       +  -
 //!   factor     *  /  //
 //!   unary      -
-//!   primary    literals, variables, calls, groupings, blocks, if, while
+//!   index      list[i]
+//!   primary    literals, variables, calls, groupings, lists, blocks, if,
+//!              while, for, forall, exists
 //!
 //! Every node gets the span from its first token to its last (D18). The
 //! parser stops at the first syntax error.
 
+use std::cell::OnceCell;
 use std::rc::Rc;
 
-use crate::ast::{BinaryOp, Expr, ExprKind, Function, LogicalOp, Param, Type, UnaryOp};
+use crate::ast::{BinaryOp, Expr, ExprKind, Function, Header, LogicalOp, Param, Type, UnaryOp};
 use crate::diagnostic::{Code, Diagnostic, Pos, Span};
 use crate::token::{Spanned, Token};
 
@@ -94,11 +97,18 @@ impl Parser {
                 self.advance();
                 let keyword = if mutable { "var" } else { "let" };
                 let (name, _) = self.ident(&format!("Expected a name after `{}`", keyword))?;
+                let annotation = if self.check(&Token::Colon) {
+                    self.advance();
+                    Some(self.type_name()?)
+                } else {
+                    None
+                };
                 self.expect(&Token::Assign, "Expected '=' after the name")?;
                 let value = self.expression()?;
                 let kind = ExprKind::Declare {
                     name,
                     mutable,
+                    annotation,
                     value: Box::new(value),
                 };
                 Ok(self.node(kind, start))
@@ -150,8 +160,72 @@ impl Parser {
                 }
                 self.function(start)
             }
-            _ => self.expression(),
+            _ => {
+                let expr = self.expression()?;
+                match self.check(&Token::Assign) {
+                    true => self.assign_item(expr, start),
+                    false => Ok(expr),
+                }
+            }
         }
+    }
+
+    /// `name[i][j] = value`, once `name[i][j]` has been read as a value.
+    fn assign_item(&mut self, place: Expr, start: Pos) -> Parsed<Expr> {
+        let mut indexes = Vec::new();
+        let mut rest = place;
+        let name = loop {
+            match rest.kind {
+                ExprKind::Index { list, index } => {
+                    indexes.insert(0, *index);
+                    rest = *list;
+                }
+                ExprKind::Variable(name) if !indexes.is_empty() => break name,
+                _ => {
+                    return Err(self
+                        .error(Code::E106, "Expected end of line, found `=`")
+                        .with_help("only a variable or an item of one (`xs[i]`) can be assigned"));
+                }
+            }
+        };
+        self.advance(); // '='
+        let value = Box::new(self.expression()?);
+        let kind = ExprKind::AssignItem {
+            name,
+            indexes,
+            value,
+        };
+        Ok(self.node(kind, start))
+    }
+
+    /// `x in list`, `i, x in list` or `i in a..b`.
+    fn header(&mut self, keyword: &str) -> Parsed<Header> {
+        let (first, _) = self.ident(&format!("Expected a name after `{}`", keyword))?;
+        let second = if self.check(&Token::Comma) {
+            self.advance();
+            Some(self.ident("Expected a name for the item after ','")?.0)
+        } else {
+            None
+        };
+        self.expect(&Token::In, "Expected `in` after the name")?;
+        let over = Box::new(self.expression()?);
+        let end = if self.check(&Token::DotDot) {
+            if second.is_some() {
+                return Err(self
+                    .error(Code::E104, "A range gives one value, not two")
+                    .with_help(format!("write `{} {} in ...`", keyword, first)));
+            }
+            self.advance();
+            Some(Box::new(self.expression()?))
+        } else {
+            None
+        };
+        Ok(Header {
+            first,
+            second,
+            over,
+            end,
+        })
     }
 
     /// `fn name(a: T, b: T) -> T`, its contract and `{ body }`; `-> T` is
@@ -242,30 +316,37 @@ impl Parser {
     }
 
     fn type_name(&mut self) -> Parsed<Type> {
+        if self.check(&Token::LBracket) {
+            self.advance();
+            let item = self.type_name()?;
+            self.expect(&Token::RBracket, "Expected ']' after the type of the items")?;
+            return Ok(Type::list(item));
+        }
         let (name, span) = self.ident("Expected a type")?;
         Type::from_name(&name).ok_or_else(|| {
             Diagnostic::new(Code::E111, span, format!("Unknown type '{}'", name))
-                .with_help("the types are Int, Float, Bool, String and Nil")
+                .with_help("the types are Int, Float, Bool, String and Nil, and lists of them, like [Int]")
         })
     }
 
-    /// `( expr, expr, ... )`, with newlines allowed inside.
-    fn arguments(&mut self) -> Parsed<Vec<Expr>> {
-        self.expect(&Token::LParen, "Expected '('")?;
-        let mut args = Vec::new();
+    /// The arguments of a call or the items of a list, after what opens them
+    /// and up to `close`, with newlines allowed inside.
+    fn elements(&mut self, close: &Token, message: &str) -> Parsed<Vec<Expr>> {
+        self.advance(); // what opens them
+        let mut elements = Vec::new();
         self.skip_newlines();
-        while !self.check(&Token::RParen) {
-            args.push(self.expression()?);
+        while !self.check(close) {
+            elements.push(self.expression()?);
             self.skip_newlines();
             if self.check(&Token::Comma) {
                 self.advance();
                 self.skip_newlines();
-            } else if !self.check(&Token::RParen) {
-                return Err(self.expected("Expected ',' or ')' in the arguments"));
+            } else if !self.check(close) {
+                return Err(self.expected(message));
             }
         }
-        self.advance(); // ')'
-        Ok(args)
+        self.advance(); // what closes them
+        Ok(elements)
     }
 
     fn expression(&mut self) -> Parsed<Expr> {
@@ -382,7 +463,25 @@ impl Parser {
             };
             return Ok(self.node(kind, start));
         }
-        self.primary()
+        self.index()
+    }
+
+    /// `list[i]`, `grid[i][j]`. The `[` goes on the same line: a line that
+    /// starts with one is a list of its own.
+    fn index(&mut self) -> Parsed<Expr> {
+        let start = self.start();
+        let mut expr = self.primary()?;
+        while self.check(&Token::LBracket) {
+            self.advance();
+            let index = self.expression()?;
+            self.expect(&Token::RBracket, "Expected ']' after the index")?;
+            let kind = ExprKind::Index {
+                list: Box::new(expr),
+                index: Box::new(index),
+            };
+            expr = self.node(kind, start);
+        }
+        Ok(expr)
     }
 
     fn primary(&mut self) -> Parsed<Expr> {
@@ -396,7 +495,7 @@ impl Parser {
             Token::Nil => ExprKind::Nil,
             Token::Ident(name) if self.peek_at(1) == &Token::LParen => {
                 self.advance(); // name
-                let args = self.arguments()?;
+                let args = self.elements(&Token::RParen, "Expected ',' or ')' in the arguments")?;
                 return Ok(self.node(ExprKind::Call { name, args }, start));
             }
             Token::Ident(name) => ExprKind::Variable(name),
@@ -409,6 +508,23 @@ impl Parser {
             Token::LBrace => return self.block(),
             Token::If => return self.if_expr(),
             Token::While => return self.while_expr(),
+            Token::For => return self.for_expr(),
+            Token::LBracket => {
+                let items = self.elements(&Token::RBracket, "Expected ',' or ']' in the list")?;
+                let kind = ExprKind::List {
+                    items,
+                    item: OnceCell::new(),
+                };
+                return Ok(self.node(kind, start));
+            }
+            Token::Forall | Token::Exists => {
+                let all = self.check(&Token::Forall);
+                self.advance();
+                let header = self.header(if all { "forall" } else { "exists" })?;
+                self.expect(&Token::Colon, "Expected ':' before the condition")?;
+                let body = Box::new(self.expression()?);
+                return Ok(self.node(ExprKind::Quantifier { all, header, body }, start));
+            }
             other => {
                 return Err(self.error(
                     Code::E104,
@@ -471,6 +587,31 @@ impl Parser {
         let start = self.start();
         self.advance(); // 'while'
         let condition = self.expression()?;
+        let (invariants, body) = self.loop_rest()?;
+        let kind = ExprKind::While {
+            condition: Box::new(condition),
+            invariants,
+            body: Box::new(body),
+        };
+        Ok(self.node(kind, start))
+    }
+
+    /// `for x in list (invariant expr)* { ... }`
+    fn for_expr(&mut self) -> Parsed<Expr> {
+        let start = self.start();
+        self.advance(); // 'for'
+        let header = self.header("for")?;
+        let (invariants, body) = self.loop_rest()?;
+        let kind = ExprKind::For {
+            header,
+            invariants,
+            body: Box::new(body),
+        };
+        Ok(self.node(kind, start))
+    }
+
+    /// The invariants and the body of a loop.
+    fn loop_rest(&mut self) -> Parsed<(Vec<Expr>, Expr)> {
         let (before_newlines, end_before) = (self.pos, self.prev_end);
         self.skip_newlines();
         // At the end of the input a clause or the body may still come: the
@@ -484,13 +625,7 @@ impl Parser {
         self.loop_depth += 1;
         let body = self.block();
         self.loop_depth -= 1;
-
-        let kind = ExprKind::While {
-            condition: Box::new(condition),
-            invariants,
-            body: Box::new(body?),
-        };
-        Ok(self.node(kind, start))
+        Ok((invariants, body?))
     }
 
     // --- Helpers ---

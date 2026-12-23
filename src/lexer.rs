@@ -75,6 +75,12 @@ impl Lexer {
                 '-' => self.pair('>', Token::Arrow, Token::Minus),
                 ':' => self.single(Token::Colon),
                 ',' => self.single(Token::Comma),
+                '[' => self.single(Token::LBracket),
+                ']' => self.single(Token::RBracket),
+                '.' if self.peek_next() == Some('.') => {
+                    self.advance();
+                    self.single(Token::DotDot)
+                }
                 '*' => self.single(Token::Star),
                 '/' => self.pair('/', Token::SlashSlash, Token::Slash),
                 '(' => self.single(Token::LParen),
@@ -100,11 +106,15 @@ impl Lexer {
                 c if c.is_alphabetic() || c == '_' => self.identifier(),
                 other => {
                     self.advance();
-                    return Err(Diagnostic::new(
+                    let error = Diagnostic::new(
                         Code::E101,
                         self.since(start),
                         format!("Unexpected character '{}'", other),
-                    ));
+                    );
+                    return Err(match other {
+                        '.' => error.with_help("there are no methods: `xs = xs + [item]` adds to a list and `len(xs)` counts its items"),
+                        _ => error,
+                    });
                 }
             };
             tokens.push(Spanned {
@@ -238,6 +248,10 @@ impl Lexer {
             "if" => Token::If,
             "else" => Token::Else,
             "while" => Token::While,
+            "for" => Token::For,
+            "in" => Token::In,
+            "forall" => Token::Forall,
+            "exists" => Token::Exists,
             "invariant" => Token::Invariant,
             "break" => Token::Break,
             "continue" => Token::Continue,

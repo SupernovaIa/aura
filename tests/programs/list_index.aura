@@ -1,0 +1,7 @@
+# The index is checked where it is used, after what was printed before
+let xs = [1, 2, 3]
+var i = 0
+while true {
+  print xs[i]
+  i = i + 2
+}

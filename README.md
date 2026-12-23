@@ -74,6 +74,23 @@ while i < n
   total = total + i
 }
 print total  # 15
+
+# Lists are values: a copy is independent. `forall` talks about every item
+fn doubled(xs: [Int]) -> [Int]
+  ensures len(result) == len(xs)
+  ensures forall i in 0..len(xs): result[i] == xs[i] * 2
+{
+  var out: [Int] = []
+  for i, x in xs
+    invariant len(out) == i
+    invariant forall k in 0..i: out[k] == xs[k] * 2
+  {
+    out = out + [x * 2]
+  }
+  out
+}
+
+print doubled([1, 2, 3])  # [2, 4, 6]
 ```
 
 Source files use the `.aura` extension.
@@ -92,13 +109,14 @@ Full documentation lives in [`docs/`](docs/):
 
 ## Status
 
-Milestones 1 to 8 are complete: numbers, strings, booleans, `let` / `var`
+Milestones 1 to 8 are complete, and lists from milestone 9: numbers, strings, booleans, `let` / `var`
 bindings, `if` / `else` and `while` as expressions, loop invariants, typed
 functions with recursion, a static type checker that reports
 every type error before running, errors with stable codes and positions
 (also as JSON), `aura check`, `aura fmt`, an Agent Skill, a REPL and file
 execution, and contracts (`requires` / `ensures` / `assert`) proven before the
-program runs, and a bytecode compiler and VM. Next are lists and maps.
+program runs, a bytecode compiler and VM, and lists with `for`, `forall` and
+`exists`. Next are maps.
 See the [roadmap](docs/roadmap.md) for details. Run the tests with
 `cargo test`.
 

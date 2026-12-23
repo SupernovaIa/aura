@@ -37,8 +37,8 @@ Press `Ctrl-D` to exit.
 
 Every value has a type, and Aura checks all of them before a program starts.
 If anything doesn't fit, nothing runs and you get every type error at once.
-You only write types on function signatures; everywhere else Aura works them
-out (`let pi = 3.14159` is a `Float`).
+You only write types on function signatures (and on an empty list); everywhere
+else Aura works them out (`let pi = 3.14159` is a `Float`).
 
 ```aura error
 let x = 1 + "a"  # error: Cannot add Int and String
@@ -69,6 +69,7 @@ Aura has these kinds of value:
 | String  | `"hello"`, `"line\nbreak"`  |
 | Boolean | `true`, `false`             |
 | Nil     | `nil`                       |
+| List    | `[1, 2, 3]`, `[]`           |
 
 Numbers come in two types: `Int` (signed 64-bit) and `Float` (64-bit). A number
 literal is an `Int` unless it has a `.` or an exponent, in which case it is a
@@ -128,8 +129,8 @@ let greeting = "Hello" + ", " + "world"
 print greeting  # Hello, world
 ```
 
-`+` requires both operands to be the same kind (two numbers or two strings);
-mixing them is an error.
+`+` requires both operands to be the same kind (two numbers, two strings or two
+lists of one type); mixing them is an error.
 
 ## Comparisons and booleans
 
@@ -240,6 +241,61 @@ while k < n
 }
 ```
 
+## Lists
+
+A list holds items of one type, in order. `[Int]` is the type of a list of
+`Int`s. Positions start at 0, and `len` says how many items there are.
+
+```aura
+var primes = [2, 3, 5]
+print primes[0]         # 2
+print len(primes)       # 3
+primes[0] = 1           # change an item
+primes = primes + [7]   # add one at the end
+print primes            # [1, 3, 5, 7]
+print primes == [1, 3]  # false
+```
+
+An empty list doesn't show its type. When nothing else says it, write it in the
+declaration:
+
+```aura
+var names: [String] = []
+names = names + ["Ada"]
+```
+
+Lists are values, like numbers: a copy is independent, and a function can't
+change the caller's list. Copying is cheap, since the items are only copied
+when one of the two changes.
+
+```aura
+var a = [1, 2, 3]
+let b = a
+a[0] = 9
+print b  # [1, 2, 3]
+```
+
+A list can hold lists, as in `[[1, 2], [3, 4]]`, and `grid[1][0] = 5` changes
+an item inside. An index below 0 or past the end is a runtime error.
+
+## for
+
+`for` goes through a list, or through a range of `Int`s that stops before its
+end. With two names, the first one is the position.
+
+```aura
+let words = ["zero", "one", "two"]
+for word in words { print word }
+for i, word in words {
+  if i > 0 { print word }
+}
+for i in 0..3 { print i }  # 0, 1, 2
+```
+
+`break`, `continue` and `invariant` work as in `while`. The list is read once,
+at the start: changing it inside doesn't change the loop. The names of a `for`
+can't be assigned.
+
 ## Functions
 
 Declare a function with `fn`, a type on every parameter and, after `->`, the
@@ -263,8 +319,8 @@ fn greet(name: String) {
 }
 ```
 
-The types you can write are `Int`, `Float`, `Bool`, `String` and `Nil`. The
-rules:
+The types you can write are `Int`, `Float`, `Bool`, `String`, `Nil` and lists,
+like `[Int]`. The rules:
 
 - Functions are declared at the top level only, and can be called before
   their declaration, so two functions can call each other.
@@ -318,7 +374,8 @@ doesn't prove anything: it checks contracts as it runs.
 - Several clauses of each kind are fine, and all must hold. Every `requires`
   goes before the first `ensures`.
 - A clause is a `Bool` made of values, names, arithmetic, comparisons, `and`,
-  `or` and `not`. It can't call functions or contain `if`, `while` or blocks.
+  `or`, `not`, lists and `len`, and `forall` and `exists` (below). It can't call
+  other functions or contain `if`, `while` or blocks.
   Loop invariants follow the same rule.
 - It sees only the parameters and, in an `ensures`, `result`.
 - Integers in a contract are exact: `a + b <= max` never overflows.
@@ -364,9 +421,36 @@ fn f(x: Int) -> Int
 }
 ```
 
+`forall` and `exists` talk about every item of a list, or about some item. They
+go through the same things as a `for`, and work only in contracts, invariants
+and asserts:
+
+```aura
+fn max(xs: [Int]) -> Int
+  requires len(xs) > 0
+  ensures forall x in xs: x <= result
+  ensures exists x in xs: x == result
+{
+  var best = xs[0]
+  for i, x in xs
+    invariant forall k in 0..i: xs[k] <= best
+    invariant exists y in xs: y == best
+  {
+    if x > best { best = x }
+  }
+  best
+}
+
+print max([3, 9, 2])  # 9
+```
+
+In the invariant of a `for`, the position `i` means "the items before `i` are
+done". When the loop ends, `i` is `len(xs)`, so what was true of the items
+before `i` is true of all of them. The item itself, `x`, isn't available there.
+
 See [what Aura guarantees](guarantees.md), and what it doesn't.
 
 ## What's not here yet
 
-Collections and `for` loops are on the
-[roadmap](roadmap.md) but not implemented yet.
+Maps, taking part of a list, removing items and converting to a string are not
+implemented yet. See the [roadmap](roadmap.md).

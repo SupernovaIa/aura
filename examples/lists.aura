@@ -1,0 +1,88 @@
+# D23 — lists, `for`, and contracts about every item
+
+var primes = [2, 3, 5]
+primes = primes + [7]
+print primes       # [2, 3, 5, 7]
+print len(primes)  # 4
+
+# A list is a value: `old` doesn't change
+let old = primes
+primes[0] = 1
+print old     # [2, 3, 5, 7]
+print primes  # [1, 3, 5, 7]
+
+# The result is in the list, and nothing in it is larger
+fn max(xs: [Int]) -> Int
+  requires len(xs) > 0
+  ensures forall x in xs: x <= result
+  ensures exists x in xs: x == result
+{
+  var best = xs[0]
+  for i, x in xs
+    invariant forall k in 0..i: xs[k] <= best
+    invariant exists y in xs: y == best
+  {
+    if x > best { best = x }
+  }
+  best
+}
+
+print max(primes)  # 7
+
+# Where `target` is, or -1 when it isn't there. The list must be in order
+fn find(xs: [Int], target: Int) -> Int
+  requires forall i in 0..len(xs): forall j in 0..i: xs[j] <= xs[i]
+  ensures -1 <= result and result < len(xs)
+  ensures result == -1 or xs[result] == target
+  ensures result >= 0 or (forall x in xs: x != target)
+{
+  var low = 0
+  var high = len(xs)
+  while low < high
+    invariant 0 <= low and low <= high and high <= len(xs)
+    invariant forall i in 0..low: xs[i] < target
+    invariant forall i in high..len(xs): xs[i] > target
+  {
+    let mid = low + (high - low) // 2
+    if xs[mid] == target { return mid }
+    if xs[mid] < target { low = mid + 1 } else { high = mid }
+  }
+  -1
+}
+
+print find([1, 3, 5, 7, 9], 7)  # 3
+print find([1, 3, 5, 7, 9], 4)  # -1
+
+# Insertion sort: the result is in order
+fn sorted(xs: [Int]) -> [Int]
+  ensures len(result) == len(xs)
+  ensures forall i in 0..len(result): forall j in 0..i: result[j] <= result[i]
+{
+  var out = xs
+  for n in 0..len(xs)
+    invariant len(out) == len(xs)
+    invariant forall i in 0..n: forall j in 0..i: out[j] <= out[i]
+  {
+    let item = out[n]
+    var hole = n
+    while hole > 0 and out[hole - 1] > item
+      invariant 0 <= hole and hole <= n
+      invariant len(out) == len(xs)
+      invariant forall i in 0..n + 1: forall j in 0..i: out[j] <= out[i] or i == n and hole == n
+      invariant forall i in hole + 1..n + 1: out[i] > item
+    {
+      out[hole] = out[hole - 1]
+      hole = hole - 1
+    }
+    out[hole] = item
+  }
+  out
+}
+
+print sorted([5, 2, 9, 1])  # [1, 2, 5, 9]
+
+# A list of lists
+var grid: [[Int]] = []
+for row in 0..2 { grid = grid + [[row, row + 1, row + 2]] }
+grid[1][2] = 0
+print grid  # [[0, 1, 2], [1, 2, 0]]

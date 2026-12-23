@@ -986,3 +986,116 @@ if c {
 ";
     assert_eq!(formatted(source), expected);
 }
+
+// --- Lists (D23) ---
+
+#[test]
+fn lists_are_values() {
+    assert_eq!(output("var a = [1, 2]\nlet b = a\na[0] = 9\na = a + [3]\nprint a\nprint b"), "[9, 2, 3]\n[1, 2]\n");
+    assert_eq!(output("fn f(xs: [Int]) -> [Int] {\n  var ys = xs\n  ys[0] = 0\n  ys\n}\nlet a = [1, 2]\nprint f(a)\nprint a"), "[0, 2]\n[1, 2]\n");
+    assert_eq!(output("var g = [[1], [2]]\nlet row = g[0]\ng[1] = row\ng[0][0] = 5\nprint g\nprint row"), "[[5], [1]]\n[1]\n");
+    assert_eq!(output("var g = [[1], [2]]\nlet h = g\ng[1][0] = 7\nprint h\nprint g"), "[[1], [2]]\n[[1], [7]]\n");
+}
+
+#[test]
+fn list_operations() {
+    assert_eq!(output("print [1, 2] + [3]\nprint len([1, 2])\nprint [\"a\\n\"] + []\nprint [[1.5], []]"), "[1, 2, 3]\n2\n[\"a\\n\"]\n[[1.5], []]\n");
+    assert_eq!(output("let xs = [1, 2]\nprint xs == [1, 2]\nprint xs != [1]\nprint [] == xs\nprint [[1]] == [[2]]"), "true\ntrue\nfalse\nfalse\n");
+    // As with any Float, a NaN isn't equal to itself.
+    assert_eq!(output("let h = 1e308 * 10.0\nlet n = [h - h]\nprint n == n\nprint [0.0] == [-0.0]"), "false\ntrue\n");
+    assert_eq!(output("var xs = [1]\nxs = xs + xs\nxs = [0] + xs\nxs = xs + [len(xs), xs[0]]\nprint xs"), "[0, 1, 1, 3, 0]\n");
+    assert_eq!(output("print [\n  1,\n  2,\n]\nlet x = [7]\n[1, 2]\nprint x[0]"), "[1, 2]\n7\n");
+}
+
+#[test]
+fn an_empty_list_takes_its_type_from_its_place() {
+    output("fn f(xs: [Int]) -> [String] {\n  if len(xs) > 0 { return [] }\n  []\n}\nprint f([])\nvar g = [[1], []]\ng[0] = []\ng = []\nlet h = if true { [] } else { [1] }\nlet i = if true { [1] } else { [] }\nlet j: [[Int]] = [[]]");
+    assert_eq!(located("var xs = []"), (Code::E217, 1, 10));
+    assert_eq!(located("print len([])"), (Code::E217, 1, 11));
+    assert_eq!(located("let xs: [Int] = [1.5]"), (Code::E220, 1, 18));
+    assert_eq!(located("let x: Int = 1.5"), (Code::E209, 1, 14));
+}
+
+#[test]
+fn list_types_are_checked() {
+    assert_eq!(located("print [1, \"a\"]"), (Code::E220, 1, 11));
+    assert_eq!(located("print [nil]"), (Code::E220, 1, 8));
+    assert_eq!(located("let x = 1\nprint x[0]"), (Code::E218, 2, 7));
+    assert_eq!(located("print len(\"abc\")"), (Code::E218, 1, 11));
+    assert_eq!(located("print len([1], [2])"), (Code::E214, 1, 7));
+    assert_eq!(located("print [1][true]"), (Code::E219, 1, 11));
+    assert_eq!(located("var xs = [1]\nxs[0] = 1.5"), (Code::E209, 2, 9));
+    assert_eq!(located("let xs = [1]\nxs[0] = 2"), (Code::E207, 2, 1));
+    assert_eq!(located("fn f(xs: [Int]) { xs[0] = 1 }"), (Code::E208, 1, 19));
+    assert_eq!(located("print [1] == [1.0]"), (Code::E220, 1, 15));
+    assert_eq!(located("let a = [1]\nlet b = [1.0]\nprint a == b"), (Code::E204, 3, 7));
+    assert_eq!(located("print [1] < [2]"), (Code::E204, 1, 7));
+    assert_eq!(located("fn len(x: Int) -> Int { x }"), (Code::E213, 1, 4));
+    assert_eq!(located("f()[0] = 1"), (Code::E106, 1, 8));
+    assert!(error("let xs = [1]\nprint xs + 2").contains("put it in a list"));
+    assert!(error("let xs = [1]\nxs.append(2)").contains("no methods"));
+}
+
+#[test]
+fn an_index_out_of_range_stops_the_program() {
+    assert_eq!(located("let xs = [1, 2]\nprint xs[2]"), (Code::E306, 2, 10));
+    assert_eq!(located("let xs = [1, 2]\nprint xs[-1]"), (Code::E306, 2, 10));
+    assert_eq!(located("var g = [[1], [2]]\ng[1][5] = 0"), (Code::E306, 2, 6));
+    assert_eq!(located("var g = [[1], [2]]\ng[5][5] = 0"), (Code::E306, 2, 3));
+    assert!(error("let xs = [1, 2]\nprint xs[2]").contains("for a list with 2 items (help: indexes go from 0 to 1)"));
+    assert!(error("let xs: [Int] = []\nprint xs[0]").contains("an empty list"));
+}
+
+#[test]
+fn for_loops() {
+    assert_eq!(output("for x in [1, 2] { print x }\nfor i, s in [\"a\", \"b\"] {\n  print i\n  print s\n}\nfor i in 2..4 { print i }\nfor i in 4..2 { print i }"), "1\n2\n0\na\n1\nb\n2\n3\n");
+    assert_eq!(output("for i in 0..9 {\n  if i == 1 { continue }\n  if i == 3 { break }\n  print i\n}"), "0\n2\n");
+    // What it goes through is read once.
+    assert_eq!(output("var xs = [1, 2]\nfor i, x in xs {\n  xs[1] = 9\n  xs = xs + [x]\n}\nprint xs\nvar n = 2\nfor i in 0..n {\n  if n < 9 { n = n + 1 }\n}\nprint n"), "[1, 9, 1, 2]\n4\n");
+    let limit = "var n = 0\nfor i in 9223372036854775805..9223372036854775807 { n = n + 1 }\nprint n";
+    assert_eq!(output(limit), "2\n");
+}
+
+#[test]
+fn for_headers_are_checked() {
+    assert_eq!(located("for i in 3 { print i }"), (Code::E218, 1, 10));
+    assert_eq!(located("for i in 0..1.5 { print i }"), (Code::E219, 1, 13));
+    assert_eq!(located("for x in [1] { x = 2 }"), (Code::E221, 1, 16));
+    assert_eq!(located("for i, i in [1] { print i }"), (Code::E206, 1, 1));
+    assert_eq!(located("for i, x in 0..3 { print i }"), (Code::E104, 1, 14));
+    assert_eq!(located("for x in [1] { let y = x }\nprint x"), (Code::E201, 2, 7));
+    // An invariant sees the position, not the item.
+    assert_eq!(located("for i, x in [1]\n  invariant x > 0\n{}"), (Code::E201, 2, 13));
+}
+
+#[test]
+fn quantifiers_are_checked_as_they_run() {
+    let program = "let xs = [1, 2, 3]\nassert forall x in xs: x > 0\nassert exists i, x in xs: x == 3 and i == 2\nassert not (exists i in 0..3: xs[i] == 4)\nassert forall i in 5..2: false\nassert (forall x in xs: x < 3) == false";
+    output(program);
+    assert_eq!(located("assert forall x in [1, 2]: x < 2"), (Code::E407, 1, 8));
+    // Every item has to work, even after one that decides.
+    assert_eq!(located("let xs = [1]\nassert exists i in 0..2: xs[i] == 1"), (Code::E306, 2, 29));
+    assert_eq!(located("print forall x in [1]: x > 0"), (Code::E409, 1, 7));
+    assert_eq!(located("assert exists x in [1]: print x"), (Code::E104, 1, 25));
+    assert_eq!(located("fn f(n: Int)\n  requires len([n + 1]) == 1\n{}\nf(9223372036854775807)"), (Code::E405, 2, 17));
+    // Their names hide the ones outside.
+    output("let x = 5\nassert (forall x in [1]: x == 1) and x == 5");
+}
+
+#[test]
+fn the_repl_waits_for_a_list_to_close() {
+    assert!(crate::needs_more("let xs = [1,\n"));
+    assert!(crate::needs_more("let xs = [1\n"));
+    assert!(crate::needs_more("for x in [1]\n"));
+    assert!(!crate::needs_more("let xs = [1]\n"));
+}
+
+#[test]
+fn fmt_lists_and_loops() {
+    let source = "var  xs:[Int]=[ 1,2 , ]\nxs[ 0 ]=xs [1]\nfor i,x in xs invariant i>=0 {print x}\nfor i in 0 .. len( xs ) {\nprint i }\nassert forall i in 0..2:exists x in xs:x==xs[i]";
+    let expected = "var xs: [Int] = [1, 2]\nxs[0] = xs[1]\nfor i, x in xs\n  invariant i >= 0\n{\n  print x\n}\nfor i in 0..len(xs) { print i }\nassert forall i in 0..2: exists x in xs: x == xs[i]\n";
+    assert_eq!(formatted(source), expected);
+    let long = format!("let xs = [{}]", ["1000000"; 12].join(", "));
+    assert_eq!(formatted(&long), format!("let xs = [\n{}]\n", "  1000000,\n".repeat(12)));
+    assert_eq!(formatted("let xs = [ # first\n  1, # one\n  2\n]"), "let xs = [\n  # first\n  1,  # one\n  2,\n]\n");
+}

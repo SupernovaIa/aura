@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
-use crate::ast::{BinaryOp, Expr, ExprKind, Function, LogicalOp, Type, UnaryOp};
+use crate::ast::{BinaryOp, Expr, ExprKind, Function, Header, LogicalOp, Type, UnaryOp};
 use crate::checker::Global;
 use crate::contract;
 use crate::diagnostic::{Code, Diagnostic, Span};
@@ -26,6 +26,9 @@ pub enum Value {
     Str(String),
     Bool(bool),
     Nil,
+    /// The type of its items and the items. Copying one only copies the
+    /// reference: whoever changes it makes its own copy first, if needed.
+    List(Type, Rc<Vec<Value>>),
 }
 
 /// Equality promotes across the numeric types (`1 == 1.0` is true), matching
@@ -38,6 +41,7 @@ impl PartialEq for Value {
             (Value::Str(a), Value::Str(b)) => a == b,
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Nil, Value::Nil) => true,
+            (Value::List(_, a), Value::List(_, b)) => a == b,
             // Any pair involving a Float (or an Int/Float mix) compares as f64.
             _ => match (self.as_f64(), other.as_f64()) {
                 (Some(a), Some(b)) => a == b,
@@ -58,6 +62,14 @@ impl fmt::Display for Value {
             Value::Str(s) => write!(f, "{}", s),
             Value::Bool(b) => write!(f, "{}", b),
             Value::Nil => write!(f, "nil"),
+            Value::List(_, items) => {
+                write!(f, "[")?;
+                for (i, item) in items.iter().enumerate() {
+                    let comma = if i > 0 { ", " } else { "" };
+                    write!(f, "{}{}", comma, contract::literal(item))?;
+                }
+                write!(f, "]")
+            }
         }
     }
 }
@@ -73,7 +85,7 @@ impl Value {
         }
     }
 
-    fn type_name(&self) -> &'static str {
+    fn type_name(&self) -> String {
         self.ty().name()
     }
 
@@ -84,18 +96,12 @@ impl Value {
             Value::Str(_) => Type::String,
             Value::Bool(_) => Type::Bool,
             Value::Nil => Type::Nil,
+            Value::List(item, _) => Type::list(*item),
         }
     }
 
     fn has_type(&self, ty: Type) -> bool {
-        matches!(
-            (self, ty),
-            (Value::Int(_), Type::Int)
-                | (Value::Float(_), Type::Float)
-                | (Value::Str(_), Type::String)
-                | (Value::Bool(_), Type::Bool)
-                | (Value::Nil, Type::Nil)
-        )
+        self.ty() == ty
     }
 }
 
@@ -127,6 +133,20 @@ fn internal(span: Span, message: impl Into<String>) -> Signal {
         Diagnostic::new(Code::E300, span, message)
             .with_help("this is a bug in Aura: the type checker should have caught it"),
     )
+}
+
+pub fn out_of_range(index: impl fmt::Display, len: usize, span: Span) -> Diagnostic {
+    let items = match len {
+        0 => "an empty list".to_string(),
+        1 => "a list with 1 item".to_string(),
+        n => format!("a list with {} items", n),
+    };
+    let message = format!("Index {} is out of range for {}", index, items);
+    let diagnostic = Diagnostic::new(Code::E306, span, message);
+    match len {
+        0 => diagnostic,
+        n => diagnostic.with_help(format!("indexes go from 0 to {}", n - 1)),
+    }
 }
 
 pub fn too_many_calls(name: &str, span: Span) -> Diagnostic {
@@ -324,6 +344,7 @@ impl Interpreter {
                 name,
                 mutable,
                 value,
+                ..
             } => {
                 let value = self.evaluate(value)?;
                 let scope = self.scopes.last_mut().expect("there is always a scope");
@@ -425,6 +446,37 @@ impl Interpreter {
                 }
                 Ok(Value::Nil)
             }
+            ExprKind::AssignItem {
+                name,
+                indexes,
+                value,
+            } => self.assign_item(name, indexes, value, span),
+            ExprKind::List { items, item } => {
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    values.push(self.evaluate(item)?);
+                }
+                match item.get() {
+                    Some(item) => Ok(Value::List(*item, Rc::new(values))),
+                    None => Err(internal(span, "The type of this list isn't known")),
+                }
+            }
+            ExprKind::Index { list, index } => {
+                let items = self.items(list)?;
+                let i = self.int(index)?;
+                match usize::try_from(i).ok().and_then(|i| items.get(i)) {
+                    Some(item) => Ok(item.clone()),
+                    None => Err(out_of_range(i, items.len(), index.span).into()),
+                }
+            }
+            ExprKind::Quantifier { .. } => {
+                Err(internal(span, "This only works in a contract"))
+            }
+            ExprKind::For {
+                header,
+                invariants,
+                body,
+            } => self.for_each(header, invariants, body),
             ExprKind::Break => Err(Signal::Break),
             ExprKind::Continue => Err(Signal::Continue),
             // Registered by `run` before anything executes.
@@ -440,7 +492,111 @@ impl Interpreter {
         }
     }
 
+    fn items(&mut self, list: &Expr) -> Result<Rc<Vec<Value>>, Signal> {
+        match self.evaluate(list)? {
+            Value::List(_, items) => Ok(items),
+            other => Err(internal(list.span, format!("Expected a list, found {}", other.type_name()))),
+        }
+    }
+
+    fn int(&mut self, expr: &Expr) -> Result<i64, Signal> {
+        match self.evaluate(expr)? {
+            Value::Int(n) => Ok(n),
+            other => Err(internal(expr.span, format!("Expected an Int, found {}", other.type_name()))),
+        }
+    }
+
+    /// The indexes are evaluated first, then the value, and then the item is
+    /// written in whatever the variable holds by then.
+    fn assign_item(&mut self, name: &str, indexes: &[Expr], value: &Expr, span: Span) -> Eval {
+        let mut positions = Vec::new();
+        for index in indexes {
+            positions.push((self.int(index)?, index.span));
+        }
+        let value = self.evaluate(value)?;
+        let Some(Binding { value: place, mutable: true }) = self.lookup_mut(name) else {
+            return Err(internal(span, format!("Cannot assign to '{}'", name)));
+        };
+        let mut place = place;
+        for (i, index_span) in positions {
+            let Value::List(_, items) = place else {
+                return Err(internal(span, "Only a list can be indexed"));
+            };
+            let len = items.len();
+            place = match usize::try_from(i).ok().filter(|i| *i < len) {
+                Some(i) => &mut Rc::make_mut(items)[i],
+                None => return Err(out_of_range(i, len, index_span).into()),
+            };
+        }
+        if !value.has_type(place.ty()) {
+            return Err(internal(span, format!("Cannot put {} here", value.type_name())));
+        }
+        *place = value;
+        Ok(Value::Nil)
+    }
+
+    fn for_each(&mut self, header: &Header, invariants: &[Expr], body: &Expr) -> Eval {
+        let (list, start, end) = match &header.end {
+            Some(end) => (None, self.int(&header.over)?, self.int(end)?),
+            None => {
+                let list = self.items(&header.over)?;
+                let end = list.len() as i64;
+                (Some(list), 0, end)
+            }
+        };
+        let constant = |value: Value| Binding {
+            value,
+            mutable: false,
+        };
+        let mut i = start;
+        loop {
+            // The names of this turn. An invariant sees only the position.
+            let mut scope = HashMap::new();
+            if let Some(name) = header.index_name() {
+                scope.insert(name.to_string(), constant(Value::Int(i)));
+            }
+            self.scopes.push(scope);
+            let mut result = Ok(Value::Nil);
+            for invariant in invariants {
+                match self.holds(invariant) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let error = Diagnostic::new(Code::E303, invariant.span, "Loop invariant violated");
+                        result = Err(error.into());
+                        break;
+                    }
+                    Err(error) => {
+                        result = Err(error.into());
+                        break;
+                    }
+                }
+            }
+            if result.is_ok() && i < end {
+                if let (Some(name), Some(list), Some(scope)) =
+                    (header.item_name(), &list, self.scopes.last_mut())
+                {
+                    scope.insert(name.to_string(), constant(list[i as usize].clone()));
+                }
+                result = self.evaluate(body);
+            }
+            self.scopes.pop();
+            match result {
+                Err(Signal::Break) => break,
+                Err(Signal::Continue) | Ok(_) => {}
+                Err(signal) => return Err(signal),
+            }
+            if i >= end {
+                break;
+            }
+            i += 1;
+        }
+        Ok(Value::Nil)
+    }
+
     fn call(&mut self, name: &str, args: &[Expr], span: Span) -> Eval {
+        if let ("len", [list]) = (name, args) {
+            return Ok(Value::Int(self.items(list)?.len() as i64));
+        }
         let function = match self.functions.get(name) {
             Some(function) => Rc::clone(function),
             None => return Err(internal(span, format!("Undefined function '{}'", name))),
@@ -650,6 +806,10 @@ impl Interpreter {
     fn add(left: &Value, right: &Value) -> Op {
         match (left, right) {
             (Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{}{}", a, b))),
+            (Value::List(item, a), Value::List(_, b)) => {
+                let items = a.iter().chain(b.iter()).cloned().collect();
+                Ok(Value::List(*item, Rc::new(items)))
+            }
             (Value::Str(_), _) | (_, Value::Str(_)) => Err(Self::mismatch("add", left, right)),
             _ => Self::arithmetic(left, right, i64::checked_add, |a, b| a + b, "add"),
         }

@@ -21,7 +21,7 @@ A character that isn't part of Aura's syntax.
 let price = 10 $
 ```
 
-Remove it. Aura has no `$`, `%`, `&`, `[` or `;`.
+Remove it. Aura has no `$`, `%`, `&` or `;`.
 
 ## E102 — `!` used for negation
 
@@ -59,7 +59,7 @@ Check for a missing value or an extra closing bracket.
 ## E105 — Expected token
 
 A specific token is missing: the message says which (`(`, `)`, `{`, `}`,
-`=`, `:`, `,` or a name).
+`[`, `]`, `=`, `:`, `,`, `in` or a name).
 
 ```aura
 fn half(x Float) -> Float { x / 2.0 }
@@ -85,7 +85,7 @@ print 1
 break
 ```
 
-Use them inside a `while` body, or remove them.
+Use them inside a loop's body, or remove them.
 
 ## E108 — `return` outside a function
 
@@ -119,7 +119,8 @@ Give each parameter its own name.
 
 ## E111 — Unknown type
 
-The types are `Int`, `Float`, `Bool`, `String` and `Nil`.
+The types are `Int`, `Float`, `Bool`, `String` and `Nil`, and lists of them,
+like `[Int]`.
 
 ```aura
 fn f(x: Number) { }
@@ -299,6 +300,63 @@ fn answer() -> Int { "42" }
 Return the declared type, or change the signature. If a function without a
 return type gives a value, add `-> Type` to its signature.
 
+## E217 — Empty list without a type
+
+Nothing says what `[]` is a list of.
+
+```aura
+var found = []
+```
+
+Write the type in the declaration: `var found: [Int] = []`. It isn't needed
+where the type is known, as in an argument or an assignment.
+
+## E218 — Not a list
+
+Only a list has positions, a length, and items for a `for` to go through. A
+string isn't a list.
+
+```aura
+let total = 10
+for i in total { print i }
+```
+
+To count, use a range: `for i in 0..total`.
+
+## E219 — An index must be an Int
+
+This includes the start and the end of a range.
+
+```aura
+let xs = [1, 2, 3]
+print xs[1.0]
+```
+
+Use an `Int`. `//` between two `Int`s gives one, and `/` never does.
+
+## E220 — Item of the wrong type
+
+Every item of a list has the same type, and none is `nil`. There is no
+promotion: an `Int` doesn't fit in a list of `Float`s.
+
+```aura
+let xs = [1.5, 2]
+```
+
+Write every item in the same type: `[1.5, 2.0]`.
+
+## E221 — Assigning to the name of a `for`
+
+The loop gives those names their value on each turn.
+
+```aura
+var xs = [1, 2, 3]
+for x in xs { x = x * 2 }
+```
+
+To change the list, assign its item: `for i, x in xs { xs[i] = x * 2 }`. To
+work with another value, copy it into a `var`.
+
 ## E300 — Internal type error
 
 The interpreter found a type error while running. The type checker should
@@ -364,11 +422,24 @@ print nan < 1.0
 
 Avoid operations that give NaN, such as subtracting infinity from itself.
 
+## E306 — Index out of range
+
+Positions go from 0 to `len(xs) - 1`. A negative index doesn't count from the
+end.
+
+```aura
+let xs = [1, 2, 3]
+print xs[3]
+```
+
+Check it first (`if i < len(xs)`), or go through the list with `for`. The last
+item is `xs[len(xs) - 1]`.
+
 ## E401 — Not allowed in a contract
 
 A `requires`, an `ensures` or an `invariant` is a formula: values, names,
-arithmetic, comparisons, `and`, `or`, `not` and parentheses. It can't call
-functions or contain blocks, `if` or `while` (D19).
+arithmetic, comparisons, `and`, `or`, `not`, parentheses, lists, `len`,
+`forall` and `exists`. It can't call other functions or contain blocks, `if` or `while` (D19).
 
 ```aura
 fn double(x: Int) -> Int { x * 2 }
@@ -473,7 +544,8 @@ Fix the code before it, or the `assert`. Here it fails when `x` is 0 or less.
 ## E408 — The solver gave up
 
 Z3 could neither prove the clause nor find a case where it fails. It usually
-means multiplying variables together.
+means multiplying variables together, or a `forall` or an `exists` that needs a
+step in between.
 
 ```aura
 fn f(a: Int, b: Int, c: Int)
@@ -485,3 +557,15 @@ fn f(a: Int, b: Int, c: Int)
 
 Add an `assert` with a simpler step before it, or write a simpler clause. The
 clause may still be true, or false.
+
+## E409 — `forall` or `exists` outside a contract
+
+They are for contracts, invariants and asserts, which can talk about every
+item at once. Ordinary code uses a `for` (D23).
+
+```aura
+let xs = [1, 2, 3]
+let all_positive = forall x in xs: x > 0
+```
+
+Write a function with a loop, and use the `forall` in its `ensures`.

@@ -18,12 +18,12 @@ NEWLINE    = "\n"                          (item separator)
 ```
 
 Keywords (reserved, not usable as identifiers): `true`, `false`, `nil`,
-`print`, `let`, `var`, `if`, `else`, `while`, `invariant`, `break`,
-`continue`, `and`, `or`, `not`, `fn`, `return`, `requires`, `ensures`,
+`print`, `let`, `var`, `if`, `else`, `while`, `for`, `in`, `invariant`,
+`forall`, `exists`, `break`, `continue`, `and`, `or`, `not`, `fn`, `return`, `requires`, `ensures`,
 `assert`.
 
 Type names in signatures are plain identifiers: `Int`, `Float`, `Bool`,
-`String`, `Nil`.
+`String`, `Nil`. `len` is an ordinary identifier that already names a function.
 
 A lone `!` is a lexing error that points to `not` (D15); `!=` is fine.
 
@@ -39,8 +39,8 @@ items       = ( item ( NEWLINE+ item )* )? ;
 
 item        = "print" expression
             | "assert" expression
-            | ( "let" | "var" ) IDENT "=" expression
-            | IDENT "=" expression
+            | ( "let" | "var" ) IDENT ( ":" TYPE )? "=" expression
+            | IDENT ( "[" expression "]" )* "=" expression
             | "break" | "continue"              -- only inside a loop
             | "return" expression?              -- only inside a function
             | function                          -- only at the top level
@@ -50,7 +50,7 @@ function    = "fn" IDENT "(" NEWLINE* params? ")" ( "->" TYPE )? NEWLINE* contra
 contract    = ( "requires" expression NEWLINE* )* ( "ensures" expression NEWLINE* )* ;
 params      = param ( NEWLINE* "," NEWLINE* param )* ( NEWLINE* "," )? NEWLINE* ;
 param       = IDENT ":" TYPE ;
-TYPE        = "Int" | "Float" | "Bool" | "String" | "Nil" ;
+TYPE        = "Int" | "Float" | "Bool" | "String" | "Nil" | "[" TYPE "]" ;
 ```
 
 Contract clauses, invariants and asserts are parsed as any expression; the checker then
@@ -74,22 +74,31 @@ comparison  = term ( ( "<" | "<=" | ">" | ">=" ) term )* ;
 term        = factor ( ( "+" | "-" ) factor )* ;
 factor      = unary ( ( "*" | "/" | "//" ) unary )* ;
 unary       = "-" unary
-            | primary ;
+            | index ;
+index       = primary ( "[" expression "]" )* ;
 primary     = INT | FLOAT | STRING | IDENT
             | "true" | "false" | "nil"
             | call
             | "(" expression ")"
-            | block | if | while ;
+            | list | block | if | while | for
+            | quantifier ;                      -- only in contracts
 
-call        = IDENT "(" NEWLINE* ( expression ( NEWLINE* "," NEWLINE* expression )*
-              ( NEWLINE* "," )? NEWLINE* )? ")" ;
+call        = IDENT "(" elements ")" ;
+list        = "[" elements "]" ;
+elements    = NEWLINE* ( expression ( NEWLINE* "," NEWLINE* expression )*
+              ( NEWLINE* "," )? NEWLINE* )? ;
 
 block       = "{" NEWLINE* items NEWLINE* "}" ;
 if          = "if" expression block ( NEWLINE* "else" ( if | block ) )? ;
 while       = "while" expression ( NEWLINE* invariants )? block ;
+for         = "for" each ( NEWLINE* invariants )? block ;
+quantifier  = ( "forall" | "exists" ) each ":" expression ;
+each        = IDENT ( "," IDENT )? "in" expression      -- a list
+            | IDENT "in" expression ".." expression ;   -- a range
 invariants  = ( "invariant" expression NEWLINE* )+ ;
 ```
 
 Binary operators are left-associative; unary operators are right-associative.
 `not` binds looser than comparisons, as in Python: `not a == b` is
-`not (a == b)`.
+`not (a == b)`. The condition of a `forall` or an `exists` extends as far as it
+can. A `[` indexes only what comes before it on the same line.

@@ -11,17 +11,20 @@
 //!   and after any one turn, and it is all that is known afterwards about the
 //!   variables the loop assigns.
 //! - Operations that can stop the program (overflow, division by zero,
-//!   ordering a NaN) keep their runtime check, so the code after them may
+//!   ordering a NaN, an index out of range) keep their runtime check, so the code after them may
 //!   rely on having passed it.
+//!
+//! A list is an array of items, one per integer, and a size (D23). What the
+//! array has outside the size means nothing, and nothing can look at it.
 //!
 //! The code at the top level is verified like the body of a function.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::ast::{BinaryOp, Expr, ExprKind, Function, LogicalOp, Type, UnaryOp};
+use crate::ast::{BinaryOp, Expr, ExprKind, Function, Header, LogicalOp, Type, UnaryOp};
 use crate::contract;
-use crate::diagnostic::{Code, Diagnostic, Span};
+use crate::diagnostic::{Code, Diagnostic, Pos, Span};
 use crate::solver::{self, Answer, Question};
 
 pub enum Failure {
@@ -55,7 +58,8 @@ pub fn verify(items: &[Expr]) -> Result<(), Failure> {
     claims.append(&mut verifier.claims);
 
     let questions: Vec<Question> = claims.iter_mut().map(Claim::question).collect();
-    let answers = solver::ask(&questions).map_err(Failure::Tool)?;
+    let mut answers = solver::ask(&questions).map_err(Failure::Tool)?;
+    smaller(&claims, questions, &mut answers)?;
 
     // The same clause can fail on several ways out: one error is enough.
     let mut seen = HashSet::new();
@@ -76,6 +80,37 @@ pub fn verify(items: &[Expr]) -> Result<(), Failure> {
     }
 }
 
+/// Counterexamples with lists tend to have thousands of items. Ask again for
+/// each one with short lists and small numbers, and use it if there is one.
+fn smaller(
+    claims: &[Claim],
+    questions: Vec<Question>,
+    answers: &mut [Answer],
+) -> Result<(), Failure> {
+    let mut again = Vec::new();
+    let mut places = Vec::new();
+    for (i, (claim, mut question)) in claims.iter().zip(questions).enumerate() {
+        let terms = || claim.names.iter().chain(&claim.params).map(|(_, term)| term);
+        if matches!(answers[i], Answer::Refuted(_))
+            && terms().any(|term| matches!(term.ty, Type::List(_)))
+        {
+            for term in terms() {
+                for limit in small(&term.smt, term.ty, SHOWN) {
+                    question.script.push_str(&format!("(assert {})\n", limit));
+                }
+            }
+            again.push(question);
+            places.push(i);
+        }
+    }
+    for (place, answer) in places.into_iter().zip(solver::ask(&again).map_err(Failure::Tool)?) {
+        if matches!(answer, Answer::Refuted(_)) {
+            answers[place] = answer;
+        }
+    }
+    Ok(())
+}
+
 /// Something that must be proven, and how to report it if it can't be.
 struct Claim {
     script: String,
@@ -88,9 +123,9 @@ struct Claim {
     message: String,
     help: String,
     /// The names in the clause, and their values as SMT terms.
-    names: Vec<(String, String)>,
+    names: Vec<(String, Term)>,
     /// The enclosing function's parameters that the clause doesn't mention.
-    params: Vec<(String, String)>,
+    params: Vec<(String, Term)>,
     /// Whether the facts leave out something that is true of the real
     /// program, so the counterexample may be impossible.
     loose: bool,
@@ -105,7 +140,7 @@ impl Claim {
                 .names
                 .iter()
                 .chain(&self.params)
-                .map(|(_, term)| term.clone())
+                .flat_map(|(_, term)| parts(&term.smt, term.ty, SHOWN))
                 .collect(),
         }
     }
@@ -128,21 +163,20 @@ impl Claim {
             }
             Answer::Refuted(values) => values,
         };
-        let list = |names: &[(String, String)], values: &[String]| -> String {
+        let mut values = values.into_iter();
+        let mut list = |names: &[(String, Term)]| -> String {
             let pairs: Vec<String> = names
                 .iter()
-                .zip(values)
-                .map(|((name, _), value)| format!("{} = {}", name, value))
+                .map(|(name, term)| format!("{} = {}", name, shown(term.ty, SHOWN, &mut values)))
                 .collect();
             pairs.join(", ")
         };
-        let (own, params) = values.split_at(self.names.len());
         let mut message = self.message;
-        if !own.is_empty() {
-            message.push_str(&format!(" ({})", list(&self.names, own)));
+        if !self.names.is_empty() {
+            message.push_str(&format!(" ({})", list(&self.names)));
         }
-        if !params.is_empty() {
-            message.push_str(&format!(" when {}", list(&self.params, params)));
+        if !self.params.is_empty() {
+            message.push_str(&format!(" when {}", list(&self.params)));
         }
         let help = if self.loose {
             format!(
@@ -161,11 +195,18 @@ impl Claim {
 struct Term {
     smt: String,
     ty: Type,
+    /// The items of a list written as one (`[a, b]`), which make it simpler
+    /// to work with than a list of which only the size is known.
+    items: Option<Vec<String>>,
 }
 
 impl Term {
     fn new(smt: impl Into<String>, ty: Type) -> Self {
-        Term { smt: smt.into(), ty }
+        Term {
+            smt: smt.into(),
+            ty,
+            items: None,
+        }
     }
 
     fn nil() -> Self {
@@ -183,13 +224,211 @@ impl Term {
     }
 }
 
-fn sort(ty: Type) -> &'static str {
-    match ty {
+fn sort(ty: Type) -> String {
+    let name = match ty {
+        Type::List(item) => return format!("(Seq_ {})", sort(*item)),
         Type::Int => "Int",
         Type::Float => "(_ FloatingPoint 11 53)",
         Type::Bool | Type::Nil => "Bool",
         Type::String => "String",
+    };
+    name.to_string()
+}
+
+// --- Lists ---
+
+/// What a script needs before it can talk about lists.
+const LISTS: &str =
+    "(declare-datatypes ((Seq_ 1)) ((par (T) ((seq_ (items (Array Int T)) (size Int))))))\n";
+
+fn size(list: &str) -> String {
+    format!("(size {})", list)
+}
+
+fn item(list: &str, index: &str) -> String {
+    format!("(select (items {}) {})", list, index)
+}
+
+fn within(low: &str, value: &str, end: &str) -> String {
+    format!("(and (<= {} {}) (< {} {}))", low, value, value, end)
+}
+
+/// A name for something bound inside a formula, that nothing in `parts` uses.
+fn bound(parts: &[&str]) -> String {
+    let taken = parts
+        .iter()
+        .flat_map(|part| part.split(|c: char| !c.is_ascii_alphanumeric()))
+        .filter_map(|word| word.strip_prefix('q')?.parse::<u32>().ok())
+        .max();
+    format!("q{}", taken.map_or(0, |n| n + 1))
+}
+
+/// A list from its array and its size. It says its type because the solver
+/// can't tell which one it is with lists inside lists.
+fn seq(array: &str, size: &str, ty: Type) -> String {
+    format!("((as seq_ {}) {} {})", sort(ty), array, size)
+}
+
+/// `[a, b]`.
+fn list(items: Vec<String>, ty: Type) -> Term {
+    let mut array = nothing(ty);
+    for (i, item) in items.iter().enumerate() {
+        array = format!("(store {} {} {})", array, i, item);
     }
+    Term {
+        smt: seq(&array, &items.len().to_string(), Type::list(ty)),
+        ty: Type::list(ty),
+        items: Some(items),
+    }
+}
+
+/// An array whose items don't matter.
+fn nothing(item: Type) -> String {
+    let filler = match item {
+        Type::Int => "0".to_string(),
+        Type::Float => float(0.0).smt,
+        Type::Bool | Type::Nil => "false".to_string(),
+        Type::String => "\"\"".to_string(),
+        Type::List(inner) => seq(&nothing(*inner), "0", item),
+    };
+    format!("((as const (Array Int {})) {})", sort(item), filler)
+}
+
+/// `left + right`, of lists.
+fn concat(left: &Term, right: &Term) -> Term {
+    let (l, r) = (&left.smt, &right.smt);
+    let smt = match (&left.items, &right.items, left.ty) {
+        (Some(items), _, _) if items.is_empty() => return right.clone(),
+        (_, Some(items), _) if items.is_empty() => return left.clone(),
+        (Some(a), Some(b), Type::List(item)) => {
+            return list(a.iter().chain(b).cloned().collect(), *item);
+        }
+        (None, Some(added), _) => {
+            let mut array = format!("(items {})", l);
+            for (i, item) in added.iter().enumerate() {
+                array = format!("(store {} (+ (size {}) {}) {})", array, l, i, item);
+            }
+            seq(&array, &format!("(+ (size {}) {})", l, added.len()), left.ty)
+        }
+        _ => {
+            let q = bound(&[l, r]);
+            let first = item(l, &q);
+            let second = item(r, &format!("(- {} (size {}))", q, l));
+            let array = format!("(lambda (({q} Int)) (ite (< {q} (size {l})) {first} {second}))");
+            seq(&array, &format!("(+ (size {}) (size {}))", l, r), left.ty)
+        }
+    };
+    Term::new(smt, left.ty)
+}
+
+/// `left == right`, of any type.
+fn equal(left: &Term, right: &Term) -> String {
+    let (l, r) = (&left.smt, &right.smt);
+    let inner = match left.ty {
+        Type::Float => return format!("(fp.eq {} {})", l, r),
+        Type::List(inner) => *inner,
+        _ => return format!("(= {} {})", l, r),
+    };
+    let same = |index: &str| {
+        equal(
+            &Term::new(item(l, index), inner),
+            &Term::new(item(r, index), inner),
+        )
+    };
+    let sizes = format!("(= (size {}) (size {}))", l, r);
+    match left.items.as_ref().or(right.items.as_ref()) {
+        Some(items) => (0..items.len()).fold(sizes, |all, i| and(&all, &same(&i.to_string()))),
+        None => {
+            let q = bound(&[l, r]);
+            let range = within("0", &q, &size(l));
+            and(&sizes, &format!("(forall (({} Int)) (=> {} {}))", q, range, same(&q)))
+        }
+    }
+}
+
+/// `list[path...] = value`: the list with that one item changed.
+fn changed(list: &str, ty: Type, path: &[String], value: &str) -> String {
+    let Some((index, rest)) = path.split_first() else {
+        return value.to_string();
+    };
+    let Type::List(inner) = ty else {
+        unreachable!("the checker only lets lists be indexed")
+    };
+    let new = changed(&item(list, index), *inner, rest, value);
+    let array = format!("(store (items {}) {} {})", list, index, new);
+    seq(&array, &size(list), ty)
+}
+
+/// What is true of every value of a type: Ints and sizes have limits.
+fn limits(value: &str, ty: Type) -> Option<String> {
+    match ty {
+        Type::Int => Some(in_range(value)),
+        Type::List(inner) => {
+            let sizes = size_in_range(value);
+            let q = bound(&[value]);
+            let one = item(value, &q);
+            Some(match limits(&one, *inner) {
+                Some(items) => and(
+                    &sizes,
+                    &format!("(forall (({} Int)) (! {} :pattern ({})))", q, items, one),
+                ),
+                None => sizes,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn size_in_range(list: &str) -> String {
+    format!("(<= 0 (size {}) {})", list, i64::MAX)
+}
+
+/// How many items of a list a counterexample shows.
+const SHOWN: usize = 6;
+
+/// The terms to ask for, to show a value: of a list, its size and its first
+/// items, fewer the deeper they are.
+fn parts(smt: &str, ty: Type, most: usize) -> Vec<String> {
+    let Type::List(inner) = ty else {
+        return vec![smt.to_string()];
+    };
+    let mut found = vec![size(smt)];
+    for i in 0..most {
+        found.extend(parts(&item(smt, &i.to_string()), *inner, most.div_ceil(2)));
+    }
+    found
+}
+
+/// What makes a value small enough to read at a glance.
+fn small(smt: &str, ty: Type, most: usize) -> Vec<String> {
+    match ty {
+        Type::Int => vec![format!("(<= (- 100) {} 100)", smt)],
+        Type::List(inner) => {
+            let mut found = vec![format!("(<= (size {}) {})", smt, most)];
+            for i in 0..most {
+                found.extend(small(&item(smt, &i.to_string()), *inner, most.div_ceil(2)));
+            }
+            found
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// A value as Aura writes it, from the values of its `parts`.
+fn shown(ty: Type, most: usize, values: &mut impl Iterator<Item = String>) -> String {
+    let mut next = || values.next().unwrap_or_else(|| "?".to_string());
+    let Type::List(inner) = ty else { return next() };
+    let Ok(size) = next().parse::<usize>() else {
+        return "?".to_string();
+    };
+    let mut items: Vec<String> = (0..most)
+        .map(|_| shown(*inner, most.div_ceil(2), values))
+        .collect();
+    items.truncate(size);
+    if size > most {
+        items.push(format!("... {} more", size - most));
+    }
+    format!("[{}]", items.join(", "))
 }
 
 fn float(x: f64) -> Term {
@@ -311,11 +550,12 @@ fn binary(left: &Term, op: BinaryOp, right: &Term) -> (String, Term) {
         };
     }
 
-    // What is left is joining strings, and comparing two values of one type.
+    // What is left is joining, and comparing two values of one type.
     match op {
+        Add if matches!(left.ty, Type::List(_)) => (always(), concat(left, right)),
+        NotEqual => (always(), Term::new(not(&equal(left, right)), Type::Bool)),
         Add => (always(), Term::new(format!("(str.++ {} {})", l, r), Type::String)),
-        NotEqual => (always(), Term::new(format!("(not (= {} {}))", l, r), Type::Bool)),
-        _ => (always(), Term::new(format!("(= {} {})", l, r), Type::Bool)),
+        _ => (always(), Term::new(equal(left, right), Type::Bool)),
     }
 }
 
@@ -324,6 +564,29 @@ fn negate(right: &Term) -> Term {
         (Type::Float, _) => Term::new(format!("(fp.neg {})", right.smt), Type::Float),
         (_, Some(n)) if n < 0 => Term::new((-n).to_string(), Type::Int),
         _ => Term::new(format!("(- {})", right.smt), Type::Int),
+    }
+}
+
+/// `list[index]`, and what must be true for it to work.
+fn at(list: &Term, index: &Term) -> (String, Term) {
+    let Type::List(ty) = list.ty else {
+        unreachable!("the checker only lets lists be indexed")
+    };
+    let known = list.items.as_ref().zip(index.number());
+    let value = known.and_then(|(items, i)| items.get(usize::try_from(i).ok()?));
+    match value {
+        Some(value) => ("true".to_string(), Term::new(value.as_str(), *ty)),
+        None => (
+            within("0", &index.smt, &size(&list.smt)),
+            Term::new(item(&list.smt, &index.smt), *ty),
+        ),
+    }
+}
+
+fn len(list: &Term) -> Term {
+    match &list.items {
+        Some(items) => Term::new(items.len().to_string(), Type::Int),
+        None => Term::new(size(&list.smt), Type::Int),
     }
 }
 
@@ -369,6 +632,66 @@ fn formula(expr: &Expr, names: &dyn Fn(&str) -> Term) -> (String, Term) {
             let (works, value) = binary(&left, *op, &right);
             (and(&and(&left_works, &right_works), &works), value)
         }
+        ExprKind::List { items, item } => {
+            let mut works = fine();
+            let mut values = Vec::new();
+            for item in items {
+                let (item_works, value) = formula(item, names);
+                works = and(&works, &item_works);
+                // An Int without limits doesn't fit in a list.
+                if value.ty == Type::Int && value.number().is_none() {
+                    works = and(&works, &in_range(&value.smt));
+                }
+                values.push(value.smt);
+            }
+            let ty = *item.get().expect("the checker knows its type");
+            (works, list(values, ty))
+        }
+        ExprKind::Index { list, index } => {
+            let (list_works, list) = formula(list, names);
+            let (index_works, index) = formula(index, names);
+            let (works, value) = at(&list, &index);
+            (and(&and(&list_works, &index_works), &works), value)
+        }
+        ExprKind::Call { args, .. } => {
+            let (works, list) = formula(&args[0], names);
+            (works, len(&list))
+        }
+        ExprKind::Quantifier { all, header, body } => {
+            let (mut works, over) = formula(&header.over, names);
+            let (start, end) = match &header.end {
+                Some(end) => {
+                    let (end_works, end) = formula(end, names);
+                    works = and(&works, &end_works);
+                    (over.smt.clone(), end.smt)
+                }
+                None => ("0".to_string(), size(&over.smt)),
+            };
+            // No other quantifier in this clause starts here.
+            let Pos { line, column, .. } = expr.span.start;
+            let name = format!("i_{}_{}", line, column);
+            let index = Term::new(name.as_str(), Type::Int);
+            let (body_works, body) = formula(body, &|other| {
+                if header.index_name() == Some(other) {
+                    index.clone()
+                } else if header.item_name() == Some(other) {
+                    at(&over, &index).1
+                } else {
+                    names(other)
+                }
+            });
+            let range = within(&start, &name, &end);
+            let every = |fact: &str| format!("(forall (({} Int)) (=> {} {}))", name, range, fact);
+            // Every value has to work, even after one that decides.
+            if body_works != "true" {
+                works = and(&works, &every(&body_works));
+            }
+            let value = match all {
+                true => every(&body.smt),
+                false => format!("(exists (({} Int)) (and {} {}))", name, range, body.smt),
+            };
+            (works, Term::new(value, Type::Bool))
+        }
         _ => unreachable!("the checker only lets formulas through (E401)"),
     }
 }
@@ -386,8 +709,11 @@ struct State {
 
 struct Loop<'a> {
     invariants: &'a [Expr],
-    /// How many scopes were open when the loop started.
+    /// How many scopes were open when the loop started, with the one that
+    /// has the position of a `for`.
     depth: usize,
+    /// The name of that position, and its value in the next turn.
+    next: Option<(String, Term)>,
     /// The state at each `break`.
     breaks: Vec<State>,
 }
@@ -396,6 +722,9 @@ struct Loop<'a> {
 /// through it ends in `return`, `break` or `continue`. The state means
 /// nothing after a `None`.
 type Eval = Option<Term>;
+
+/// What a turn of a `for` adds: see `Verifier::turn`.
+type Each<'a> = (Option<(String, Term)>, Option<(&'a str, Term)>);
 
 struct Verifier<'a> {
     functions: &'a HashMap<String, Rc<Function>>,
@@ -503,18 +832,17 @@ impl<'a> Verifier<'a> {
         let (works, value) = formula(clause, &|name| find(name).expect("checked before"));
         let goal = and(&works, &value.smt);
 
-        let shown: Vec<(String, String)> = contract::names(clause)
+        let shown: Vec<(String, Term)> = contract::names(clause)
             .into_iter()
             .filter_map(|name| Some((name.to_string(), find(name)?)))
             .filter(|(_, term)| term.ty != Type::Nil)
-            .map(|(name, term)| (name, term.smt))
             .collect();
-        let params: Vec<(String, String)> = match self.current {
+        let params: Vec<(String, Term)> = match self.current {
             Some(_) => self.state.scopes[0]
                 .iter()
                 .filter(|(_, term)| term.ty != Type::Nil)
-                .map(|(name, term)| (name.clone(), term.smt.clone()))
                 .filter(|param| !shown.contains(param))
+                .cloned()
                 .collect(),
             None => Vec::new(),
         };
@@ -523,8 +851,11 @@ impl<'a> Verifier<'a> {
         for fact in &self.state.facts {
             script.push_str(&format!("(assert {})\n", fact));
         }
+        if script.contains("(size ") || goal.contains("(size ") || script.contains("Seq_") {
+            script.insert_str(0, LISTS);
+        }
         // With plain numbers there is nothing to doubt: `divide(7, 0)`.
-        let fixed = params.is_empty() && shown.iter().all(|(_, term)| !term.starts_with('v'));
+        let fixed = params.is_empty() && shown.iter().all(|(_, term)| !term.smt.starts_with('v'));
         // The solver doesn't know which Float an Int becomes.
         let converts = script.contains("(to_float ") || goal.contains("(to_float ");
         self.claims.push(Claim {
@@ -551,10 +882,9 @@ impl<'a> Verifier<'a> {
         let name = format!("v{}", self.count);
         self.declarations
             .push_str(&format!("(declare-const {} {})\n", name, sort(ty)));
-        if ty == Type::Int {
-            // True of every Int, whatever the path.
-            self.declarations
-                .push_str(&format!("(assert {})\n", in_range(&name)));
+        if let Some(limits) = limits(&name, ty) {
+            // True of every value of its type, whatever the path.
+            self.declarations.push_str(&format!("(assert {})\n", limits));
         }
         Term::new(name, ty)
     }
@@ -572,7 +902,10 @@ impl<'a> Verifier<'a> {
             sort(term.ty),
             term.smt
         ));
-        Term::new(name, term.ty)
+        Term {
+            smt: name,
+            ..term
+        }
     }
 
     // --- Variables ---
@@ -640,6 +973,11 @@ impl<'a> Verifier<'a> {
     fn choose(&mut self, first: &str, a: Term, b: Term) -> Term {
         if a == b {
             return a;
+        }
+        if let Type::List(_) = a.ty
+            && a.smt == b.smt
+        {
+            return Term::new(a.smt, a.ty);
         }
         let ty = a.ty;
         self.named(Term::new(format!("(ite {} {} {})", first, a.smt, b.smt), ty))
@@ -734,6 +1072,55 @@ impl<'a> Verifier<'a> {
                 self.assign(name, value);
                 Some(Term::nil())
             }
+            ExprKind::AssignItem {
+                name,
+                indexes,
+                value,
+            } => {
+                let mut path = Vec::new();
+                for index in indexes {
+                    let index = self.expr(index)?;
+                    path.push(self.named(index));
+                }
+                let value = self.expr(value)?;
+                let value = self.named(value);
+                let list = self.lookup(name);
+                let mut place = list.clone();
+                for index in &path {
+                    let (works, inner) = at(&place, index);
+                    self.assume(works);
+                    place = inner;
+                }
+                let path: Vec<String> = path.into_iter().map(|index| index.smt).collect();
+                let new = changed(&list.smt, list.ty, &path, &value.smt);
+                let new = self.named(Term::new(new, list.ty));
+                self.assign(name, new);
+                Some(Term::nil())
+            }
+            ExprKind::List { items, item } => {
+                let mut values = Vec::new();
+                for item in items {
+                    let value = self.expr(item)?;
+                    values.push(self.named(value).smt);
+                }
+                let ty = *item.get().expect("the checker knows its type");
+                Some(list(values, ty))
+            }
+            ExprKind::Index { list, index } => {
+                let list = self.expr(list)?;
+                let list = self.named(list);
+                let index = self.expr(index)?;
+                let index = self.named(index);
+                let (works, value) = at(&list, &index);
+                Some(self.checked(works, value))
+            }
+            ExprKind::Call { name, args } if name == "len" => {
+                let list = self.expr(&args[0])?;
+                let list = self.named(list);
+                let len = len(&list);
+                Some(self.checked("true".to_string(), len))
+            }
+            ExprKind::Quantifier { .. } => unreachable!("only in contracts"),
             ExprKind::Assert(clause) => {
                 let names = self.visible();
                 self.claim(
@@ -776,6 +1163,11 @@ impl<'a> Verifier<'a> {
                 invariants,
                 body,
             } => self.repeat(condition, invariants, body),
+            ExprKind::For {
+                header,
+                invariants,
+                body,
+            } => self.for_each(header, invariants, body),
             ExprKind::Break => {
                 if let Some(current) = self.loops.last_mut() {
                     let mut state = self.state.clone();
@@ -807,6 +1199,13 @@ impl<'a> Verifier<'a> {
         if value.ty == Type::Int && value.number().is_none() {
             let value = self.named(value);
             self.assume(in_range(&value.smt));
+            return value;
+        }
+        if let Type::List(_) = value.ty
+            && value.items.is_none()
+        {
+            let value = self.named(value);
+            self.assume(size_in_range(&value.smt));
             return value;
         }
         value
@@ -861,6 +1260,70 @@ impl<'a> Verifier<'a> {
         invariants: &'a [Expr],
         body: &'a Expr,
     ) -> Eval {
+        self.start_loop(invariants);
+        self.forget(&[condition, body]);
+        self.rely_on(invariants);
+        let base = self.state.facts.len();
+
+        // The parser doesn't let the condition jump out of this loop.
+        let condition = self.expr(condition)?;
+        let condition = self.named(condition);
+        let mut exit = self.state.clone();
+
+        self.assume(condition.smt.clone());
+        exit.facts.push(not(&condition.smt));
+        self.turn(invariants, body, None, base, exit);
+        Some(Term::nil())
+    }
+
+    /// `for`: also one turn for all of them, at any position. The list and
+    /// the ends of a range are the ones there were before the first one.
+    fn for_each(&mut self, header: &'a Header, invariants: &'a [Expr], body: &'a Expr) -> Eval {
+        let over = self.expr(&header.over)?;
+        let over = self.named(over);
+        let (start, end) = match &header.end {
+            Some(end) => {
+                let end = self.expr(end)?;
+                (over.clone(), self.named(end))
+            }
+            None => (Term::new("0", Type::Int), len(&over)),
+        };
+
+        self.state.scopes.push(Vec::new());
+        if let Some(name) = header.index_name() {
+            self.declare(name, start.clone());
+        }
+        self.start_loop(invariants);
+        self.forget(&[body]);
+        let position = self.unknown(Type::Int);
+        self.state.loose = true;
+        let i = &position.smt;
+        if let Some(name) = header.index_name() {
+            self.assign(name, position.clone());
+        }
+        self.assume(format!("(<= {} {})", start.smt, i));
+        // A range that ends before it starts has no turns.
+        self.assume(format!("(or (<= {} {}) (= {} {}))", i, end.smt, i, start.smt));
+        self.rely_on(invariants);
+        let base = self.state.facts.len();
+
+        let mut exit = self.state.clone();
+        exit.facts.push(format!("(>= {} {})", i, end.smt));
+        self.assume(format!("(< {} {})", i, end.smt));
+        let next = self.named(Term::new(format!("(+ {} 1)", i), Type::Int));
+        let next = header.index_name().map(|name| (name.to_string(), next));
+        let item = header.item_name().map(|name| {
+            let (_, value) = at(&over, &position);
+            (name, self.checked("true".to_string(), value))
+        });
+        let item = item.map(|(name, value)| (name, self.named(value)));
+        self.turn(invariants, body, Some((next, item)), base, exit);
+        self.state.scopes.pop();
+        Some(Term::nil())
+    }
+
+    /// Every invariant must hold when a loop starts.
+    fn start_loop(&mut self, invariants: &'a [Expr]) {
         for invariant in invariants {
             let names = self.visible();
             self.claim(
@@ -872,11 +1335,14 @@ impl<'a> Verifier<'a> {
                 "fix the values the loop starts with, or the invariant".to_string(),
             );
         }
+    }
 
-        // Forget what the loop changes: this is now the start of any turn.
+    /// Forget what a loop changes, to stand at the start of any turn.
+    fn forget(&mut self, parts: &[&Expr]) {
         let mut assigned = Vec::new();
-        assignments(condition, &mut assigned);
-        assignments(body, &mut assigned);
+        for part in parts {
+            assignments(part, &mut assigned);
+        }
         for name in assigned {
             // A name declared inside the loop isn't in scope yet.
             let known = self.visible().iter().any(|(other, _)| *other == name);
@@ -887,42 +1353,55 @@ impl<'a> Verifier<'a> {
                 self.state.loose = true;
             }
         }
+    }
+
+    fn rely_on(&mut self, invariants: &'a [Expr]) {
         for invariant in invariants {
             let holds = self.clause(invariant, None);
             self.assume(holds);
         }
-        let base = self.state.facts.len();
+    }
 
-        // The parser doesn't let the condition jump out of this loop.
-        let condition = self.expr(condition)?;
-        let condition = self.named(condition);
-        let mut exit = self.state.clone();
-
-        self.assume(condition.smt.clone());
+    /// One turn of a loop, from its state at the start of the body, and then
+    /// the state after the loop: `exit`, or any `break`. A `for` gives the
+    /// name of its position with its next value, and its item.
+    fn turn(
+        &mut self,
+        invariants: &'a [Expr],
+        body: &'a Expr,
+        each: Option<Each<'a>>,
+        base: usize,
+        mut exit: State,
+    ) {
+        let (next, item) = each.unwrap_or_default();
         self.loops.push(Loop {
             invariants,
             depth: self.state.scopes.len(),
+            next,
             breaks: Vec::new(),
         });
+        self.state.scopes.push(Vec::new());
+        if let Some((name, value)) = item {
+            self.declare(name, value);
+        }
         if self.expr(body).is_some() {
             self.end_of_turn();
         }
         let finished = self.loops.pop().expect("pushed above");
-
-        exit.facts.push(not(&condition.smt));
         for state in finished.breaks {
             let first = self.unknown(Type::Bool).smt;
             exit = self.join(&first, base, exit, state);
         }
         self.state = exit;
-        Some(Term::nil())
     }
 
     /// Every invariant must hold again before the next turn.
     fn end_of_turn(&mut self) {
         let Some(current) = self.loops.last() else { return };
         let (invariants, depth) = (current.invariants, current.depth);
-        let names: Vec<_> = self.state.scopes[..depth].iter().flatten().cloned().collect();
+        let next = current.next.clone();
+        let mut names: Vec<_> = self.state.scopes[..depth].iter().flatten().cloned().collect();
+        names.extend(next);
         for invariant in invariants {
             self.claim(
                 invariant,
@@ -948,9 +1427,23 @@ pub fn assignments(expr: &Expr, found: &mut Vec<String>) {
         | ExprKind::Break
         | ExprKind::Continue
         | ExprKind::Assert(_)
+        | ExprKind::Quantifier { .. }
         | ExprKind::Function(_)
         | ExprKind::Return(None) => {}
         ExprKind::Assign { name, value } => {
+            assignments(value, found);
+            if !found.contains(name) {
+                found.push(name.clone());
+            }
+        }
+        ExprKind::AssignItem {
+            name,
+            indexes,
+            value,
+        } => {
+            for index in indexes {
+                assignments(index, found);
+            }
             assignments(value, found);
             if !found.contains(name) {
                 found.push(name.clone());
@@ -961,11 +1454,18 @@ pub fn assignments(expr: &Expr, found: &mut Vec<String>) {
         | ExprKind::Print(inner)
         | ExprKind::Declare { value: inner, .. }
         | ExprKind::Return(Some(inner)) => assignments(inner, found),
-        ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Logical { left, right, .. }
+        | ExprKind::Index {
+            list: left,
+            index: right,
+        } => {
             assignments(left, found);
             assignments(right, found);
         }
-        ExprKind::Block(items) | ExprKind::Call { args: items, .. } => {
+        ExprKind::Block(items)
+        | ExprKind::Call { args: items, .. }
+        | ExprKind::List { items, .. } => {
             for item in items {
                 assignments(item, found);
             }
@@ -980,6 +1480,13 @@ pub fn assignments(expr: &Expr, found: &mut Vec<String>) {
             if let Some(else_branch) = else_branch {
                 assignments(else_branch, found);
             }
+        }
+        ExprKind::For { header, body, .. } => {
+            assignments(&header.over, found);
+            if let Some(end) = &header.end {
+                assignments(end, found);
+            }
+            assignments(body, found);
         }
         ExprKind::While { condition, body, .. } => {
             assignments(condition, found);

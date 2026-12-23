@@ -7,11 +7,16 @@
 //! Registers are handed out like a stack: a variable takes the next free one
 //! until its block ends, and what an expression needs on the way goes above
 //! the variables and is released when its value is ready.
+//!
+//! A list is shared by every register that holds it, and copied when one of
+//! them changes it while others exist. So a register that is released with a
+//! list in it lets go of it (`Drop`): otherwise, the next change would copy
+//! the whole list for nobody.
 
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::ast::{BinaryOp, Expr, ExprKind, Function, LogicalOp, Type, UnaryOp};
+use crate::ast::{BinaryOp, Expr, ExprKind, Function, Header, LogicalOp, Type, UnaryOp};
 use crate::bytecode::{Instr, Program, Reg, Routine};
 use crate::diagnostic::Span;
 use crate::verifier::assignments;
@@ -32,6 +37,7 @@ pub fn compile(items: &[Expr]) -> Program {
             .collect(),
         constants: Vec::new(),
         known: HashMap::new(),
+        types: Vec::new(),
     };
 
     let mut routines = Vec::new();
@@ -56,6 +62,7 @@ pub fn compile(items: &[Expr]) -> Program {
     Program {
         routines,
         constants: shared.constants,
+        types: shared.types,
     }
 }
 
@@ -64,6 +71,7 @@ struct Shared {
     functions: HashMap<String, (u32, Type)>,
     constants: Vec<Rc<str>>,
     known: HashMap<String, u32>,
+    types: Vec<Type>,
 }
 
 /// Where a value is.
@@ -83,6 +91,11 @@ struct Value {
     at: At,
 }
 
+/// Whether values of this type go in an object register.
+fn is_object(ty: Type) -> bool {
+    matches!(ty, Type::String | Type::List(_))
+}
+
 const NIL: Value = Value {
     ty: Type::Nil,
     at: At::Nowhere,
@@ -92,7 +105,14 @@ const NIL: Value = Value {
 #[derive(Clone, Copy)]
 struct Taken {
     numbers: Reg,
-    texts: Reg,
+    objects: Reg,
+}
+
+/// An item that is out of its list while it changes.
+struct Moved {
+    list: Reg,
+    index: Reg,
+    item: Value,
 }
 
 struct Loop {
@@ -117,7 +137,7 @@ type Eval = Option<Value>;
 
 impl<'a> Compiler<'a> {
     fn new(shared: &'a mut Shared) -> Self {
-        let none = Taken { numbers: 0, texts: 0 };
+        let none = Taken { numbers: 0, objects: 0 };
         Compiler {
             shared,
             code: Vec::new(),
@@ -135,7 +155,7 @@ impl<'a> Compiler<'a> {
             code: self.code,
             spans: self.spans,
             numbers: self.most.numbers,
-            texts: self.most.texts,
+            objects: self.most.objects,
         }
     }
 
@@ -179,10 +199,10 @@ impl<'a> Compiler<'a> {
     fn fresh(&mut self, ty: Type) -> Value {
         let at = match ty {
             Type::Nil => At::Nowhere,
-            Type::String => {
-                self.taken.texts += 1;
-                self.most.texts = self.most.texts.max(self.taken.texts);
-                At::Reg(self.taken.texts - 1)
+            ty if is_object(ty) => {
+                self.taken.objects += 1;
+                self.most.objects = self.most.objects.max(self.taken.objects);
+                At::Reg(self.taken.objects - 1)
             }
             _ => {
                 self.taken.numbers += 1;
@@ -225,9 +245,9 @@ impl<'a> Compiler<'a> {
                 self.emit(Instr::Int(d, n), span);
             }
             At::Reg(a) if a != d => {
-                let instr = match to.ty {
-                    Type::String => Instr::MoveText(d, a),
-                    _ => Instr::Move(d, a),
+                let instr = match is_object(to.ty) {
+                    true => Instr::MoveObject(d, a),
+                    false => Instr::Move(d, a),
                 };
                 self.emit(instr, span);
             }
@@ -240,9 +260,9 @@ impl<'a> Compiler<'a> {
     /// where it is unless `own` asks for a copy.
     fn keep(&mut self, value: Value, before: Taken, own: bool, span: Span) -> Value {
         self.taken = before;
-        let limit = match value.ty {
-            Type::String => before.texts,
-            _ => before.numbers,
+        let limit = match is_object(value.ty) {
+            true => before.objects,
+            false => before.numbers,
         };
         match value.at {
             At::Reg(reg) if own || reg >= limit => {}
@@ -251,7 +271,36 @@ impl<'a> Compiler<'a> {
         }
         let kept = self.fresh(value.ty);
         self.copy(value, kept, span);
+        self.drop_lists(&[value], before, kept, span);
         kept
+    }
+
+    /// Let go of the lists that no longer have a register: the ones taken
+    /// since `before`, unless `result` has taken their place.
+    fn drop_lists(&mut self, values: &[Value], before: Taken, result: Value, span: Span) {
+        for value in values {
+            if let (Type::List(_), At::Reg(reg)) = (value.ty, value.at)
+                && reg >= before.objects
+                && !(is_object(result.ty) && result.at == value.at)
+            {
+                self.emit(Instr::Drop(reg), span);
+            }
+        }
+    }
+
+    /// Compile an expression whose value is read after `later` has run. If
+    /// that assigns a variable, the value needs a copy.
+    fn hold(&mut self, expr: &Expr, later: &[&Expr]) -> Eval {
+        let before = self.taken;
+        let value = self.expr(expr, None)?;
+        let mut assigned = Vec::new();
+        for expr in later {
+            assignments(expr, &mut assigned);
+        }
+        match value.at {
+            At::Reg(_) if !assigned.is_empty() => Some(self.keep(value, before, true, expr.span)),
+            _ => Some(value),
+        }
     }
 
     fn lookup(&self, name: &str) -> Value {
@@ -344,9 +393,18 @@ impl<'a> Compiler<'a> {
                     Type::Float => Instr::PrintFloat(self.reg(value, span)),
                     Type::Bool => Instr::PrintBool(self.reg(value, span)),
                     Type::String => Instr::PrintText(self.reg(value, span)),
+                    Type::List(_) => {
+                        let types = &mut self.shared.types;
+                        let ty = types.iter().position(|ty| *ty == value.ty).unwrap_or_else(|| {
+                            types.push(value.ty);
+                            types.len() - 1
+                        });
+                        Instr::PrintList(self.reg(value, span), ty as u32)
+                    }
                 };
                 self.emit(instr, span);
                 self.taken = before;
+                self.drop_lists(&[value], before, NIL, span);
                 Some(NIL)
             }
             // Proven by the verifier.
@@ -360,6 +418,9 @@ impl<'a> Compiler<'a> {
                 Some(NIL)
             }
             ExprKind::Assign { name, value } => {
+                if self.push(name, value) {
+                    return Some(NIL);
+                }
                 let before = self.taken;
                 let variable = self.lookup(name);
                 let into = match variable.at {
@@ -369,18 +430,76 @@ impl<'a> Compiler<'a> {
                 let value = self.expr(value, into)?;
                 self.copy(value, variable, span);
                 self.taken = before;
+                self.drop_lists(&[value], before, variable, span);
                 Some(NIL)
             }
+            ExprKind::AssignItem {
+                name,
+                indexes,
+                value,
+            } => self.assign_item(name, indexes, value, span),
+            ExprKind::List { items, item } => {
+                let before = self.taken;
+                for item in items {
+                    let before = self.taken;
+                    let value = self.expr(item, None)?;
+                    self.keep(value, before, true, item.span);
+                }
+                self.taken = before;
+                let item = *item.get().expect("the checker knows its type");
+                let (d, value) = self.target(Type::list(item), into);
+                let count = items.len() as u32;
+                let instr = match is_object(item) {
+                    true => Instr::NewObjects {
+                        d,
+                        first: before.objects,
+                        count,
+                    },
+                    false => Instr::NewNumbers {
+                        d,
+                        first: before.numbers,
+                        count,
+                    },
+                };
+                self.emit(instr, span);
+                Some(value)
+            }
+            ExprKind::Index { list, index } => {
+                let before = self.taken;
+                let (list, i) = self.sides(list, index)?;
+                let (a, b) = (self.reg(list, span), self.reg(i, span));
+                let Type::List(item) = list.ty else {
+                    unreachable!("the checker only lets lists be indexed")
+                };
+                self.taken = before;
+                let (d, value) = self.target(*item, into);
+                let instr = match is_object(*item) {
+                    true => Instr::GetObject(d, a, b),
+                    false => Instr::GetNumber(d, a, b),
+                };
+                self.emit(instr, index.span);
+                self.drop_lists(&[list], before, value, span);
+                Some(value)
+            }
+            ExprKind::Quantifier { .. } => unreachable!("only in contracts, which leave no code"),
             ExprKind::Block(items) => {
                 let before = self.taken;
                 self.scopes.push(Vec::new());
                 let value = self.items(items, into);
-                self.scopes.pop();
+                let scope = self.scopes.pop().expect("pushed above");
                 let Some(value) = value else {
                     self.taken = before;
                     return None;
                 };
-                Some(self.settle(value, before, into, span))
+                let settled = self.settle(value, before, into, span);
+                // `settle` has already let go of the variable it moved.
+                let own: Vec<Value> = scope
+                    .iter()
+                    .map(|(_, variable)| *variable)
+                    .filter(|variable| variable.at != value.at)
+                    .collect();
+                self.drop_lists(&own, before, settled, span);
+                Some(settled)
             }
             ExprKind::If {
                 condition,
@@ -390,6 +509,7 @@ impl<'a> Compiler<'a> {
             ExprKind::While {
                 condition, body, ..
             } => self.repeat(condition, body),
+            ExprKind::For { header, body, .. } => self.for_each(header, body),
             ExprKind::Break | ExprKind::Continue => {
                 let jump = self.emit(Instr::Jump(0), span);
                 let current = self.loops.last_mut().expect("the parser checks it");
@@ -408,6 +528,16 @@ impl<'a> Compiler<'a> {
                 self.leave(value, span);
                 None
             }
+            ExprKind::Call { name, args } if name == "len" => {
+                let before = self.taken;
+                let list = self.expr(&args[0], None)?;
+                let a = self.reg(list, span);
+                self.taken = before;
+                let (d, value) = self.target(Type::Int, into);
+                self.emit(Instr::Len(d, a), span);
+                self.drop_lists(&[list], before, value, span);
+                Some(value)
+            }
             ExprKind::Call { name, args } => {
                 let window = self.taken;
                 for arg in args {
@@ -421,7 +551,7 @@ impl<'a> Compiler<'a> {
                     Instr::Call {
                         function,
                         numbers: window.numbers,
-                        texts: window.texts,
+                        objects: window.objects,
                     },
                     span,
                 );
@@ -452,7 +582,7 @@ impl<'a> Compiler<'a> {
     fn leave(&mut self, value: Value, span: Span) {
         let instr = match value.ty {
             Type::Nil => Instr::ReturnNil,
-            Type::String => Instr::ReturnText(self.reg(value, span)),
+            ty if is_object(ty) => Instr::ReturnObject(self.reg(value, span)),
             _ => Instr::Return(self.reg(value, span)),
         };
         self.emit(instr, span);
@@ -461,15 +591,7 @@ impl<'a> Compiler<'a> {
     /// Both sides of an operation. The left one is read before the right one
     /// runs, so if that assigns a variable, the left side needs a copy.
     fn sides(&mut self, left: &Expr, right: &Expr) -> Option<(Value, Value)> {
-        let before = self.taken;
-        let mut a = self.expr(left, None)?;
-        if matches!(a.at, At::Reg(_)) {
-            let mut assigned = Vec::new();
-            assignments(right, &mut assigned);
-            if !assigned.is_empty() {
-                a = self.keep(a, before, true, left.span);
-            }
-        }
+        let a = self.hold(left, &[right])?;
         let b = self.expr(right, None)?;
         Some((a, b))
     }
@@ -531,6 +653,29 @@ impl<'a> Compiler<'a> {
             if matches!(op, NotEqual) {
                 self.emit(Instr::Not(d, d), span);
             }
+            return value;
+        }
+
+        if let Type::List(_) = left.ty {
+            let (a, b) = (self.reg(left, span), self.reg(right, span));
+            self.taken = before;
+            let value = if matches!(op, Add) {
+                let (d, value) = self.target(left.ty, into);
+                self.emit(Instr::Concat(d, a, b), span);
+                value
+            } else {
+                let (d, value) = self.target(Type::Bool, into);
+                let mut item = left.ty;
+                while let Type::List(inner) = item {
+                    item = *inner;
+                }
+                self.emit(Instr::EqualList(d, a, b, item == Type::Float), span);
+                if matches!(op, NotEqual) {
+                    self.emit(Instr::Not(d, d), span);
+                }
+                value
+            };
+            self.drop_lists(&[left, right], before, value, span);
             return value;
         }
 
@@ -745,6 +890,7 @@ impl<'a> Compiler<'a> {
     /// Put a branch's value where the `if` leaves its own: `place` if the
     /// other branch has already chosen it.
     fn arrive(&mut self, value: Value, place: Option<Value>, into: Option<Reg>, span: Span) -> Value {
+        let before = self.taken;
         let to = match (value.ty, into) {
             (Type::Nil, _) => return NIL,
             (ty, Some(reg)) => Value { ty, at: At::Reg(reg) },
@@ -753,7 +899,251 @@ impl<'a> Compiler<'a> {
         };
         debug_assert!(place.is_none_or(|place| place.at == to.at));
         self.copy(value, to, span);
+        self.drop_lists(&[value], before, to, span);
         to
+    }
+
+    /// `xs = xs + [a, b]`, the way to add items to a list, without making
+    /// the list on the right. Says whether it was that.
+    fn push(&mut self, name: &str, value: &Expr) -> bool {
+        let ExprKind::Binary {
+            left,
+            op: BinaryOp::Add,
+            right,
+        } = &value.kind
+        else {
+            return false;
+        };
+        let (ExprKind::Variable(left), ExprKind::List { items, .. }) = (&left.kind, &right.kind)
+        else {
+            return false;
+        };
+        let mut assigned = Vec::new();
+        assignments(right, &mut assigned);
+        let At::Reg(d) = self.lookup(name).at else { return false };
+        if left != name || !assigned.is_empty() || !items.iter().all(finishes) {
+            return false;
+        }
+        let before = self.taken;
+        // Every item first: they see the list as it was.
+        let values: Vec<Value> = items.iter().filter_map(|item| self.expr(item, None)).collect();
+        self.add_items(d, &values, value.span);
+        self.taken = before;
+        self.drop_lists(&values, before, NIL, value.span);
+        true
+    }
+
+    fn add_items(&mut self, list: Reg, values: &[Value], span: Span) {
+        for value in values {
+            let a = self.reg(*value, span);
+            let instr = match is_object(value.ty) {
+                true => Instr::PushObject(list, a),
+                false => Instr::PushNumber(list, a),
+            };
+            self.emit(instr, span);
+        }
+    }
+
+    /// The same for a list inside another: `lists[i] = lists[i] + [a]`.
+    fn push_inside(&mut self, name: &str, indexes: &[Expr], value: &Expr) -> bool {
+        let ExprKind::Binary {
+            left,
+            op: BinaryOp::Add,
+            right,
+        } = &value.kind
+        else {
+            return false;
+        };
+        let ExprKind::List { items, .. } = &right.kind else { return false };
+        // The left side must be the same place, with indexes that are names
+        // or numbers, so they are worth the same both times.
+        let mut place = left.as_ref();
+        for index in indexes.iter().rev() {
+            let ExprKind::Index { list, index: other } = &place.kind else { return false };
+            let same = match (&index.kind, &other.kind) {
+                (ExprKind::Variable(a), ExprKind::Variable(b)) => a == b,
+                (ExprKind::Int(a), ExprKind::Int(b)) => a == b,
+                _ => false,
+            };
+            if !same {
+                return false;
+            }
+            place = list;
+        }
+        let mut assigned = Vec::new();
+        assignments(right, &mut assigned);
+        if !matches!(&place.kind, ExprKind::Variable(other) if other == name)
+            || !assigned.is_empty()
+            || !items.iter().all(finishes)
+        {
+            return false;
+        }
+
+        let before = self.taken;
+        // Read it only to stop here if an index is out of range, before
+        // running the items.
+        if let Some(list) = self.expr(left, None) {
+            self.taken = before;
+            self.drop_lists(&[list], before, NIL, left.span);
+        }
+        let values: Vec<Value> = items.iter().filter_map(|item| self.expr(item, None)).collect();
+        let mut positions = Vec::new();
+        for index in indexes {
+            if let Some(position) = self.expr(index, None) {
+                positions.push((self.reg(position, index.span), index.span));
+            }
+        }
+        let (list, taken) = self.take_out(self.lookup(name), &positions);
+        self.add_items(list, &values, value.span);
+        self.taken = before;
+        self.put_back(taken, before, value.span);
+        self.drop_lists(&values, before, NIL, value.span);
+        true
+    }
+
+    /// Take the item at `positions` out of a list, and out of the lists it is
+    /// in, so it has one owner and can change where it is. Gives its register
+    /// and what `put_back` needs.
+    fn take_out(&mut self, list: Value, positions: &[(Reg, Span)]) -> (Reg, Vec<Moved>) {
+        let At::Reg(mut reg) = list.at else { unreachable!("a list has a register") };
+        let mut item = list.ty;
+        let mut taken = Vec::new();
+        for (index, span) in positions {
+            let Type::List(inner) = item else { unreachable!("the checker made sure") };
+            item = *inner;
+            let (d, value) = self.target(item, None);
+            self.emit(Instr::TakeObject(d, reg, *index), *span);
+            taken.push(Moved {
+                list: reg,
+                index: *index,
+                item: value,
+            });
+            reg = d;
+        }
+        (reg, taken)
+    }
+
+    fn put_back(&mut self, taken: Vec<Moved>, before: Taken, span: Span) {
+        for Moved { list, index, item } in taken.into_iter().rev() {
+            let reg = self.reg(item, span);
+            self.emit(Instr::SetObject(list, index, reg), span);
+            self.drop_lists(&[item], before, NIL, span);
+        }
+    }
+
+    /// `name[i][j] = value`. To change an item of an item, take it out,
+    /// change it and put it back: inside the list it would have two owners.
+    fn assign_item(&mut self, name: &str, indexes: &[Expr], value: &Expr, span: Span) -> Eval {
+        if self.push_inside(name, indexes, value) {
+            return Some(NIL);
+        }
+        let before = self.taken;
+        let mut positions = Vec::new();
+        for (i, index) in indexes.iter().enumerate() {
+            let mut later: Vec<&Expr> = indexes[i + 1..].iter().collect();
+            later.push(value);
+            let position = self.hold(index, &later)?;
+            positions.push((self.reg(position, index.span), index.span));
+        }
+        let value = self.expr(value, None)?;
+        let new = self.reg(value, span);
+
+        let (last, outer) = positions.split_last().expect("there is always an index");
+        let (list, taken) = self.take_out(self.lookup(name), outer);
+        let instr = match is_object(value.ty) {
+            true => Instr::SetObject(list, last.0, new),
+            false => Instr::SetNumber(list, last.0, new),
+        };
+        self.emit(instr, last.1);
+        self.taken = before;
+        self.put_back(taken, before, span);
+        self.drop_lists(&[value], before, NIL, span);
+        Some(NIL)
+    }
+
+    /// `for`. The list and the ends of a range are read once, before the
+    /// first turn. The counter is also the position the program sees, which
+    /// can't be assigned.
+    fn for_each(&mut self, header: &Header, body: &Expr) -> Eval {
+        let before = self.taken;
+        let span = header.over.span;
+        let (list, start, end) = match &header.end {
+            Some(end) => {
+                let start = self.hold(&header.over, &[end, body])?;
+                (None, start, self.hold(end, &[body])?)
+            }
+            None => {
+                let list = self.hold(&header.over, &[body])?;
+                let reg = self.reg(list, span);
+                let (d, end) = self.target(Type::Int, None);
+                self.emit(Instr::Len(d, reg), span);
+                let start = Value {
+                    ty: Type::Int,
+                    at: At::Const(0),
+                };
+                (Some((list, reg)), start, end)
+            }
+        };
+        let (counter, position) = self.target(Type::Int, None);
+        self.copy(start, position, span);
+        let small = match end.at {
+            At::Const(n) => i32::try_from(n).ok(),
+            _ => None,
+        };
+        let end = match small {
+            Some(_) => None,
+            None => Some(self.reg(end, span)),
+        };
+
+        let mut scope = Vec::new();
+        let mut item = NIL;
+        if let Some((list, _)) = list
+            && let Type::List(ty) = list.ty
+        {
+            item = self.fresh(*ty);
+        }
+        for (name, value) in [(header.item_name(), item), (header.index_name(), position)] {
+            if let Some(name) = name {
+                scope.push((name.to_string(), value));
+            }
+        }
+
+        let inside = self.taken;
+        let first = self.emit(Instr::Jump(0), span);
+        let top = self.here();
+        if let (Some((_, list)), At::Reg(d)) = (list, item.at) {
+            let instr = match is_object(item.ty) {
+                true => Instr::GetObject(d, list, counter),
+                false => Instr::GetNumber(d, list, counter),
+            };
+            self.emit(instr, span);
+        }
+        self.scopes.push(scope);
+        self.loops.push(Loop {
+            continues: Vec::new(),
+            breaks: Vec::new(),
+        });
+        self.expr(body, None);
+        self.taken = inside;
+        self.scopes.pop();
+        let finished = self.loops.pop().expect("pushed above");
+        let here = self.here();
+        self.land(finished.continues, here);
+        self.emit(Instr::AddConst(counter, counter, 1), span);
+        let here = self.here();
+        self.land(vec![first], here);
+        let instr = match (small, end) {
+            (Some(k), _) => Instr::JumpIfLessConst(counter, k, top),
+            (None, Some(end)) => Instr::JumpIfLess(counter, end, top),
+            (None, None) => unreachable!("one of the two is always there"),
+        };
+        self.emit(instr, span);
+        let here = self.here();
+        self.land(finished.breaks, here);
+        self.taken = before;
+        let list = list.map_or(NIL, |(list, _)| list);
+        self.drop_lists(&[list, item], before, NIL, span);
+        Some(NIL)
     }
 
     /// `while`: the condition goes after the body, so each turn takes one
@@ -815,5 +1205,28 @@ fn jump_const(a: Reg, op: BinaryOp, k: i32) -> Instr {
         LessEqual => Instr::JumpIfLessEqualConst(a, k, 0),
         Greater => Instr::JumpIfGreaterConst(a, k, 0),
         _ => Instr::JumpIfGreaterEqualConst(a, k, 0),
+    }
+}
+
+/// Whether an expression surely gives a value: nothing in it can jump away.
+fn finishes(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Str(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Nil
+        | ExprKind::Variable(_) => true,
+        ExprKind::Grouping(inner) | ExprKind::Unary { right: inner, .. } => finishes(inner),
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Logical { left, right, .. }
+        | ExprKind::Index {
+            list: left,
+            index: right,
+        } => finishes(left) && finishes(right),
+        ExprKind::Call { args: parts, .. } | ExprKind::List { items: parts, .. } => {
+            parts.iter().all(finishes)
+        }
+        _ => false,
     }
 }

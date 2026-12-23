@@ -1,0 +1,1 @@
+{"diagnostics":[{"code":"E306","severity":"error","stage":"runtime","message":"Index 4 is out of range for a list with 3 items","help":"indexes go from 0 to 2","file":"list_index.aura","start":{"line":5,"column":12},"end":{"line":5,"column":13}}]}
