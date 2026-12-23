@@ -1106,7 +1106,7 @@ kind, which finds the mistakes of the cases with none left. After each run, ever
 of the program must have one owner: with more, memory is never freed, and with
 fewer, it is freed while in use. 19 mistakes made on purpose are all caught.
 
-*Left for later:* x86-64 Linux.
+*Left for later:* x86-64 Linux (D29).
 
 ### D28 — Where a program can stop *(2026-12-23, changes D12)*
 
@@ -1162,6 +1162,33 @@ also happen in one of the runs.
 whether it gets there. An agent wants to know which inputs break its program before anyone
 finds them, and it gets them written down.
 
+### D29 — Machine code for x86-64 *(2026-12-23)*
+
+The second backend of D25. It works on Linux, and on Macs with an Intel processor, which
+follow the same rules for calling functions. On anything else the VM still runs the
+programs.
+
+**One translator, two assemblers.** Turning each bytecode instruction into machine code
+is the same work on both: where each register lives, what goes in a detour, who owns a
+list. Only the last step changes. `translate.rs` asks for operations such as "add these
+two and leave the result there", and `arm.rs` and `x86.rs` write them. What one machine
+does in a special way (dividing, noticing an overflow, comparing with a NaN) is one operation for
+the translator too, so it never asks which machine it is on.
+
+*Why not a translator for each:* 900 lines twice, and every mistake to be found twice. The cost is
+an extra copy between registers here and there on x86-64, whose instructions
+write over one of their operands.
+
+**Fewer registers.** x86-64 has 16 for integers and Arm has 31. Eight are left for the
+program's integers, three of which survive a call. No float register survives a call, so a float that
+is needed after one waits in memory.
+
+**It needs SSE4.1** to round down, which every processor since 2008 has. Without it,
+the VM runs the program.
+
+**Tests on real machines.** GitHub Actions runs every test on Linux x86-64 and on Apple
+Silicon at each push, including the random programs in the four ways of D27.
+
 ## Values (current)
 
 | Type    | Notes                                   |
@@ -1214,5 +1241,5 @@ Design decisions gate implementation. Milestones 2 (control flow, D15),
 (the bytecode VM, D22) is done too. Milestone 9 brings
 collections: lists (D23) and maps (D24). Milestone 10 is the library (D26), and
 native code (D25, D27) is milestone 11. Milestone 12 is finding where a program can stop
-(D28).
+(D28). The second half of milestone 11, x86-64, is designed in D29.
 See [roadmap.md](roadmap.md).
