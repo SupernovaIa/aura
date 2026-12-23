@@ -153,8 +153,125 @@ pub enum Instr {
     PrintNil,
 }
 
+/// What a number register holds, as far as an instruction can tell.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Kind {
+    /// An `Int`, a `Bool` or a place in a map.
+    Int,
+    Float,
+    /// It only passes through.
+    Any,
+}
+
+/// What an instruction does with the number registers. The native code needs
+/// it to know where to keep each one (D27).
+pub struct Numbers {
+    pub write: Option<(Reg, Kind)>,
+    pub reads: [Option<(Reg, Kind)>; 2],
+    /// It also reads this many registers in a row, from the first one.
+    pub run: (Reg, u32),
+}
+
+impl Instr {
+    /// The number registers it writes and reads. What a call does with them
+    /// depends on the function, so it isn't here.
+    pub fn numbers(self) -> Numbers {
+        use Instr::*;
+        use Kind::{Any, Float as F, Int as I};
+        let (write, reads) = match self {
+            Int(d, _) => (Some((d, I)), [None, None]),
+            Float(d, _) => (Some((d, F)), [None, None]),
+            Move(d, a) => (Some((d, Any)), [Some((a, Any)), None]),
+            ToFloat(d, a) => (Some((d, F)), [Some((a, I)), None]),
+
+            Add(d, a, b) | Sub(d, a, b) | Mul(d, a, b) | FloorDiv(d, a, b) | Equal(d, a, b)
+            | NotEqual(d, a, b) | Less(d, a, b) | LessEqual(d, a, b) => {
+                (Some((d, I)), [Some((a, I)), Some((b, I))])
+            }
+            Negate(d, a) | AddConst(d, a, _) | MulConst(d, a, _) | FloorDivConst(d, a, _)
+            | Not(d, a) => (Some((d, I)), [Some((a, I)), None]),
+            AddFloat(d, a, b) | SubFloat(d, a, b) | MulFloat(d, a, b) | DivFloat(d, a, b)
+            | FloorDivFloat(d, a, b) => (Some((d, F)), [Some((a, F)), Some((b, F))]),
+            NegateFloat(d, a) => (Some((d, F)), [Some((a, F)), None]),
+            EqualFloat(d, a, b) | LessFloat(d, a, b) | LessEqualFloat(d, a, b) => {
+                (Some((d, I)), [Some((a, F)), Some((b, F))])
+            }
+
+            Len(d, _) | EqualList(d, ..) | FindText(d, ..) | AddText(d, ..) | HasText(d, ..)
+            | IntOfText(d, _) | IsInt(d, _) | IsFloat(d, _) | EqualText(d, ..) => {
+                (Some((d, I)), [None, None])
+            }
+            FloatOfText(d, _) => (Some((d, F)), [None, None]),
+            IntOfFloat(d, a) => (Some((d, I)), [Some((a, F)), None]),
+            GetNumber(d, _, b) | ValueNumber(d, _, b) => (Some((d, Any)), [Some((b, I)), None]),
+            FindNumber(d, _, b, _) | AddNumber(d, _, b) | HasNumber(d, b, _) => {
+                (Some((d, I)), [Some((b, I)), None])
+            }
+            SetNumber(_, a, b) | PutNumber(_, a, b) => (None, [Some((a, I)), Some((b, Any))]),
+            GetObject(_, _, a) | TakeObject(_, _, a) | ValueObject(_, _, a) | TakeValue(_, _, a)
+            | SetObject(_, a, _) | PutObject(_, a, _) | TextOfInt(_, a) | TextOfBool(_, a)
+            | PrintInt(a) | PrintBool(a) => (None, [Some((a, I)), None]),
+            TextOfFloat(_, a) | PrintFloat(a) => (None, [Some((a, F)), None]),
+            PushNumber(_, a) | Return(a) => (None, [Some((a, Any)), None]),
+
+            JumpIf(a, _) | JumpIfNot(a, _) | JumpIfEqualConst(a, ..) | JumpIfNotEqualConst(a, ..)
+            | JumpIfLessConst(a, ..) | JumpIfLessEqualConst(a, ..) | JumpIfGreaterConst(a, ..)
+            | JumpIfGreaterEqualConst(a, ..) => (None, [Some((a, I)), None]),
+            JumpIfEqual(a, b, _) | JumpIfNotEqual(a, b, _) | JumpIfLess(a, b, _)
+            | JumpIfLessEqual(a, b, _) => (None, [Some((a, I)), Some((b, I))]),
+
+            Text(..) | MoveObject(..) | Join(..) | NewNumbers { .. } | NewObjects { .. }
+            | PushObject(..) | Concat(..) | NewMap { .. } | Keys(..) | TextOfList(..)
+            | Split(..) | JoinAll(..) | Input(..) | Drop(..) | Jump(..) | Call { .. }
+            | ReturnObject(..) | ReturnNil | PrintText(..) | PrintList(..) | PrintNil => {
+                (None, [None, None])
+            }
+        };
+        let run = match self {
+            NewNumbers { first, count, .. } => (first, count),
+            _ => (0, 0),
+        };
+        Numbers { write, reads, run }
+    }
+
+    /// Where it may go instead of to the next instruction.
+    pub fn target(mut self) -> Option<u32> {
+        self.target_mut().copied()
+    }
+
+    pub fn target_mut(&mut self) -> Option<&mut u32> {
+        match self {
+            Instr::Jump(to)
+            | Instr::JumpIf(_, to)
+            | Instr::JumpIfNot(_, to)
+            | Instr::JumpIfEqual(_, _, to)
+            | Instr::JumpIfNotEqual(_, _, to)
+            | Instr::JumpIfLess(_, _, to)
+            | Instr::JumpIfLessEqual(_, _, to)
+            | Instr::JumpIfEqualConst(_, _, to)
+            | Instr::JumpIfNotEqualConst(_, _, to)
+            | Instr::JumpIfLessConst(_, _, to)
+            | Instr::JumpIfLessEqualConst(_, _, to)
+            | Instr::JumpIfGreaterConst(_, _, to)
+            | Instr::JumpIfGreaterEqualConst(_, _, to) => Some(to),
+            _ => None,
+        }
+    }
+
+    /// Whether the next instruction can't run after this one.
+    pub fn is_last(self) -> bool {
+        matches!(
+            self,
+            Instr::Jump(_) | Instr::Return(_) | Instr::ReturnObject(_) | Instr::ReturnNil
+        )
+    }
+}
+
 pub struct Routine {
     pub name: String,
+    /// The arguments arrive in the first registers of each file.
+    pub params: Vec<Type>,
+    pub result: Type,
     pub code: Vec<Instr>,
     /// Where each instruction comes from, for runtime errors.
     pub spans: Vec<Span>,

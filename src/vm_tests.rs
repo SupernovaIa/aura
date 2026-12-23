@@ -8,7 +8,12 @@ use crate::ast::Expr;
 use crate::diagnostic::{Code, Diagnostic};
 use crate::interpreter::Interpreter;
 use crate::verifier_tests::{Random, setting};
-use crate::{compiler, vm};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use crate::native;
+use crate::bytecode::Program;
+use crate::{compiler, runtime, vm};
+use std::io::{Read, Write};
+use std::rc::Rc;
 
 /// What `input` reads in every program here.
 pub const INPUT: &str = "3 x\r\n\n-4.5\né";
@@ -16,14 +21,46 @@ pub const INPUT: &str = "3 x\r\n\n-4.5\né";
 /// What a program prints, and the error that stops it.
 type Outcome = (String, Option<Diagnostic>);
 
-fn in_the_vm(items: &[Expr]) -> Outcome {
+/// How a compiled program runs: in the VM, or as machine code.
+type Runner = fn(&Program, &mut dyn Read, &mut dyn Write) -> Result<(), runtime::Stop>;
+
+const RUNNERS: &[(&str, Runner)] = &[
+    ("the VM", vm::run),
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    ("machine code", |program, input, out| {
+        native::Code::new(program).expect("it fits").run(program, input, out)
+    }),
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    ("machine code with few registers", |program, input, out| {
+        native::Code::small(program).expect("it fits").run(program, input, out)
+    }),
+];
+
+fn compiled(program: &Program, runner: Runner) -> Outcome {
     let mut out = Vec::new();
-    let error = match vm::run(&compiler::compile(items), &mut INPUT.as_bytes(), &mut out) {
+    let error = match runner(program, &mut INPUT.as_bytes(), &mut out) {
         Ok(()) => None,
-        Err(vm::Stop::Error(diagnostic)) => Some(diagnostic),
-        Err(vm::Stop::Output(e)) => panic!("{}", e),
+        Err(runtime::Stop::Error(diagnostic)) => Some(diagnostic),
+        Err(runtime::Stop::Output(e)) => panic!("{}", e),
     };
+    // Machine code counts the owners of each object itself. One too many
+    // is memory that is never freed, and one too few is freed while in use.
+    for text in &program.constants {
+        assert_eq!(Rc::strong_count(text), 1, "owners of {:?} at the end", text);
+    }
     (String::from_utf8(out).unwrap(), error)
+}
+
+/// What a program does compiled, which must be the same however it runs.
+#[track_caller]
+fn in_every_way(items: &[Expr]) -> Outcome {
+    let program = compiler::compile(items);
+    let mut runners = RUNNERS.iter();
+    let expected = compiled(&program, runners.next().unwrap().1);
+    for (name, runner) in runners {
+        assert_eq!(compiled(&program, *runner), expected, "({}, then the VM)", name);
+    }
+    expected
 }
 
 fn in_the_tree_walker(items: &[Expr]) -> Outcome {
@@ -41,14 +78,24 @@ pub fn same_in_the_vm(source: &str) -> Outcome {
         Err(e) => panic!("doesn't check: {}\n{}", e[0].message, source),
     };
     let expected = in_the_tree_walker(&items);
-    let got = in_the_vm(&items);
-    assert_eq!(got, expected, "(VM, then tree-walker)\n{}", source);
-    got
+    let program = compiler::compile(&items);
+    for (name, runner) in RUNNERS {
+        let got = compiled(&program, *runner);
+        assert_eq!(got, expected, "({}, then tree-walker)\n{}", name, source);
+    }
+    expected
 }
 
 #[track_caller]
 fn prints(source: &str, expected: &str) {
     assert_eq!(same_in_the_vm(source), (expected.to_string(), None));
+}
+
+/// The same, for what needs more stack than the tree-walker has in a test.
+#[track_caller]
+fn prints_compiled(source: &str, expected: &str) {
+    let items = crate::compile(source, &Interpreter::new()).ok().unwrap();
+    assert_eq!(in_every_way(&items), (expected.to_string(), None));
 }
 
 #[test]
@@ -110,6 +157,8 @@ fn numbers_at_the_limits() {
         "let z = 0\nprint 1 / z".to_string(),
         "let z = 0.0\nprint 1 // z".to_string(),
         "let h = 1e308 * 10.0\nprint h\nprint h - h\nprint h - h == h - h\nif h - h < 1.0 { print 1 }".to_string(),
+        "let h = 1e308 * 10.0\nprint h <= h\nif h - h <= 1.0 { print 1 }".to_string(),
+        "let h = 1e308 * 10.0\nprint 1.0 <= h - h".to_string(),
         "print -0.0\nprint 0.0 == -0.0\nprint -7 // 2\nprint 7 // -2\nprint -7.5 // 2\nprint 1 == 1.0".to_string(),
     ] {
         same_in_the_vm(&source);
@@ -120,9 +169,85 @@ fn numbers_at_the_limits() {
 fn deep_calls_stop_at_the_same_place() {
     let source = "fn down(n: Int) -> Int {\n  if n == 0 { 0 } else { 1 + down(n - 1) }\n}\nprint down(9999)";
     let items = crate::compile(source, &Interpreter::new()).unwrap();
-    assert_eq!(in_the_vm(&items), ("9999\n".to_string(), None));
+    assert_eq!(in_every_way(&items), ("9999\n".to_string(), None));
     let items = crate::compile(&source.replace("9999", "10000"), &Interpreter::new()).unwrap();
-    assert_eq!(in_the_vm(&items).1.unwrap().code, Code::E304);
+    assert_eq!(in_every_way(&items).1.unwrap().code, Code::E304);
+}
+
+/// More registers than fit in one instruction, or in the pages of one.
+#[test]
+fn a_function_can_be_large() {
+    let numbers: Vec<String> = (0..6000).map(|n| n.to_string()).collect();
+    let texts: Vec<String> = numbers.iter().map(|n| format!("\"{}\"", n)).collect();
+    let source = format!(
+        "fn f(n: Int) -> Int {{\n  let xs = [{}]\n  let ys = [{}]\n  if n > 0 {{ xs[n] + f(n - 1) }} else {{ len(ys) + int(ys[5999]) }}\n}}\nprint f(20)",
+        numbers.join(", "),
+        texts.join(", ")
+    );
+    prints_compiled(&source, "12209\n");
+}
+
+/// Jumps with a condition reach 1 MB. The program still runs, in the VM.
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn code_that_is_too_long_is_left_to_the_vm() {
+    let source = |lines| {
+        format!("var n = 0\nfor i in 0..2 {{\n{}}}\nprint n", "  n = n * 3 // 7 + i\n".repeat(lines))
+    };
+    let code = |lines| {
+        let items = crate::compile(&source(lines), &Interpreter::new()).ok().unwrap();
+        native::Code::new(&compiler::compile(&items))
+    };
+    assert!(code(100).is_some());
+    assert!(code(50_000).is_none());
+}
+
+/// A call must leave the caller's numbers as they were, and find its own.
+#[test]
+fn calls_keep_the_numbers_of_the_caller() {
+    prints(
+        "\
+fn many(a: Int, b: Float, c: Int, d: Float, e: Int, f: Float, g: Int, h: Float, i: Int, j: Float, k: Int) -> Float {
+  if a == 0 { return b + d + f + h + j + c + e + g + i + k }
+  let below = many(a - 1, b + 0.5, c, d, e + 1, f, g, h, i, j * 2.0, k - 1)
+  below + a * 1000 + b * 100 + c * 10 + d + e + f + g + h + i + j + k
+}
+print many(3, 0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5)",
+        "6486.5\n",
+    );
+    // Deep enough for the objects of the calls to need more room.
+    let source = "fn last(n: Int, x: Float, s: String) -> String {\n  if n == 0 { s + str(x) } else { last(n - 1, x + 0.5, s) }\n}\nprint last(5000, 0.0, \"at \")";
+    prints_compiled(source, "at 2500.0\n");
+}
+
+/// Changing a list never changes another one that was the same.
+#[test]
+fn a_shared_list_is_copied_to_change_it() {
+    prints(
+        "\
+fn changed(xs: [Int]) -> [Int] {
+  var ys = xs
+  ys[0] = 9
+  ys = ys + [8]
+  ys
+}
+var a = [1, 2] + [3]
+let b = a
+a[1] = 7
+print a
+print b
+print changed(a)
+print a
+var g = [b, b]
+g[0][0] = 5
+g = g + [a]
+let h = g
+g[1] = a
+print g
+print h
+print b",
+        "[1, 7, 3]\n[1, 2, 3]\n[9, 7, 3, 8]\n[1, 7, 3]\n[[5, 2, 3], [1, 7, 3], [1, 7, 3]]\n[[5, 2, 3], [1, 2, 3], [1, 7, 3]]\n[1, 2, 3]\n",
+    );
 }
 
 #[test]
@@ -164,7 +289,7 @@ print g[0][0]
 ";
     let items = crate::compile(source, &Interpreter::new()).ok().unwrap();
     let expected = "200000\n200000\n20000300000\n".to_string();
-    assert_eq!(in_the_vm(&items), (expected, None));
+    assert_eq!(in_every_way(&items), (expected, None));
 }
 
 #[test]
@@ -220,7 +345,7 @@ print len(rows[\"a\"])
 ";
     let items = crate::compile(source, &Interpreter::new()).ok().unwrap();
     let expected = "100000\n199999\n[0: 5000050000]\n100001\n".to_string();
-    assert_eq!(in_the_vm(&items), (expected, None));
+    assert_eq!(in_every_way(&items), (expected, None));
 }
 
 // --- Random programs ---
@@ -255,7 +380,7 @@ struct Writer {
     names: Vec<(String, usize, bool)>,
     count: usize,
     /// How many functions can be called: only earlier ones, so calls end.
-    functions: Vec<([usize; 3], usize)>,
+    functions: Vec<(Vec<usize>, usize)>,
     returns: Option<usize>,
     in_loop: bool,
 }
@@ -421,7 +546,8 @@ impl Writer {
                     return self.expr(ty, d);
                 }
                 let i = callable[self.random.below(callable.len() as u64) as usize];
-                let args = self.functions[i].0.map(|ty| self.expr(ty, d));
+                let params = self.functions[i].0.clone();
+                let args: Vec<String> = params.into_iter().map(|ty| self.expr(ty, d)).collect();
                 format!("f{}({})", i, args.join(", "))
             }
             6 if self.random.below(2) == 0 => match self.text(ty, d) {
@@ -649,14 +775,24 @@ impl Writer {
         let mut out = String::new();
         self.functions.clear();
         for i in 0..self.random.below(4) as usize {
-            let params: [usize; 3] = std::array::from_fn(|_| self.random.below(TYPES.len() as u64) as usize);
+            // Sometimes more than fit in the registers for arguments.
+            let count = if self.random.below(4) == 0 { 12 } else { 3 };
+            // Then, most are numbers: the first types.
+            let params: Vec<usize> = (0..count)
+                .map(|p| match count > 3 && p % 4 != 0 {
+                    true => self.random.below(3) as usize,
+                    false => self.random.below(TYPES.len() as u64) as usize,
+                })
+                .collect();
             let result = self.random.below(TYPES.len() as u64) as usize;
-            self.names = (0..3).map(|p| (format!("p{}", p), params[p], false)).collect();
+            self.names = (0..count).map(|p| (format!("p{}", p), params[p], false)).collect();
+            let signature: Vec<String> =
+                (0..count).map(|p| format!("p{}: {}", p, TYPES[params[p]])).collect();
             self.returns = Some(result);
             let (items, value) = (self.items(2, 2), self.expr(result, 2));
             out.push_str(&format!(
-                "fn f{}(p0: {}, p1: {}, p2: {}) -> {} {{\n{}{}\n}}\n",
-                i, TYPES[params[0]], TYPES[params[1]], TYPES[params[2]], TYPES[result], items, value
+                "fn f{}({}) -> {} {{\n{}{}\n}}\n",
+                i, signature.join(", "), TYPES[result], items, value
             ));
             self.functions.push((params, result));
         }
@@ -713,21 +849,28 @@ fn benchmark() {
         ("memo", include_str!("../benchmarks/memo.aura")),
         ("text", include_str!("../benchmarks/text.aura")),
     ];
-    println!("{:<10}{:>14}{:>10}{:>10}", "", "tree-walker", "VM", "faster");
+    print!("{:<10}{:>12}", "", "tree-walker");
+    let runners: Vec<_> = RUNNERS.iter().take(2).collect();
+    runners.iter().for_each(|(name, _)| print!("{:>14}{:>8}", name, "faster"));
+    println!();
     for (name, source) in programs {
         let items = crate::compile(source, &Interpreter::new()).ok().unwrap();
-        let time = |run: fn(&[Expr]) -> Outcome| {
+        let time = |run: &dyn Fn() -> Outcome| {
             let (mut best, mut outcome) = (f64::MAX, None);
-            for _ in 0..3 {
+            for _ in 0..5 {
                 let start = std::time::Instant::now();
-                outcome = Some(run(&items));
+                outcome = Some(run());
                 best = best.min(start.elapsed().as_secs_f64());
             }
             (best, outcome)
         };
-        let (tree, expected) = time(in_the_tree_walker);
-        let (vm, got) = time(in_the_vm);
-        assert_eq!(got, expected);
-        println!("{:<10}{:>12.0}ms{:>8.1}ms{:>9.0}x", name, tree * 1e3, vm * 1e3, tree / vm);
+        let (tree, expected) = time(&|| in_the_tree_walker(&items));
+        print!("{:<10}{:>10.0}ms", name, tree * 1e3);
+        for (_, runner) in &runners {
+            let (taken, got) = time(&|| compiled(&compiler::compile(&items), *runner));
+            assert_eq!(got, expected);
+            print!("{:>12.2}ms{:>7.0}x", taken * 1e3, tree / taken);
+        }
+        println!();
     }
 }

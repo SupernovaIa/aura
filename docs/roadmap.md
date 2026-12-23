@@ -168,7 +168,7 @@ Designed in D26:
 Stage 2 of D10, designed in D25.
 
 - [x] Decide Q9 (native backend): our own
-- [ ] Native backend for Apple Silicon
+- [x] Native backend for Apple Silicon (D27)
 - [ ] Native backend for x86-64 Linux
 - [ ] Overflow, division by zero and index bounds as implicit obligations
       (D12); drop the runtime check when proven
@@ -178,7 +178,7 @@ Stage 2 of D10, designed in D25.
 - [ ] In the REPL, deep recursion inside nested blocks and expressions can
       overflow the native stack and crash before the 10,000-call limit reports
       `E304`. Seen in debug builds. `aura run` isn't affected: the VM doesn't
-      use the native stack for calls.
+      use the native stack for calls, and machine code has one of its own.
 
 ## Ideas parking lot
 
@@ -191,4 +191,5 @@ Things worth considering later, no commitment:
 - Slices, removing items from a list or keys from a map
 - Ordering strings, upper and lower case, removing spaces
 - Files, and the arguments of the command
+- Joining strings where they are: `s = s + t` in a loop copies `s` each time
 - Knowing without an invariant that `xs[i] = v` keeps the length of `xs`

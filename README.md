@@ -8,9 +8,9 @@ agents, with a Python/Ruby-flavored syntax, implemented in Rust.
 > [Rattle](https://github.com/anthropics/rattle), at a much smaller scale.
 > See the [design](docs/design.md) for the goals and the decisions behind them.
 >
-> Today Aura checks types, proves contracts with Z3, compiles to bytecode
-> and runs it in a virtual machine (milestone 8). Native code is on the
-> [roadmap](docs/roadmap.md).
+> Today Aura checks types, proves contracts with Z3, and runs programs as
+> machine code on Apple Silicon and in its own virtual machine elsewhere. See
+> the [roadmap](docs/roadmap.md) for what comes next.
 
 ## Quick start
 
@@ -131,7 +131,8 @@ every type error before running, errors with stable codes and positions
 execution, and contracts (`requires` / `ensures` / `assert`) proven before the
 program runs, a bytecode compiler and VM, lists with `for`, `forall` and
 `exists`, maps, and functions for text, conversions and the standard input.
-Next is native code.
+Milestone 11, native code, is done for Apple Silicon. Next are x86-64 Linux and dropping
+the runtime checks that are proven.
 See the [roadmap](docs/roadmap.md) for details. Run the tests with
 `cargo test`.
 

@@ -3,11 +3,17 @@
 //! Usage (D18):
 //!   aura                       open the interactive REPL
 //!   aura run [--json] FILE     check a file, then run it
+//!   aura run --vm FILE         the same, without machine code
 //!   aura check [--json] FILE   check a file without running it
 //!   aura fmt [--check] FILE... format files in place, or only report
 
+#![deny(unsafe_code)]
+
 mod ast;
 mod builtin;
+// On other machines, for now, nobody asks what an instruction does with its
+// registers.
+#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
 mod bytecode;
 mod checker;
 mod compiler;
@@ -16,7 +22,13 @@ mod diagnostic;
 mod fmt;
 mod interpreter;
 mod lexer;
+// The only module with `unsafe` code.
+#[allow(unsafe_code)]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod native;
+mod object;
 mod parser;
+mod runtime;
 mod solver;
 mod token;
 mod verifier;
@@ -47,6 +59,7 @@ const USAGE: &str = "\
 Usage:
   aura                       open the REPL
   aura run [--json] FILE     check a file and prove its contracts, then run it
+  aura run --vm FILE         the same, in the VM instead of as machine code
   aura check [--json] FILE   the same, without running it
   aura fmt FILE...           format files in place
   aura fmt --check FILE...   only report the files that aren't formatted
@@ -91,10 +104,12 @@ fn cli(args: &[String]) -> ExitCode {
     }
 
     let mut json = false;
+    let mut in_vm = false;
     let mut file = None;
     for arg in &args[1..] {
         match arg.as_str() {
             "--json" => json = true,
+            "--vm" if command == "run" => in_vm = true,
             flag if flag.starts_with('-') => {
                 return usage_error(&format!("Unknown flag '{}'", flag));
             }
@@ -115,7 +130,7 @@ fn cli(args: &[String]) -> ExitCode {
         .and_then(|items| verifier::verify(&items).map(|()| items))
         .and_then(|items| {
             if command == "run" {
-                execute(&items)?;
+                execute(&items, in_vm)?;
             }
             Ok(())
         });
@@ -140,25 +155,41 @@ fn cli(args: &[String]) -> ExitCode {
     }
 }
 
-/// Compile a verified program and run it in the VM.
-fn execute(items: &[Expr]) -> Result<(), verifier::Failure> {
+/// Compile a verified program and run it.
+fn execute(items: &[Expr], in_vm: bool) -> Result<(), verifier::Failure> {
     let program = compiler::compile(items);
     let stdout = io::stdout().lock();
     // Someone watching wants each line at once; a file or a pipe, speed.
     let input = &mut io::stdin().lock();
     let result = if stdout.is_terminal() {
-        vm::run(&program, input, &mut io::LineWriter::new(stdout))
+        run_program(&program, in_vm, input, &mut io::LineWriter::new(stdout))
     } else {
-        vm::run(&program, input, &mut io::BufWriter::with_capacity(64 * 1024, stdout))
+        run_program(&program, in_vm, input, &mut io::BufWriter::with_capacity(64 * 1024, stdout))
     };
     result.map_err(|stop| match stop {
-        vm::Stop::Error(diagnostic) => verifier::Failure::Program(vec![diagnostic]),
+        runtime::Stop::Error(diagnostic) => verifier::Failure::Program(vec![diagnostic]),
         // The reader left (`aura run x.aura | head`): nobody to tell.
-        vm::Stop::Output(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+        runtime::Stop::Output(e) if e.kind() == io::ErrorKind::BrokenPipe => {
             std::process::exit(i32::from(PROGRAM_ERRORS))
         }
-        vm::Stop::Output(e) => verifier::Failure::Tool(format!("Could not write the output: {}", e)),
+        runtime::Stop::Output(e) => verifier::Failure::Tool(format!("Could not write the output: {}", e)),
     })
+}
+
+/// As machine code where Aura knows how (D27), and in the VM elsewhere.
+fn run_program(
+    program: &bytecode::Program,
+    in_vm: bool,
+    input: &mut dyn io::Read,
+    out: &mut dyn Write,
+) -> Result<(), runtime::Stop> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if !in_vm && let Some(code) = native::Code::new(program) {
+        return code.run(program, input, out);
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let _ = in_vm;
+    vm::run(program, input, out)
 }
 
 /// `aura fmt`: formats each file in place, or with `--check` only reports

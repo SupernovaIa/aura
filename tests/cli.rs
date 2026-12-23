@@ -102,6 +102,17 @@ fn json_with_no_errors_is_an_empty_list() {
 }
 
 #[test]
+fn run_can_use_the_vm() {
+    let path = program("vm.aura", "print 6 * 7\nlet zero = 0\nprint 1 // zero\n");
+    let path = path.to_str().unwrap();
+    let (native, vm) = (aura(&["run", path]), aura(&["run", "--vm", path]));
+    assert_eq!(text(&vm.stdout), "42\n");
+    assert_eq!(text(&vm.stdout), text(&native.stdout));
+    assert_eq!(text(&vm.stderr), text(&native.stderr));
+    assert_eq!(aura(&["check", "--vm", path]).status.code(), Some(2));
+}
+
+#[test]
 fn a_bare_file_suggests_aura_run() {
     let path = program("bare.aura", "print 1\n");
     let out = aura(&[path.to_str().unwrap()]);

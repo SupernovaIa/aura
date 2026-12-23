@@ -26,10 +26,13 @@ To trust a program you still need to read its contracts, but not its bodies.
 ## What you have to trust
 
 - **Aura itself**: the parser, the type checker, the verifier's translation of
-  the program, the compiler and the VM. They are tested, not proven. Some of
-  the tests write random programs, to check that the verifier's answers match
-  what the programs do, and that the VM does the same as a simpler
-  interpreter.
+  the program, the compiler, the VM and the machine code. They are tested, not
+  proven. Some of the tests write random programs, to check that the verifier's
+  answers match what the programs do, and that the VM and the machine code do the
+  same as a simpler interpreter.
+- **The machine code in particular** (on Apple Silicon). A mistake in it could
+  corrupt memory, while the VM is written in Rust that can't. `aura run --vm`
+  doesn't use it.
 - **Z3**, the solver that does the proving.
 - **The Rust compiler, the operating system and the processor.**
 

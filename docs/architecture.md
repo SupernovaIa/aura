@@ -1,9 +1,10 @@
 # Architecture
 
 Source text becomes a tree of nodes (the AST). The tree is checked and
-verified, compiled to bytecode, and the bytecode runs in a virtual machine.
+verified, compiled to bytecode, and the bytecode runs as machine code, or in a
+virtual machine where Aura can't write machine code yet.
 The REPL runs the tree directly, with a **tree-walking interpreter** that is
-also the reference the VM is tested against. See [design.md](design.md) for
+also the reference the other two are tested against. See [design.md](design.md) for
 the reasons.
 
 ## The pipeline
@@ -21,7 +22,8 @@ source text
     │      Verifier ◀──▶ Z3 ──▶ contract errors
     │         │ ok
     ▼         ▼
-      Compiler ──▶ bytecode ──▶ VM ──▶ output, or a runtime error
+      Compiler ──▶ bytecode ──▶ machine code ──▶ output, or a runtime error
+                          └───▶ VM ─────────────────┘
 ```
 
 In the REPL, the AST goes from the checker straight to the interpreter.
@@ -42,12 +44,18 @@ In the REPL, the AST goes from the checker straight to the interpreter.
 | `src/fmt.rs`          | `aura fmt`: prints the AST back out in the one layout, putting the comments back in place. |
 | `src/compiler.rs`     | From the AST to bytecode (D22): picks registers and typed instructions. |
 | `src/bytecode.rs`     | The instructions, and what a compiled program is. |
-| `src/vm.rs`           | Runs bytecode. |
+| `src/object.rs`       | Strings, lists and maps as the VM and the machine code hold them. |
+| `src/runtime.rs`      | What each instruction does, except jumps, calls and returns. |
+| `src/vm.rs`           | Runs bytecode: follows the jumps and the calls. |
+| `src/native.rs`       | Native code (D27): the memory it runs in, and what it calls in Rust. The only module with `unsafe`. |
+| `src/native/plan.rs`  | Which machine register each number register gets. |
+| `src/native/translate.rs` | From bytecode to machine code. |
+| `src/native/asm.rs`   | How each machine instruction is written, bit by bit. |
 | `src/interpreter.rs`  | The tree-walker, for the REPL and the tests: walks the AST and evaluates it. Owns the variable environment and the `Value` type. |
 | `src/main.rs`         | CLI entry point: file runner and REPL.                    |
 | `src/tests.rs`        | End-to-end tests: Aura source in, printed output or error out (`cargo test`). |
 | `src/verifier_tests.rs` | Programs that must prove, broken versions that must not, and random programs. |
-| `src/vm_tests.rs`     | The VM against the tree-walker, also on random programs, and the benchmark. |
+| `src/vm_tests.rs`     | The VM and the machine code against the tree-walker, also on random programs, and the benchmark. |
 | `tests/cli.rs`        | Tests of the `aura` command: subcommands, `--json` and exit codes. |
 | `tests/programs.rs`   | Runs every program in `tests/programs/` and compares its output and diagnostics with the `.out` and `.err.json` next to it. |
 | `skills/aura/`        | The Aura Agent Skill. Its examples are checked by `src/tests.rs`. |
@@ -204,7 +212,35 @@ where its part starts. It uses no native stack, so deep recursion ends in
 `E304`, never in a crash. Every instruction has a span next to it, which is
 where a runtime error points.
 
-To compare the VM and the tree-walker on many more random programs, and to
+### The machine code
+
+`translate.rs` goes through each routine once and writes the machine code of one
+instruction after another. The table at its top says what each machine register is
+for.
+
+`plan.rs` runs before. It finds out which registers are still to be read at each
+point (liveness), going backwards until nothing changes, and gives each one a home.
+Every number register also has a slot in the stack, even if its home is a machine
+register: `Runtime::apply` takes the registers as a slice, so before calling it the
+operands are copied to their slots, and afterwards the result is brought back.
+
+Objects stay in memory, in the same array of registers as in the VM. The machine code
+counts the owners of a list itself, and calls Rust when the last one leaves.
+
+What rarely happens is a *detour*: its code goes after the routine, so the normal path
+has no jumps. If it calls Rust and comes back, it saves the registers a call destroys,
+right there. A detour starts the instruction again from the beginning, so
+nothing can change before the last point where one can leave.
+
+An error ends the program from any depth: the code writes down what happened and goes
+back to the stack of Rust, forgetting the calls in progress. Their
+objects are in an array that Rust frees.
+
+To add an instruction: write it in `Runtime::apply` and say in `Instr::numbers` which
+registers it reads and writes. That is enough for both. If it matters for speed, give
+it its own code in `translate.rs`.
+
+To compare the three on many more random programs, and to
 measure them:
 
 ```sh

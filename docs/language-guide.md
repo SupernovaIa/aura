@@ -7,6 +7,7 @@ Ruby: no semicolons, newlines separate statements, and `#` starts a comment.
 
 ```sh
 aura run program.aura          # check and prove, then run
+aura run --vm program.aura     # the same, without machine code: slower
 aura check program.aura        # the same, without running
 aura check --json program.aura # errors as JSON, for tools and agents
 aura fmt program.aura          # format in place (--check only reports)

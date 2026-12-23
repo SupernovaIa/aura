@@ -51,7 +51,8 @@ pub fn compile(items: &[Expr]) -> Program {
         if let Some(value) = compiler.expr(&function.body, None) {
             compiler.leave(value, function.body.span);
         }
-        routines.push(compiler.finish(&function.name));
+        let params = function.params.iter().map(|param| param.ty).collect();
+        routines.push(compiler.finish(&function.name, params, function.return_type));
     }
 
     let mut compiler = Compiler::new(&mut shared);
@@ -59,7 +60,7 @@ pub fn compile(items: &[Expr]) -> Program {
         let end = items.last().map_or(Span::default(), |item| item.span);
         compiler.emit(Instr::ReturnNil, end);
     }
-    routines.push(compiler.finish(""));
+    routines.push(compiler.finish("", Vec::new(), Type::Nil));
     Program {
         routines,
         constants: shared.constants,
@@ -93,7 +94,7 @@ struct Value {
 }
 
 /// Whether values of this type go in an object register.
-fn is_object(ty: Type) -> bool {
+pub fn is_object(ty: Type) -> bool {
     matches!(ty, Type::String) || ty.is_collection()
 }
 
@@ -151,9 +152,11 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn finish(self, name: &str) -> Routine {
+    fn finish(self, name: &str, params: Vec<Type>, result: Type) -> Routine {
         Routine {
             name: name.to_string(),
+            params,
+            result,
             code: self.code,
             spans: self.spans,
             numbers: self.most.numbers,
@@ -176,21 +179,9 @@ impl<'a> Compiler<'a> {
     /// Make these jumps land at `target`.
     fn land(&mut self, jumps: Vec<usize>, target: u32) {
         for jump in jumps {
-            match &mut self.code[jump] {
-                Instr::Jump(to)
-                | Instr::JumpIf(_, to)
-                | Instr::JumpIfNot(_, to)
-                | Instr::JumpIfEqual(_, _, to)
-                | Instr::JumpIfNotEqual(_, _, to)
-                | Instr::JumpIfLess(_, _, to)
-                | Instr::JumpIfLessEqual(_, _, to)
-                | Instr::JumpIfEqualConst(_, _, to)
-                | Instr::JumpIfNotEqualConst(_, _, to)
-                | Instr::JumpIfLessConst(_, _, to)
-                | Instr::JumpIfLessEqualConst(_, _, to)
-                | Instr::JumpIfGreaterConst(_, _, to)
-                | Instr::JumpIfGreaterEqualConst(_, _, to) => *to = target,
-                other => unreachable!("{:?} is not a jump", other),
+            match self.code[jump].target_mut() {
+                Some(to) => *to = target,
+                None => unreachable!("{:?} is not a jump", self.code[jump]),
             }
         }
     }
