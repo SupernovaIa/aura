@@ -170,7 +170,8 @@ keeps the backend simple while the language is still changing.
 
 Aura is **statically and strongly typed**. Types are written on function
 signatures (parameters and return type) and **inferred** everywhere else.
-`let`/`var` bindings take no annotation. There is no dynamic fallback.
+`let`/`var` bindings take no annotation (since D23 they accept one, for empty
+lists). There is no dynamic fallback.
 
 ```
 fn area(radius: Float) -> Float {
@@ -788,6 +789,107 @@ expressions. Output and errors must be identical.
 - **Strings apart:** it needs no garbage collector and doesn't decide the
   memory model of collections, which is still open (Q10).
 
+### D23 — Lists *(2026-12-23, resolves Q8 and Q10, and Q6 for lists)*
+
+**A list is a value.** `let b = a` gives `b` its own list: changing one never
+changes the other, exactly as with an `Int`. The same goes for passing a list
+to a function or returning it. Only a `var` can change.
+
+```
+var a = [1, 2, 3]
+let b = a
+a[0] = 9
+print b  # [1, 2, 3]
+```
+
+*Why:* with shared lists, as in Python, a function could change a list that
+somebody else holds, and every contract would have to say which lists it
+leaves alone. With values there is nothing to say, the verifier needs no model
+of memory, and an agent can read a function without wondering who else holds
+its data.
+
+**It is still fast.** Copies share their items until one of them changes
+(reference counting, no garbage collector). When nobody else holds the list,
+which is the usual case, a change is made in place. There can be no cycles, so
+memory is always freed.
+
+**Types and literals.** `[Int]` is a list of Ints, and `[[Int]]` a list of
+those. Every item has the same type, and it can't be `nil`. An empty list
+takes its type from where it goes (an argument, a `return`, an assignment). If
+nothing says it, the declaration does:
+
+```
+var found: [Int] = []
+```
+
+So `let` and `var` accept a type, which amends D11. It is needed only there.
+
+**Operations**, and nothing else for now:
+
+| Code | What it does |
+|------|--------------|
+| `xs[i]` | the item at `i`, from 0 |
+| `xs[i] = v`, `grid[i][j] = v` | change one item |
+| `xs + ys` | a new list; `xs = xs + [v]` adds an item in place |
+| `xs == ys` | the same items in the same order (Q8) |
+| `len(xs)` | how many items |
+
+There are no methods: `+` already joins strings, and one way to add an item is
+enough. A negative index is an error, not a position from the end: in a proof,
+an index that is wrong by one must not become a valid one.
+
+**An index out of range stops the program** (`E306`), like an overflow (D20):
+the check stays, and what comes after may rely on having passed it. In a
+contract, it must be proven.
+
+**`for` has three forms:**
+
+```
+for x in xs { ... }       # each item
+for i, x in xs { ... }    # each position and its item
+for i in 0..n { ... }     # each Int from 0 to n - 1
+```
+
+A range exists only there; it isn't a value. The list and the ends of a range
+are read once, before the first turn, so changing them inside doesn't change
+the loop. The names can't be assigned.
+
+The invariants of a `for` see the position, which goes from the start to the
+end, both included: at the start of turn `i`, the items before `i` are done,
+and after the last turn `i` is `len(xs)`. The item isn't in scope there, since
+after the last turn there isn't one. The verifier already knows where the
+position can be, so there is no need to write `0 <= i and i <= n`.
+
+**`forall` and `exists`** go through the same things as a `for`, in contracts,
+invariants and asserts:
+
+```
+fn max(xs: [Int]) -> Int
+  requires len(xs) > 0
+  ensures forall x in xs: x <= result
+  ensures exists x in xs: x == result
+```
+
+What follows the `:` goes as far as it can: use parentheses to stop it before.
+Every item is looked at, also when one has already decided the answer, so a
+clause that fails for one of them (an index out of range) never holds.
+
+**In the verifier**, a list is an array of items plus a size, and `forall` and
+`exists` are the solver's own quantifiers. With them the solver can give up
+more often (`E408`). When a clause with lists fails, Aura asks again for a
+counterexample with short lists and small numbers.
+
+**Speed**, on the same Mac as D22. Python 3 takes 26 ms and 20 ms in the same
+two programs:
+
+| Benchmark | Tree-walker | VM |
+|-----------|------------:|---:|
+| lists: sieves that grow and change | 1148 ms | 11 ms |
+| grid: multiplying two 80 x 80 matrices | 244 ms | 17 ms |
+
+*Left out for now:* taking part of a list, removing items, `len` of a string,
+lists of functions, and `forall` in ordinary code. Maps come next.
+
 ## Values (current)
 
 | Type    | Notes                                   |
@@ -797,6 +899,7 @@ expressions. Output and errors must be identical.
 | String  | escapes `\n \t \" \\`                    |
 | Boolean | `true` / `false`                        |
 | Nil     | `nil`                                    |
+| List    | `[1, 2]`, of type `[Int]`; a value, never shared (D23) |
 
 **Truthiness:** none since D15. Conditions and `and` / `or` / `not` take a
 `Bool`.
@@ -815,15 +918,15 @@ expressions. Output and errors must be identical.
   values (for now), immutable parameters, no outside variables, positional
   calls.
 - **Q5 — Error handling:** exceptions vs a `Result`-like value vs panics.
-- **Q6 — Collections:** lists, maps; literals, indexing, iteration. Also
+- **Q6 — Collections:** lists are resolved by **D23**; maps are open. Also
   revisit function values and lambdas here (D16).
 - **Q7 — Naming conventions:** `snake_case` vs `camelCase`; keyword list.
-- **Q8 — Equality & ordering:** structural vs identity. (Comparing across
-  types is settled by D17: it is an error, except between numbers.)
+- ~~**Q8 — Equality & ordering**~~ → resolved by **D17** and **D23**:
+  structural, between values of one type or two numbers. Lists have no order.
 - **Q9 — Native backend:** Cranelift, LLVM or our own, and when it pays off
   over the VM (D10).
-- **Q10 — Memory model:** garbage collection, reference counting or
-  ownership. It decides speed, and how much the verifier must reason about.
+- ~~**Q10 — Memory model**~~ → resolved by **D23**: values that are never
+  shared, with reference counting underneath.
 - ~~**Q11 — Contract syntax**~~ → resolved by **D19**: `requires` /
   `ensures` clauses that are formulas over mathematical integers, no chained
   comparisons, `assert` for hints, quantifiers left for collections (Q6).
@@ -833,5 +936,6 @@ expressions. Output and errors must be identical.
 Design decisions gate implementation. Milestones 2 (control flow, D15),
 3 (functions, D16), 4 (the type checker, D17), 5 (the agent toolkit, D18),
 6 (contracts at runtime, D19) and 7 (the verifier, D20) are done. Milestone 8
-(the bytecode VM, D22) is done too. Milestone 9 brings collections.
+(the bytecode VM, D22) is done too. Milestone 9 brings
+collections: lists are done (D23) and maps are next.
 See [roadmap.md](roadmap.md).
