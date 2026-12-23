@@ -615,9 +615,9 @@ anywhere else.
   counterexample, the error shows it. When it gives up, there is none to
   show, and the hint is to add an `assert`. The program is rejected in both
   cases.
-- **Contracts must make sense by themselves.** A division in a clause needs
-  its divisor proven not to be zero, by an earlier clause or the left side of
-  an `and` / `or`.
+- **A clause that fails to evaluate doesn't hold.** A division in a clause
+  needs its divisor proven not to be zero, by an earlier clause or the left
+  side of an `and` / `or`.
 - **`//` rounds down**, while Z3's integer division rounds differently for
   negative divisors. The translation has to account for it.
 - **Tests that must not prove.** Each verified test program comes with broken
@@ -641,6 +641,75 @@ loops with invariants move from milestone 9 into the verifier's.
 - **No chains:** `a <= b and b <= c` already says it (D13).
 - **Verifier first:** it is what sets Aura apart, and it tells the VM which
   checks it can drop. Without loops it could verify very little.
+
+### D20 — The verifier *(2026-12-23)*
+
+How contracts are proven before a program runs (stage 2 of D12).
+
+**When.** `aura check` and `aura run` prove every contract after checking
+types. If one can't be proven, nothing runs. The code at the top level is
+verified like the body of a function. The REPL doesn't prove anything: it
+checks contracts as it runs, with the real values.
+
+**Z3 is a separate program.** Aura writes its questions in SMT-LIB, the
+solvers' common language, and runs `z3` once per program. Building Aura still
+needs nothing else, and a program without contracts doesn't need Z3 either.
+If it is needed and missing, the command says how to install it and exits
+with `2`.
+
+**What a function knows.**
+
+- **Its `requires`**, and in each branch, the condition that led there.
+- **Calls through contracts.** The caller proves each `requires` and may then
+  use each `ensures`. Nothing else is known about the result.
+- **Loops through the invariant.** It is proven when the loop starts and
+  after any one turn. Afterwards, the invariant and the exit condition are all
+  that is known about the variables the loop assigns. A loop without an
+  invariant says nothing about them.
+- **What has already worked.** After `a // b`, `b` isn't zero; after `x + 1`,
+  the sum fits in an `Int`. Otherwise the program would have stopped there.
+
+**`assert`** is an item with the same rules as a clause. It is proven where it
+stands and can be used from there on: a step that helps the solver.
+
+**When a clause holds.** When it evaluates to `true` without an error. One
+that divides by zero or orders a NaN doesn't hold, whatever the rest says.
+
+**Errors.** `E403` (`requires`), `E404` (`ensures`), `E406` (invariant) and
+`E407` (`assert`) come with a counterexample: values that break the clause.
+`E408` means the solver gave up, so there is none. After a call or a loop the
+verifier knows less than the real program does, so a counterexample may be
+impossible in practice: the hint then says to strengthen the invariant or the
+callee's `ensures`.
+
+**Same answer everywhere.** The solver's limit counts steps, not seconds, and
+each question starts from nothing, so an answer doesn't depend on the
+computer's speed or on the rest of the program. (A 20-second limit per
+question remains as a safety net.)
+
+**Strings and Floats** are covered too, with Float rounding and NaN as they
+are at runtime. The solver doesn't know which `Float` an `Int` variable
+becomes, only that equal ones give equal results.
+
+**The tree-walker still checks contracts** as it runs, as it does with types
+(D17): if a proven clause ever failed there, it would be a bug in Aura.
+
+**Tests.** Each verified program in the tests has broken versions that must be
+rejected. Another test writes random programs and compares each verdict with
+running them on every input.
+
+**Left for the VM:** proving that overflow and division by zero can't happen.
+It only pays off by dropping their runtime checks, which is the VM's job
+(milestone 8).
+
+*Why:*
+
+- **A separate program:** linking Z3 as a library would make Aura slow and
+  hard to build, for a gain that a small language doesn't need.
+- **No way to skip the proof:** an unproven program that runs would make the
+  promise in the README false.
+- **Steps, not seconds:** a program that proves on one machine and fails on
+  another would be useless to an agent.
 
 ## Values (current)
 
@@ -685,6 +754,7 @@ loops with invariants move from milestone 9 into the verifier's.
 ## Milestone alignment
 
 Design decisions gate implementation. Milestones 2 (control flow, D15),
-3 (functions, D16), 4 (the type checker, D17), 5 (the agent toolkit, D18) and
-6 (contracts at runtime, D19) are done. Milestone 7 is the verifier.
+3 (functions, D16), 4 (the type checker, D17), 5 (the agent toolkit, D18),
+6 (contracts at runtime, D19) and 7 (the verifier, D20) are done. Milestone 8
+is the bytecode VM.
 See [roadmap.md](roadmap.md).
