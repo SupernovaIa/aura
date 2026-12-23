@@ -616,8 +616,12 @@ impl Interpreter {
         }
     }
 
-    /// Ordering comparisons (`< <= > >=`) are numeric only, with promotion.
+    /// Ordering comparisons (`< <= > >=`) are numeric only. Two `Int`s compare
+    /// exactly; any `Float` operand promotes both, which rounds large `Int`s.
     fn compare(left: &Value, right: &Value, pred: impl Fn(Ordering) -> bool) -> Op {
+        if let (Value::Int(a), Value::Int(b)) = (left, right) {
+            return Ok(Value::Bool(pred(a.cmp(b))));
+        }
         match (left.as_f64(), right.as_f64()) {
             (Some(a), Some(b)) => match a.partial_cmp(&b) {
                 Some(ord) => Ok(Value::Bool(pred(ord))),

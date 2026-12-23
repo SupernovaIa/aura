@@ -756,3 +756,10 @@ fn documentation_examples_check_and_are_formatted() {
         }
     }
 }
+
+#[test]
+fn large_ints_compare_exactly() {
+    // As Floats these two are equal.
+    let (max, below) = (i64::MAX, i64::MAX - 1);
+    assert_eq!(output(&format!("print {max} > {below}\nprint {max} <= {below}\nprint {max} == {below}")), "true\nfalse\nfalse\n");
+}
