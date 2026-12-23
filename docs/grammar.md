@@ -19,7 +19,7 @@ NEWLINE    = "\n"                          (item separator)
 
 Keywords (reserved, not usable as identifiers): `true`, `false`, `nil`,
 `print`, `let`, `var`, `if`, `else`, `while`, `invariant`, `break`,
-`continue`, `and`, `or`, `not`, `fn`, `return`.
+`continue`, `and`, `or`, `not`, `fn`, `return`, `requires`, `ensures`.
 
 Type names in signatures are plain identifiers: `Int`, `Float`, `Bool`,
 `String`, `Nil`.
@@ -44,11 +44,15 @@ item        = "print" expression
             | function                          -- only at the top level
             | expression ;
 
-function    = "fn" IDENT "(" NEWLINE* params? ")" ( "->" TYPE )? NEWLINE* block ;
+function    = "fn" IDENT "(" NEWLINE* params? ")" ( "->" TYPE )? NEWLINE* contract block ;
+contract    = ( "requires" expression NEWLINE* )* ( "ensures" expression NEWLINE* )* ;
 params      = param ( NEWLINE* "," NEWLINE* param )* ( NEWLINE* "," )? NEWLINE* ;
 param       = IDENT ":" TYPE ;
 TYPE        = "Int" | "Float" | "Bool" | "String" | "Nil" ;
 ```
+
+Contract clauses and invariants are parsed as any expression; the checker then
+limits what they contain (D19).
 
 Functions are registered before the program runs, so a call may come before
 the declaration.

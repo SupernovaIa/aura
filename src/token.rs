@@ -28,6 +28,8 @@ pub enum Token {
     Not,
     Fn,
     Return,
+    Requires,
+    Ensures,
 
     // Operators
     Plus,
@@ -100,6 +102,8 @@ impl Token {
             Token::Not => "not",
             Token::Fn => "fn",
             Token::Return => "return",
+            Token::Requires => "requires",
+            Token::Ensures => "ensures",
             Token::Plus => "+",
             Token::Minus => "-",
             Token::Star => "*",

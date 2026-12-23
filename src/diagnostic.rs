@@ -87,6 +87,12 @@ pub enum Code {
     E303,
     E304,
     E305,
+    // Contracts: the checker and the interpreter.
+    E401,
+    E402,
+    E403,
+    E404,
+    E405,
 }
 
 impl Code {
@@ -125,6 +131,11 @@ impl Code {
         Code::E303,
         Code::E304,
         Code::E305,
+        Code::E401,
+        Code::E402,
+        Code::E403,
+        Code::E404,
+        Code::E405,
     ];
 
     /// The code as written: `E203`.
@@ -137,6 +148,7 @@ impl Code {
         match self.as_str().as_bytes()[1] {
             b'1' => "syntax",
             b'2' => "types",
+            b'4' => "contracts",
             _ => "runtime",
         }
     }

@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::ast::{BinaryOp, Expr, ExprKind, Function, LogicalOp, Type, UnaryOp};
+use crate::contract;
 use crate::diagnostic::{Code, Diagnostic, Span};
 
 /// A type as the checker sees it: the types a program can write, plus two
@@ -114,6 +115,7 @@ pub fn check(
             .map(|function| (function.name.clone(), function))
             .collect(),
         current: None,
+        in_contract: false,
         errors: Vec::new(),
     };
     checker.program(items);
@@ -130,6 +132,9 @@ struct Checker {
     functions: HashMap<String, Rc<Function>>,
     /// The function whose body is being checked, for `return`.
     current: Option<Rc<Function>>,
+    /// Whether a function's contract is being checked, for the hint about
+    /// which names it sees.
+    in_contract: bool,
     errors: Vec<Diagnostic>,
 }
 
@@ -178,6 +183,8 @@ impl Checker {
         let outer_scopes = std::mem::replace(&mut self.scopes, vec![frame]);
         let outer_function = self.current.replace(Rc::clone(function));
 
+        self.contract(function);
+
         let expected = Ty::from(function.return_type);
         let body = self.expr(&function.body, expected != Ty::Nil);
         if !body.fits(expected) {
@@ -187,6 +194,54 @@ impl Checker {
 
         self.current = outer_function;
         self.scopes = outer_scopes;
+    }
+
+    /// The clauses of a function's contract, which see its parameters and,
+    /// in an `ensures`, `result` (D19).
+    fn contract(&mut self, function: &Function) {
+        self.in_contract = true;
+        for clause in &function.requires {
+            self.clause(clause, "A `requires`");
+        }
+        if !function.ensures.is_empty() {
+            if let Some(param) = function.params.iter().find(|p| p.name == "result") {
+                self.error(
+                    Diagnostic::new(
+                        Code::E402,
+                        param.span,
+                        format!(
+                            "'{}' has an `ensures`, so no parameter can be called 'result'",
+                            function.name
+                        ),
+                    )
+                    .with_help("in an `ensures`, `result` is what the function returns"),
+                );
+            } else {
+                let result = Binding {
+                    ty: function.return_type.into(),
+                    kind: Kind::Let,
+                };
+                self.scopes
+                    .push(HashMap::from([("result".to_string(), result)]));
+                for clause in &function.ensures {
+                    self.clause(clause, "An `ensures`");
+                }
+                self.scopes.pop();
+            }
+        }
+        self.in_contract = false;
+    }
+
+    /// A clause of a contract, or a loop invariant: a `Bool` made only of
+    /// what a contract can contain.
+    fn clause(&mut self, clause: &Expr, what: &str) {
+        let violations = contract::violations(clause);
+        if violations.is_empty() {
+            let ty = self.expr(clause, true);
+            self.expect_bool(ty, clause.span, what);
+        } else {
+            self.errors.extend(violations);
+        }
     }
 
     fn wrong_result(function: &Function, found: Ty, span: Span) -> Diagnostic {
@@ -236,7 +291,7 @@ impl Checker {
                         )
                         .with_help(format!("call it with {}(...)", name))
                     } else {
-                        Self::undefined(name, span)
+                        self.undefined(name, span)
                     };
                     self.error(error);
                     Ty::Unknown
@@ -310,7 +365,7 @@ impl Checker {
             ExprKind::Assign { name, value } => {
                 let value_ty = self.expr(value, true);
                 let error = match self.lookup(name) {
-                    None => Some(Self::undefined(name, span)),
+                    None => Some(self.undefined(name, span)),
                     Some(Binding { kind: Kind::Let, .. }) => Some(
                         Diagnostic::new(
                             Code::E207,
@@ -390,8 +445,7 @@ impl Checker {
                 let condition_ty = self.expr(condition, true);
                 self.expect_bool(condition_ty, condition.span, "A `while` condition");
                 if let Some(invariant) = invariant {
-                    let invariant_ty = self.expr(invariant, true);
-                    self.expect_bool(invariant_ty, invariant.span, "A loop invariant");
+                    self.clause(invariant, "A loop invariant");
                 }
                 self.expr(body, false);
                 Ty::Nil
@@ -594,9 +648,13 @@ impl Checker {
             .copied()
     }
 
-    fn undefined(name: &str, span: Span) -> Diagnostic {
-        Diagnostic::new(Code::E201, span, format!("Undefined variable '{}'", name))
-            .with_help("declare it with `let` or `var`")
+    fn undefined(&self, name: &str, span: Span) -> Diagnostic {
+        let help = if self.in_contract {
+            "a contract sees only the parameters and, in an `ensures`, `result`"
+        } else {
+            "declare it with `let` or `var`"
+        };
+        Diagnostic::new(Code::E201, span, format!("Undefined variable '{}'", name)).with_help(help)
     }
 
     fn error(&mut self, diagnostic: Diagnostic) {

@@ -11,6 +11,8 @@
 //! - A block with a single simple item (no block, `if` or `while` inside)
 //!   stays on one line if it fits: `if x < lo { return lo }`. Function bodies
 //!   and blocks with several items always take several lines.
+//! - Each clause of a contract goes on its own line, one level in, and the
+//!   body's `{` on the line after the last one.
 //! - A signature or a call stays on one line if it fits in 100 characters;
 //!   otherwise one element per line with a trailing comma. A list with a
 //!   comment inside is always split.
@@ -174,7 +176,7 @@ fn has_construct(expr: &Expr) -> bool {
     }
 }
 
-fn binary_symbol(op: BinaryOp) -> &'static str {
+pub fn binary_symbol(op: BinaryOp) -> &'static str {
     match op {
         BinaryOp::Add => "+",
         BinaryOp::Sub => "-",
@@ -190,7 +192,7 @@ fn binary_symbol(op: BinaryOp) -> &'static str {
     }
 }
 
-fn logical_symbol(op: LogicalOp) -> &'static str {
+pub fn logical_symbol(op: LogicalOp) -> &'static str {
     match op {
         LogicalOp::And => "and",
         LogicalOp::Or => "or",
@@ -561,6 +563,19 @@ impl Formatter {
     }
 
     fn function(&mut self, function: &Function, span: Span) -> String {
+        let clauses: Vec<(&str, &Expr)> = function
+            .requires
+            .iter()
+            .map(|clause| ("requires", clause))
+            .chain(function.ensures.iter().map(|clause| ("ensures", clause)))
+            .collect();
+        let body = function.body.span.start;
+        // What closes the signature's line: `{`, unless there is a contract.
+        let close = if clauses.is_empty() {
+            body
+        } else {
+            function.signature.end
+        };
         let return_type = match function.return_type {
             crate::ast::Type::Nil => String::new(),
             ty => format!(" -> {}", ty.name()),
@@ -572,7 +587,7 @@ impl Formatter {
             .collect();
         let header = Span {
             start: span.start,
-            end: function.body.span.start,
+            end: close,
         };
         let flat = format!("fn {}({}){}", function.name, params.join(", "), return_type);
         let signature = if width(&flat) + " {".len() <= WIDTH && !self.comment_in(header) {
@@ -584,10 +599,32 @@ impl Formatter {
                 .zip(params)
                 .map(|(param, text)| (text, param.span))
                 .collect();
-            let list = self.list(&elements, 0, function.body.span.start, |_, text, _| text.clone());
+            let list = self.list(&elements, 0, close, |_, text, _| text.clone());
             format!("fn {}({}{}", function.name, list, return_type)
         };
         // Function bodies always take several lines, unless empty.
-        format!("{} {}", signature, self.block(&function.body, 0))
+        if clauses.is_empty() {
+            return format!("{} {}", signature, self.block(&function.body, 0));
+        }
+
+        // A comment at the end of a line belongs to the last thing on it.
+        let mut text = signature;
+        let mut last_line = close.line;
+        for (keyword, clause) in clauses {
+            if clause.span.start.line > last_line {
+                text.push_str(&self.trailing(last_line));
+            }
+            text.push_str(&format!("\n{}", self.comments_before(clause.span.start, 1)));
+            let col = INDENT.len() + keyword.len() + 1;
+            let written = self.expr(clause, 1, col);
+            text.push_str(&format!("{}{} {}", INDENT, keyword, written));
+            last_line = clause.span.end.line;
+        }
+        if body.line > last_line {
+            text.push_str(&self.trailing(last_line));
+        }
+        text.push_str(&format!("\n{}", self.comments_before(body, 1)));
+        text.push_str(&self.block(&function.body, 0));
+        text
     }
 }

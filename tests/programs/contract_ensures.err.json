@@ -1,0 +1,1 @@
+{"diagnostics":[{"code":"E404","severity":"error","stage":"contracts","message":"'clamp' breaks its `ensures result <= hi` (result = 42, hi = 10)","help":"fix the body: it doesn't do what the contract promises","file":"contract_ensures.aura","start":{"line":5,"column":11},"end":{"line":5,"column":23}}]}

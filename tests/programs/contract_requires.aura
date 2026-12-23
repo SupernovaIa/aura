@@ -1,0 +1,11 @@
+# Must fail: the call breaks what `divide` requires, so its body never runs
+fn divide(a: Int, b: Int) -> Int
+  requires b != 0
+  ensures result * b <= a or b < 0
+{
+  print "dividing"
+  a // b
+}
+
+print divide(7, 2)
+print divide(7, 0)

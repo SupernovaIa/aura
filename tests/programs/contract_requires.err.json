@@ -1,0 +1,1 @@
+{"diagnostics":[{"code":"E403","severity":"error","stage":"contracts","message":"This call breaks `requires b != 0` of 'divide' (b = 0)","help":"check it before calling, or require it in the caller too","file":"contract_requires.aura","start":{"line":11,"column":7},"end":{"line":11,"column":19}}]}

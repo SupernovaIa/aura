@@ -709,6 +709,7 @@ fn the_examples_are_formatted() {
         include_str!("../examples/numbers.aura"),
         include_str!("../examples/control_flow.aura"),
         include_str!("../examples/functions.aura"),
+        include_str!("../examples/contracts.aura"),
     ];
     for example in examples {
         assert_eq!(formatted(example), example);
@@ -755,6 +756,148 @@ fn documentation_examples_check_and_are_formatted() {
             assert_eq!(formatted(&code), code, "{}: run `aura fmt` on this example", name);
         }
     }
+}
+
+// --- Contracts (D12, D19) ---
+
+#[test]
+fn a_contract_that_holds_changes_nothing() {
+    let source = "fn mid(lo: Int, hi: Int) -> Int\n  requires lo <= hi\n  ensures lo <= result and result <= hi\n{\n  lo + (hi - lo) // 2\n}\nprint mid(2, 9)";
+    assert_eq!(output(source), "5\n");
+}
+
+#[test]
+fn a_broken_requires_points_at_the_call_and_the_body_doesnt_run() {
+    let source = "fn f(x: Int, s: String)\n  requires x > 0 or s == \"a\\n\"\n{\n  print x\n}\nf(1, \"b\")\nf(-1, \"b\")";
+    assert_eq!(located(source), (Code::E403, 7, 1));
+    assert!(error(source).contains("breaks `requires x > 0 or s == \"a\\n\"` of 'f' (x = -1, s = \"b\")"));
+    let mut interpreter = Interpreter::capturing();
+    assert!(crate::run(source, &mut interpreter).is_err());
+    assert_eq!(interpreter.output(), "1\n");
+}
+
+#[test]
+fn ensures_is_checked_on_every_way_out() {
+    let contract = "fn f(x: Int) -> Int\n  ensures result > x\n";
+    let early = format!("{}{{\n  if x > 5 {{ return x }}\n  x + 1\n}}\nprint f(1)\nprint f(9)", contract);
+    assert_eq!(located(&early), (Code::E404, 2, 11));
+    assert!(error(&early).contains("'f' breaks its `ensures result > x` (result = 9, x = 9)"));
+    let last = format!("{}{{\n  x\n}}\nf(1)", contract);
+    assert_eq!(located(&last), (Code::E404, 2, 11));
+}
+
+#[test]
+fn contracts_hold_in_nested_and_recursive_calls() {
+    let source = "fn sum(n: Int) -> Int\n  requires n >= 0\n  ensures result == n * (n + 1) // 2\n{\n  if n == 0 { 0 } else { n + sum(n - 1) }\n}\nprint sum(10)";
+    assert_eq!(output(source), "55\n");
+    // The recursive call is the one that breaks it.
+    let broken = "fn down(n: Int) -> Int\n  requires n >= 0\n{\n  down(n - 1)\n}\ndown(2)";
+    assert_eq!(located(broken), (Code::E403, 4, 3));
+}
+
+#[test]
+fn a_contract_sees_only_parameters_and_result() {
+    let shadowed = "let x = 100\nfn f(x: Int) -> Int\n  ensures result == x\n{\n  let result = 7\n  x\n}\nprint f(3)";
+    assert_eq!(output(shadowed), "3\n");
+    assert_eq!(located("let g = 1\nfn f(x: Int)\n  requires g > 0\n{}"), (Code::E201, 3, 12));
+    assert!(error("fn f(x: Int)\n  requires result > 0\n{}").contains("a contract sees only the parameters"));
+    // A body can't see `result`.
+    assert_eq!(located("fn f() -> Int\n  ensures true\n{\n  result\n}"), (Code::E201, 4, 3));
+}
+
+#[test]
+fn contracts_use_mathematical_integers() {
+    let max = i64::MAX;
+    let fits = format!("fn f(a: Int, b: Int) -> Bool\n  requires a + b > {max}\n  requires a * b > {max}\n{{\n  true\n}}\nprint f({max}, {max})");
+    assert_eq!(output(&fits), "true\n");
+    // The same sum in the body overflows.
+    assert_eq!(located(&format!("print {max} + {max}")).0, Code::E301);
+    let invariant = format!("var i = {max}\nwhile i < 0 invariant i + 1 > i {{ i = 0 }}\nprint \"ok\"");
+    assert_eq!(output(&invariant), "ok\n");
+    // Too large even for the checker: an error, never a wrong answer.
+    let huge = format!("fn f(a: Int)\n  requires a * a * a > 0\n{{}}\nf({max})");
+    assert_eq!(located(&huge), (Code::E405, 2, 12));
+}
+
+#[test]
+fn contract_arithmetic_agrees_with_ordinary_code() {
+    for (a, b) in [("7", "2"), ("-7", "2"), ("7", "-2"), ("-7", "-2"), ("6", "3"), ("-6", "3"), ("7.5", "2"), ("7", "-2.5")] {
+        for op in ["+", "-", "*", "/", "//"] {
+            let ty = |n: &str| if n.contains('.') { "Float" } else { "Int" };
+            let result = if op != "/" && ty(a) == "Int" && ty(b) == "Int" { "Int" } else { "Float" };
+            let source = format!("fn f(a: {}, b: {}) -> {}\n  ensures result == a {op} b\n{{\n  a {op} b\n}}\nf({a}, {b})", ty(a), ty(b), result);
+            value(&source);
+        }
+    }
+    for op in ["<", "<=", ">", ">=", "==", "!="] {
+        for (a, b) in [(1, 2), (2, 2), (3, 2)] {
+            value(&format!("fn f(a: Int, b: Int, r: Bool)\n  requires r == (a {op} b)\n{{}}\nf({a}, {b}, {a} {op} {b})"));
+        }
+    }
+}
+
+#[test]
+fn contract_logic_short_circuits_and_errors_have_a_position() {
+    let guarded = "fn f(a: Int, b: Int)\n  requires b == 0 or a // b > 1\n{\n  print a\n}\nf(1, 0)";
+    assert_eq!(output(guarded), "1\n");
+    assert_eq!(located("fn f(b: Int)\n  requires 1 // b > 1\n{}\nf(0)"), (Code::E302, 2, 12));
+    assert_eq!(located("fn f(b: Int)\n  requires 1 / b > 1\n{}\nf(0)"), (Code::E302, 2, 12));
+}
+
+#[test]
+fn contracts_cant_run_code() {
+    for clause in ["g()", "if true { true } else { false }", "{ true }", "1 < g()", "not (g())"] {
+        let source = format!("fn g() -> Bool {{ true }}\nfn f()\n  requires {}\n{{}}", clause);
+        assert_eq!(located(&source).0, Code::E401, "{}", clause);
+        let source = format!("fn g() -> Bool {{ true }}\nwhile false invariant {} {{}}", clause);
+        assert_eq!(located(&source).0, Code::E401, "{}", clause);
+    }
+}
+
+#[test]
+fn contract_clauses_go_in_order() {
+    assert_eq!(located("fn f(x: Int) -> Int\n  ensures result > 0\n  requires x > 0\n{ x }"), (Code::E104, 3, 3));
+    assert_eq!(located("fn f(x: Int) -> Int\n  requires\n{ x }").0, Code::E104);
+    // `result` is an ordinary name without an `ensures`.
+    assert_eq!(output("fn f(result: Int) -> Int\n  requires result > 0\n{\n  result\n}\nlet result = f(1)\nprint result"), "1\n");
+}
+
+#[test]
+fn fmt_contracts() {
+    let source = "fn f(x: Int) -> Int requires x>0 ensures result>x {\n  x+1\n}";
+    let expected = "fn f(x: Int) -> Int\n  requires x > 0\n  ensures result > x\n{\n  x + 1\n}\n";
+    assert_eq!(formatted(source), expected);
+    assert_eq!(formatted("fn f()\n\n  requires true\n\n{}"), "fn f()\n  requires true\n{}\n");
+}
+
+#[test]
+fn fmt_keeps_comments_in_a_contract() {
+    let source = "\
+fn f(x: Int) -> Int # signature
+    # about requires
+  requires x > 0 # positive
+  ensures result > x   # grows
+  # before the body
+{ # opening
+  x + 1
+} # closing
+";
+    let expected = "\
+fn f(x: Int) -> Int  # signature
+  # about requires
+  requires x > 0      # positive
+  ensures result > x  # grows
+  # before the body
+{  # opening
+  x + 1
+}  # closing
+";
+    assert_eq!(formatted(source), expected);
+    // On one line, the comment belongs to what comes last.
+    assert_eq!(
+        formatted("fn f(\n  x: Int, # x\n) requires x > 0 requires x > 1 { # end\n}"),
+        "fn f(\n  x: Int,  # x\n)\n  requires x > 0\n  requires x > 1\n{  # end\n}\n"
+    );
 }
 
 #[test]

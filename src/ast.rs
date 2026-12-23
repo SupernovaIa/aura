@@ -104,6 +104,11 @@ pub struct Function {
     pub params: Vec<Param>,
     /// `Nil` when the signature has no `-> Type`.
     pub return_type: Type,
+    /// From `fn` to the end of the signature, without the contract.
+    pub signature: Span,
+    /// The contract (D19): what must hold on entry and on every way out.
+    pub requires: Vec<Expr>,
+    pub ensures: Vec<Expr>,
     pub body: Expr,
 }
 

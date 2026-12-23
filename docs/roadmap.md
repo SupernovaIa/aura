@@ -93,15 +93,34 @@ Part 3 — the skill and program tests:
 - [x] Program tests in `tests/programs/` (`.out` and `.err.json`), plus the
       examples running cleanly
 
-## Milestone 6 — Contracts at runtime (next)
+## Milestone 6 — Contracts at runtime ✅ (done)
 
-Stage 1 of D12.
+Stage 1 of D12, designed in D19.
 
-- [ ] Decide Q11 (contract syntax details)
-- [ ] `requires` / `ensures`, with `result`
-- [ ] Contracts checked on function entry and exit
+- [x] Decide Q11 (contract syntax details)
+- [x] `requires` / `ensures`, with `result`
+- [x] Contracts checked on function entry and on every way out
+- [x] Contracts and invariants can't run code, and use mathematical integers
+- [x] Errors with the broken clause and its values
+- [x] `aura fmt` lays out contracts
 
-## Milestone 7 — Bytecode compiler and VM
+## Milestone 7 — Contracts proven at compile time (next)
+
+Stage 2 of D12, designed in D19.
+
+- [ ] Translate functions and contracts to Z3 (first subset: `Int`, `Bool`, `if`, calls)
+- [ ] Modular verification: calls use the callee's contract
+- [ ] `assert` as a hint for the solver
+- [ ] Loops with invariants
+- [ ] Counterexamples in diagnostics, and a different error when the solver
+      gives up
+- [ ] `aura check` verifies
+- [ ] Overflow and division by zero as implicit obligations; drop the runtime
+      check when proven
+- [ ] Broken versions of the test programs, which must not prove
+- [ ] A page on what Aura guarantees and what it trusts
+
+## Milestone 8 — Bytecode compiler and VM
 
 Stage 1 of D10. The tree-walker stays as the reference implementation.
 
@@ -110,23 +129,12 @@ Stage 1 of D10. The tree-walker stays as the reference implementation.
 - [ ] Differential tests: VM output must match the tree-walker
 - [ ] Benchmarks, to measure the speed-up
 
-## Milestone 8 — Contracts proven at compile time
-
-Stage 2 of D12.
-
-- [ ] Translate functions and contracts to Z3 (first subset: `Int`, `Bool`, `if`, calls)
-- [ ] Modular verification: calls use the callee's contract
-- [ ] Counterexamples in diagnostics
-- [ ] `aura check`
-- [ ] Overflow as an implicit obligation; drop the runtime check when proven
-
 ## Milestone 9 — Richer data
 
 - [ ] Decide Q10 (memory model)
 - [ ] Lists and dictionaries / maps
 - [ ] Indexing and iteration
 - [ ] Index bounds as implicit obligations
-- [ ] Loops with invariants in the verifier
 
 ## Milestone 10 — Native code
 
@@ -135,6 +143,12 @@ Stage 2 of D10.
 - [ ] Decide Q9 (native backend)
 - [ ] Native backend
 - [ ] Standard library basics (`len`, `input`, type conversions, ...)
+
+## Known problems
+
+- [ ] Deep recursion inside nested blocks and expressions can overflow the
+      native stack and crash before the 10,000-call limit reports `E304`.
+      Seen in debug builds; older than milestone 6.
 
 ## Ideas parking lot
 

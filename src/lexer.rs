@@ -245,6 +245,8 @@ impl Lexer {
             "not" => Token::Not,
             "fn" => Token::Fn,
             "return" => Token::Return,
+            "requires" => Token::Requires,
+            "ensures" => Token::Ensures,
             _ => Token::Ident(text),
         }
     }

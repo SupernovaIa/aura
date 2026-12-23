@@ -1,6 +1,6 @@
 ---
 name: aura
-description: Write, check, run and format programs in Aura, a small statically typed language with Python/Ruby-flavored syntax (`.aura` files). Use when creating or editing `.aura` files, running the `aura` command, or fixing Aura errors (codes E101 to E305).
+description: Write, check, run and format programs in Aura, a small statically typed language with Python/Ruby-flavored syntax (`.aura` files). Use when creating or editing `.aura` files, running the `aura` command, or fixing Aura errors (codes E101 to E405).
 ---
 
 # Writing Aura
@@ -21,7 +21,7 @@ error has a stable code.
    at the first one, so check again after fixing it. Follow `help` when it is
    there.
 4. Run `aura run prog.aura`. Standard output carries only what the program
-   prints; runtime errors (`E3xx`) go to standard error.
+   prints; runtime errors (`E3xx`, `E403` to `E405`) go to standard error.
 5. Run `aura fmt prog.aura` before handing the file over. There are no style
    options.
 
@@ -44,6 +44,14 @@ let half = 10 // 4  # 2: `//` floors, and Int // Int is an Int
 fn clamp(x: Int, lo: Int, hi: Int) -> Int {
   if x < lo { return lo }
   if x > hi { hi } else { x }
+}
+
+# A contract: what the caller must give and what the function promises
+fn mid(lo: Int, hi: Int) -> Int
+  requires lo <= hi
+  ensures lo <= result and result <= hi
+{
+  lo + (hi - lo) // 2
 }
 
 fn greet(who: String) {
@@ -88,6 +96,20 @@ The rules that matter:
   name twice.
 - `print expr` is the only output.
 
+## Contracts
+
+- Every `requires` goes before the first `ensures`, one clause per line.
+  Several clauses must all hold. They are checked at runtime on every call.
+- A clause, like a loop `invariant`, is a `Bool` formula: values, names,
+  arithmetic, comparisons, `and`, `or`, `not`. No calls, `if` or blocks. For
+  "if a then b", write `not a or b`.
+- It sees only the parameters and, in an `ensures`, `result`. Its integers
+  never overflow.
+- `E403` is the caller's mistake: fix the call. `E404` is the function's: fix
+  the body.
+- Never weaken or delete a contract to make a program pass. If you think the
+  contract itself is wrong, say so and explain why.
+
 ## Mistakes to avoid
 
 | Don't write | Write | Code |
@@ -105,17 +127,20 @@ The rules that matter:
 | `half(3)` when `half` takes a `Float` | `half(3.0)` | E215 |
 | `fn` inside a block or another function | declare it at the top level | E109 |
 | `elif` | `else if` | E106 |
+| `requires is_ok(x)` | the condition itself: `requires x > 0` | E401 |
+| `requires 0 <= x <= 9` | `requires 0 <= x and x <= 9` | E204 |
 | `{` on the line after `if` or `while` | `{` on the same line | E105 |
 
 ## Not in Aura yet
 
 Lists and maps, `for`, string conversion or formatting, reading input,
-function values, `match`, modules, and the `requires` / `ensures`
-contracts are planned but don't exist. Don't invent them: if a task needs
+function values, `match`, modules, `assert` and proving contracts before
+running are planned but don't exist. Don't invent them: if a task needs
 one, say so.
 
 ## Error codes
 
-`E1xx` are syntax errors, `E2xx` type errors and `E3xx` runtime errors;
+`E1xx` are syntax errors, `E2xx` type errors, `E3xx` runtime errors and
+`E4xx` contract errors;
 `E300` is a bug in Aura itself. Each code, with an example and its fix:
 <https://github.com/SupernovaIa/aura/blob/main/docs/errors.md>.

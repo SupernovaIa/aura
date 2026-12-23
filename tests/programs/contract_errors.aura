@@ -1,0 +1,35 @@
+# Must not check: every mistake in a contract is reported at once
+fn double(x: Int) -> Int {
+  x * 2
+}
+
+fn calls(x: Int) -> Int
+  requires double(x) > 0
+{
+  x
+}
+
+fn not_a_bool(x: Int) -> Int
+  requires x
+  ensures result + 1
+{
+  x
+}
+
+fn names(result: Int) -> Int
+  ensures result > 0
+{
+  let local = result
+  local
+}
+
+fn scope(x: Int) -> Int
+  requires result > 0
+  ensures local > 0
+{
+  let local = x
+  local
+}
+
+var i = 0
+while i < 3 invariant double(i) < 10 { i = i + 1 }

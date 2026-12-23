@@ -34,6 +34,7 @@ source text
 | `src/ast.rs`          | The `Expr` node type, plus `Function`, `Param` and `Type`. Everything is an expression (D2), so there is no statement type. |
 | `src/parser.rs`       | Recursive-descent parser: tokens → AST. Encodes operator precedence. |
 | `src/checker.rs`      | Static type checker (D17): infers the type of every expression and collects all type errors before anything runs. |
+| `src/contract.rs`     | Contract clauses (D19): what they may contain, and how they are evaluated, with exact integers. |
 | `src/diagnostic.rs`   | Positions and spans, the error codes, and how errors print: for people (Rust style) or as JSON. |
 | `src/fmt.rs`          | `aura fmt`: prints the AST back out in the one layout, putting the comments back in place. |
 | `src/interpreter.rs`  | Walks the AST and evaluates it. Owns the variable environment and the `Value` type. |
@@ -90,6 +91,18 @@ fails halfway at runtime.
 
 The interpreter keeps its own runtime type checks: it is the reference
 implementation, and a mismatch between the two would show up in its tests.
+
+### Contracts
+
+`contract.rs` evaluates `requires`, `ensures` and `invariant` clauses apart
+from ordinary code, because they follow other rules: they can't run code, and
+their integers are mathematical. It holds them in an `i128` and reports
+`E405` when that overflows. The checker calls `contract::violations` before
+typing a clause, so the evaluator only meets formulas.
+
+A call evaluates every `requires` with the parameters as the only scope, runs
+the body, and evaluates every `ensures` in the same scope plus `result`. A
+`return` has been caught by then, so every way out is covered.
 
 ### The formatter
 

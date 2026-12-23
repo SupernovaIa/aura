@@ -8,6 +8,7 @@
 
 mod ast;
 mod checker;
+mod contract;
 mod diagnostic;
 mod fmt;
 mod interpreter;

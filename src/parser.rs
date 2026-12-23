@@ -149,8 +149,9 @@ impl Parser {
         }
     }
 
-    /// `fn name(a: T, b: T) -> T { body }`; `-> T` is optional (then `Nil`).
-    /// Newlines are allowed inside the parameter list and before the body.
+    /// `fn name(a: T, b: T) -> T`, its contract and `{ body }`; `-> T` is
+    /// optional (then `Nil`). Newlines are allowed inside the parameter list,
+    /// before each clause and before the body.
     fn function(&mut self, start: Pos) -> Parsed<Expr> {
         self.advance(); // 'fn'
         let (name, name_span) = self.ident("Expected a function name after `fn`")?;
@@ -193,8 +194,19 @@ impl Parser {
         } else {
             Type::Nil
         };
+        let signature = Span {
+            start,
+            end: self.prev_end,
+        };
 
         self.skip_newlines();
+        let requires = self.clauses(&Token::Requires)?;
+        let ensures = self.clauses(&Token::Ensures)?;
+        if self.check(&Token::Requires) {
+            return Err(self
+                .error(Code::E104, "Unexpected `requires` after an `ensures`")
+                .with_help("write every `requires` before the first `ensures`"));
+        }
         let was_in_function = self.in_function;
         self.in_function = true;
         let body = self.block();
@@ -205,9 +217,23 @@ impl Parser {
             name_span,
             params,
             return_type,
+            signature,
+            requires,
+            ensures,
             body: body?,
         };
         Ok(self.node(ExprKind::Function(Rc::new(function)), start))
+    }
+
+    /// The `requires` or `ensures` clauses of a contract, in a row.
+    fn clauses(&mut self, keyword: &Token) -> Parsed<Vec<Expr>> {
+        let mut clauses = Vec::new();
+        while self.check(keyword) {
+            self.advance();
+            clauses.push(self.expression()?);
+            self.skip_newlines();
+        }
+        Ok(clauses)
     }
 
     fn type_name(&mut self) -> Parsed<Type> {

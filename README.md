@@ -9,7 +9,8 @@ agents, with a Python/Ruby-flavored syntax, implemented in Rust.
 > See the [design](docs/design.md) for the goals and the decisions behind them.
 >
 > Today Aura is a type-checked tree-walking interpreter with tooling for
-> agents (milestone 5); the contracts, the compiler and the verifier are on
+> agents, and contracts are checked at runtime (milestone 6); the verifier
+> that proves them and the compiler are on
 > the [roadmap](docs/roadmap.md).
 
 ## Quick start
@@ -44,6 +45,16 @@ fn larger(a: Int, b: Int) -> Int {
 
 print larger(3, 7)  # 7
 
+# A contract, checked on every call
+fn mid(lo: Int, hi: Int) -> Int
+  requires lo <= hi
+  ensures lo <= result and result <= hi
+{
+  lo + (hi - lo) // 2
+}
+
+print mid(10, 20)  # 15
+
 # `if` is an expression
 let a = 3
 let b = 7
@@ -75,12 +86,13 @@ Full documentation lives in [`docs/`](docs/):
 
 ## Status
 
-Milestones 1 to 5 are complete: numbers, strings, booleans, `let` / `var`
+Milestones 1 to 6 are complete: numbers, strings, booleans, `let` / `var`
 bindings, `if` / `else` and `while` as expressions, loop invariants checked at
 runtime, typed functions with recursion, a static type checker that reports
 every type error before running, errors with stable codes and positions
 (also as JSON), `aura check`, `aura fmt`, an Agent Skill, a REPL and file
-execution. Next are contracts (`requires` / `ensures`) checked at runtime.
+execution, and contracts (`requires` / `ensures`) checked at runtime. Next is
+the verifier, which proves them before the program runs.
 See the [roadmap](docs/roadmap.md) for details. Run the tests with
 `cargo test`.
 

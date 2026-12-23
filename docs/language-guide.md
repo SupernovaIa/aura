@@ -46,8 +46,8 @@ let y = not 3    # error: The operand of `not` must be a Bool, found an Int
 ```
 
 This also covers code that never runs, like the branch of an `if false`.
-Errors that depend on values (dividing by zero, `Int` overflow, a broken loop
-invariant) still happen while running.
+Errors that depend on values (dividing by zero, `Int` overflow, a broken
+contract or loop invariant) still happen while running.
 
 ## Comments
 
@@ -280,7 +280,41 @@ fn add3(a: Int, b: Int, c: Int) -> Int {
 }
 ```
 
+## Contracts
+
+A function can say what it **requires** from its caller and what it
+**ensures** about its result. Clauses go between the signature and the body,
+and in an `ensures`, `result` is the returned value.
+
+```aura
+fn mid(lo: Int, hi: Int) -> Int
+  requires 0 <= lo and lo <= hi
+  ensures lo <= result and result <= hi
+{
+  lo + (hi - lo) // 2
+}
+
+print mid(10, 20)  # 15
+```
+
+Contracts are checked at runtime for now: `requires` on every call, before
+the body runs, and `ensures` on every way out. A broken one stops the program
+and shows the values:
+
+```
+error[E403]: This call breaks `requires 0 <= lo and lo <= hi` of 'mid' (lo = 9, hi = 3)
+```
+
+- Several clauses of each kind are fine, and all must hold. Every `requires`
+  goes before the first `ensures`.
+- A clause is a `Bool` made of values, names, arithmetic, comparisons, `and`,
+  `or` and `not`. It can't call functions or contain `if`, `while` or blocks.
+  Loop invariants follow the same rule.
+- It sees only the parameters and, in an `ensures`, `result`.
+- Integers in a contract are exact: `a + b <= max` never overflows.
+- A function that never returns never breaks its `ensures`.
+
 ## What's not here yet
 
-Contracts (`requires` / `ensures`), collections and `for` loops are on the
+Proving contracts before running, collections and `for` loops are on the
 [roadmap](roadmap.md) but not implemented yet.

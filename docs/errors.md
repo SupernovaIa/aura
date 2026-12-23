@@ -2,8 +2,8 @@
 
 Every error Aura reports has a stable code (D18): a code never changes
 meaning and is never reused. `E1xx` are syntax errors, `E2xx` type errors
-(found before anything runs), `E3xx` runtime errors. `E4xx` is kept for
-contracts.
+(found before anything runs), `E3xx` runtime errors and `E4xx` contract
+errors.
 
 Each entry has an example that produces the error and how to fix it. A test
 runs every example and checks that it gives its code, so this page can't
@@ -357,3 +357,81 @@ print nan < 1.0
 ```
 
 Avoid operations that give NaN, such as subtracting infinity from itself.
+
+## E401 — Not allowed in a contract
+
+A `requires`, an `ensures` or an `invariant` is a formula: values, names,
+arithmetic, comparisons, `and`, `or`, `not` and parentheses. It can't call
+functions or contain blocks, `if` or `while` (D19).
+
+```aura
+fn double(x: Int) -> Int { x * 2 }
+fn f(x: Int) -> Int
+  requires double(x) < 10
+{
+  x
+}
+```
+
+Write the condition itself: `requires x * 2 < 10`.
+
+## E402 — Parameter called `result`
+
+In an `ensures`, `result` is what the function returns, so a function with
+one can't have a parameter with that name.
+
+```aura
+fn next(result: Int) -> Int
+  ensures result > 0
+{
+  1
+}
+```
+
+Rename the parameter.
+
+## E403 — Broken `requires`
+
+A call doesn't meet what the function requires. The error points at the call
+and shows the values; the function's body didn't run.
+
+```aura
+fn divide(a: Int, b: Int) -> Int
+  requires b != 0
+{
+  a // b
+}
+print divide(1, 0)
+```
+
+Fix the caller: check the value before calling, or add the same `requires` to
+the function that makes the call.
+
+## E404 — Broken `ensures`
+
+A function returned something its contract rules out.
+
+```aura
+fn larger(a: Int, b: Int) -> Int
+  ensures result >= a and result >= b
+{
+  a
+}
+print larger(1, 2)
+```
+
+Fix the body. Change the contract only if it promises the wrong thing.
+
+## E405 — Number too large to check a contract
+
+Integers in a contract are exact (D19). At runtime they are computed with 128
+bits, and this one doesn't fit. No sum or product of two `Int`s gets there.
+
+```aura
+fn cube(x: Int)
+  requires x * x * x > 0
+{}
+cube(9223372036854775807)
+```
+
+Bound the values in an earlier clause: `requires x < 1000000`.

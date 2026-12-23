@@ -1,0 +1,12 @@
+# Must fail: an early `return` forgets the upper bound, and `ensures` sees it
+fn clamp(x: Int, lo: Int, hi: Int) -> Int
+  requires lo <= hi
+  ensures lo <= result
+  ensures result <= hi
+{
+  if x > lo { return x }
+  lo
+}
+
+print clamp(-5, 0, 10)
+print clamp(42, 0, 10)

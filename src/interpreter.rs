@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use crate::ast::{BinaryOp, Expr, ExprKind, Function, LogicalOp, Type, UnaryOp};
 use crate::checker::Global;
+use crate::contract;
 use crate::diagnostic::{Code, Diagnostic, Span};
 
 /// How deep calls may nest before it is reported as an error instead of
@@ -117,7 +118,7 @@ impl From<Diagnostic> for Signal {
 type Eval = Result<Value, Signal>;
 
 /// What an operator helper reports, before it knows where it is.
-type Op = Result<Value, (Code, String)>;
+pub type Op = Result<Value, (Code, String)>;
 
 /// A type error at runtime. The checker should have caught it first (D17),
 /// so reaching one is a bug in Aura.
@@ -364,20 +365,15 @@ impl Interpreter {
                 loop {
                     // The invariant must hold every time the loop reaches its
                     // condition: before the first iteration and after each one.
-                    if let Some(invariant) = invariant {
-                        let holds = Self::expect_bool(
-                            &self.evaluate(invariant)?,
+                    if let Some(invariant) = invariant
+                        && !self.holds(invariant)?
+                    {
+                        return Err(Diagnostic::new(
+                            Code::E303,
                             invariant.span,
-                            "A loop invariant",
-                        )?;
-                        if !holds {
-                            return Err(Diagnostic::new(
-                                Code::E303,
-                                invariant.span,
-                                "Loop invariant violated",
-                            )
-                            .into());
-                        }
+                            "Loop invariant violated",
+                        )
+                        .into());
                     }
                     let keep_going = Self::expect_bool(
                         &self.evaluate(condition)?,
@@ -467,24 +463,95 @@ impl Interpreter {
         // the caller's scopes are set aside while its body runs.
         let caller_scopes = std::mem::replace(&mut self.scopes, vec![frame]);
         self.depth += 1;
-        let result = self.evaluate(&function.body);
+        let result = self.enter(&function, span);
         self.depth -= 1;
         self.scopes = caller_scopes;
+        result
+    }
 
-        let value = match result {
+    /// Run a function whose parameters are the only scope: what it requires,
+    /// its body, and what it ensures on whichever way out it took (D19).
+    fn enter(&mut self, function: &Function, call: Span) -> Eval {
+        for clause in &function.requires {
+            if !self.holds(clause)? {
+                // The caller broke it, so the error points at the call.
+                return Err(Diagnostic::new(
+                    Code::E403,
+                    call,
+                    format!(
+                        "This call breaks `requires {}` of '{}'{}",
+                        contract::text(clause),
+                        function.name,
+                        self.values_in(clause)
+                    ),
+                )
+                .with_help("check it before calling, or require it in the caller too")
+                .into());
+            }
+        }
+
+        let value = match self.evaluate(&function.body) {
             Ok(value) | Err(Signal::Return(value)) => value,
             Err(error) => return Err(error),
         };
         if !value.has_type(function.return_type) {
             let message = format!(
                 "'{}' must return {}, but returned {}",
-                name,
+                function.name,
                 function.return_type.name(),
                 value.type_name()
             );
-            return Err(internal(span, message));
+            return Err(internal(call, message));
+        }
+
+        if !function.ensures.is_empty() {
+            let binding = Binding {
+                value: value.clone(),
+                mutable: false,
+            };
+            self.scopes
+                .push(HashMap::from([("result".to_string(), binding)]));
+            for clause in &function.ensures {
+                if !self.holds(clause)? {
+                    return Err(Diagnostic::new(
+                        Code::E404,
+                        clause.span,
+                        format!(
+                            "'{}' breaks its `ensures {}`{}",
+                            function.name,
+                            contract::text(clause),
+                            self.values_in(clause)
+                        ),
+                    )
+                    .with_help("fix the body: it doesn't do what the contract promises")
+                    .into());
+                }
+            }
         }
         Ok(value)
+    }
+
+    /// Whether a contract clause or an invariant holds in the current scope.
+    fn holds(&self, clause: &Expr) -> Result<bool, Diagnostic> {
+        contract::holds(clause, &|name| {
+            self.lookup(name).map(|binding| binding.value.clone())
+        })
+    }
+
+    /// The values a clause failed with: ` (lo = 5, hi = 3)`.
+    fn values_in(&self, clause: &Expr) -> String {
+        let values: Vec<String> = contract::names(clause)
+            .into_iter()
+            .filter_map(|name| {
+                let binding = self.lookup(name)?;
+                Some(format!("{} = {}", name, contract::literal(&binding.value)))
+            })
+            .collect();
+        if values.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", values.join(", "))
+        }
     }
 
     /// The value of a block is its last item; an empty block is `nil`.
@@ -519,7 +586,7 @@ impl Interpreter {
         }
     }
 
-    fn binary(left: &Value, op: BinaryOp, right: &Value) -> Op {
+    pub fn binary(left: &Value, op: BinaryOp, right: &Value) -> Op {
         use BinaryOp::*;
         match op {
             Add => Self::add(left, right),
