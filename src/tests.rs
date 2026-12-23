@@ -921,3 +921,58 @@ fn assert_is_checked_at_runtime_too() {
     assert_eq!(located("assert 1").0, Code::E205);
     assert_eq!(formatted("if c { assert   x>0 }"), "if c { assert x > 0 }\n");
 }
+
+// --- Several invariants (D21) ---
+
+#[test]
+fn a_loop_can_have_several_invariants() {
+    let source = "var i = 0\nwhile i < 3\n\n  invariant 0 <= i\n  invariant i < 2\n{\n  i = i + 1\n}";
+    assert_eq!(located(source), (Code::E303, 5, 13));
+    assert_eq!(output(&format!("{}\nprint i", source.replace("i < 2", "i < 4"))), "3\n");
+    // Every wrong clause is reported.
+    let wrong = diagnostics("while true\n  invariant 1\n  invariant nope\n{}");
+    assert_eq!(wrong.iter().map(|d| d.code).collect::<Vec<_>>(), [Code::E205, Code::E201]);
+}
+
+#[test]
+fn a_loop_without_invariants_keeps_its_brace_on_the_line() {
+    assert_eq!(located("var i = 0\nwhile i < 3\n{ i = i + 1 }"), (Code::E105, 2, 12));
+}
+
+#[test]
+fn the_repl_waits_for_a_loops_clauses_and_body() {
+    assert!(crate::needs_more("while i < 3\n"));
+    assert!(crate::needs_more("while i < 3\n  invariant i < 4\n"));
+    assert!(!crate::needs_more("while i < 3\nprint 1\n"));
+}
+
+#[test]
+fn fmt_invariants() {
+    let one = "while i < 3\n  invariant i <= 3\n{\n  i = i + 1\n}\n";
+    assert_eq!(formatted("while i<3 invariant i<=3 { i=i+1 }"), one);
+    let source = "\
+if c {
+while i < 3 # condition
+# about the first
+invariant 0 <= i # first
+  invariant i <= 3
+# before the body
+{ # opening
+i = i + 1
+} # closing
+}
+";
+    let expected = "\
+if c {
+  while i < 3  # condition
+    # about the first
+    invariant 0 <= i  # first
+    invariant i <= 3
+    # before the body
+  {  # opening
+    i = i + 1
+  }  # closing
+}
+";
+    assert_eq!(formatted(source), expected);
+}

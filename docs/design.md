@@ -711,6 +711,28 @@ It only pays off by dropping their runtime checks, which is the VM's job
 - **Steps, not seconds:** a program that proves on one machine and fails on
   another would be useless to an agent.
 
+### D21 — Several invariants per loop *(2026-12-23, extends D15)*
+
+A loop can have several `invariant` clauses. All of them must hold, and
+`aura fmt` lays them out like a function's contract: one per line, one level
+in, with the body's `{` on the line after the last one. A loop with a single
+invariant follows the same layout. Without any, `{` stays on the `while` line.
+
+```
+while i < n
+  invariant 0 <= i and i <= n
+  invariant total == i * (i + 1) // 2
+{
+  i = i + 1
+  total = total + i
+}
+```
+
+*Why:* the verifier only knows what the invariant says about what a loop
+changes (D20), so real loops need several facts. One per line is easier to
+read, and an error points at the one that failed. One layout for every clause
+means one rule to remember (D13).
+
 ## Values (current)
 
 | Type    | Notes                                   |

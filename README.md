@@ -62,11 +62,14 @@ let a = 3
 let b = 7
 print if a > b { a } else { b }  # 7
 
-# `while`, with an invariant checked on every turn
+# `while`, with invariants: what is true on every turn
 let n = 5
 var i = 0
 var total = 0
-while i < n invariant 0 <= i and i <= n {
+while i < n
+  invariant 0 <= i and i <= n
+  invariant total == i * (i + 1) // 2
+{
   i = i + 1
   total = total + i
 }
@@ -90,7 +93,8 @@ Full documentation lives in [`docs/`](docs/):
 ## Status
 
 Milestones 1 to 7 are complete: numbers, strings, booleans, `let` / `var`
-bindings, `if` / `else` and `while` as expressions, loop invariants, typed functions with recursion, a static type checker that reports
+bindings, `if` / `else` and `while` as expressions, loop invariants, typed
+functions with recursion, a static type checker that reports
 every type error before running, errors with stable codes and positions
 (also as JSON), `aura check`, `aura fmt`, an Agent Skill, a REPL and file
 execution, and contracts (`requires` / `ensures` / `assert`) proven before the

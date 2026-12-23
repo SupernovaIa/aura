@@ -63,9 +63,14 @@ fn greet(who: String) {
 # `if` is an expression: both branches must have the same type
 let larger = if count > 5 { count } else { 5 }
 
-# One loop, `while`, with an optional invariant, `break` and `continue`
+# One loop, `while`, with optional invariants, `break` and `continue`
 var i = 0
-while i < 3 invariant 0 <= i and i <= 3 { i = i + 1 }
+while i < 3
+  invariant 0 <= i
+  invariant i <= 3
+{
+  i = i + 1
+}
 
 greet(name)
 print clamp(42, 0, 10)
@@ -110,8 +115,8 @@ The rules that matter:
   never overflow.
 - A call is seen only through the callee's contract. If a caller needs a fact
   about the result, the callee has to `ensures` it.
-- A loop is seen only through its `invariant`. It must hold before the first
-  turn and after each one, and together with the exit condition it must imply
+- A loop is seen only through its `invariant` clauses, one per line. They must
+  hold before the first turn and after each one, and together with the exit condition it must imply
   what comes next. Say everything you need about each variable the loop
   assigns: its bounds (`0 <= i and i <= n`) and its meaning
   (`total == i * (i + 1) // 2`).

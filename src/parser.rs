@@ -230,7 +230,7 @@ impl Parser {
         Ok(self.node(ExprKind::Function(Rc::new(function)), start))
     }
 
-    /// The `requires` or `ensures` clauses of a contract, in a row.
+    /// The `requires`, `ensures` or `invariant` clauses, in a row.
     fn clauses(&mut self, keyword: &Token) -> Parsed<Vec<Expr>> {
         let mut clauses = Vec::new();
         while self.check(keyword) {
@@ -465,17 +465,21 @@ impl Parser {
         Ok(self.node(kind, start))
     }
 
-    /// `while cond (invariant expr)? { ... }`
+    /// `while cond (invariant expr)* { ... }`, with newlines allowed before
+    /// each clause and, after a clause, before the body.
     fn while_expr(&mut self) -> Parsed<Expr> {
         let start = self.start();
         self.advance(); // 'while'
         let condition = self.expression()?;
-        let invariant = if self.check(&Token::Invariant) {
-            self.advance();
-            Some(Box::new(self.expression()?))
-        } else {
-            None
-        };
+        let (before_newlines, end_before) = (self.pos, self.prev_end);
+        self.skip_newlines();
+        // At the end of the input a clause or the body may still come: the
+        // REPL has to ask for more lines.
+        if !self.check(&Token::Invariant) && !self.is_at_end() {
+            self.pos = before_newlines;
+            self.prev_end = end_before;
+        }
+        let invariants = self.clauses(&Token::Invariant)?;
 
         self.loop_depth += 1;
         let body = self.block();
@@ -483,7 +487,7 @@ impl Parser {
 
         let kind = ExprKind::While {
             condition: Box::new(condition),
-            invariant,
+            invariants,
             body: Box::new(body?),
         };
         Ok(self.node(kind, start))

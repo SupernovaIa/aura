@@ -11,7 +11,9 @@ fn is_prime(n: Int) -> Bool {
 
 var n = 0
 var count = 0
-while n < 30 invariant count <= n {
+while n < 30
+  invariant count <= n
+{
   if is_prime(n) {
     print n
     count = count + 1

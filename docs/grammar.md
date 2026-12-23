@@ -86,7 +86,8 @@ call        = IDENT "(" NEWLINE* ( expression ( NEWLINE* "," NEWLINE* expression
 
 block       = "{" NEWLINE* items NEWLINE* "}" ;
 if          = "if" expression block ( NEWLINE* "else" ( if | block ) )? ;
-while       = "while" expression ( "invariant" expression )? block ;
+while       = "while" expression ( NEWLINE* invariants )? block ;
+invariants  = ( "invariant" expression NEWLINE* )+ ;
 ```
 
 Binary operators are left-associative; unary operators are right-associative.

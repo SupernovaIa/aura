@@ -113,6 +113,7 @@ Stage 2 of D12, designed in D19 and D20.
 - [x] Modular verification: calls use the callee's contract
 - [x] `assert` as a hint for the solver
 - [x] Loops with invariants, `break` and `continue`
+- [x] Several `invariant` clauses per loop (D21)
 - [x] Counterexamples in diagnostics, and a different error when the solver
       gives up
 - [x] `aura check` and `aura run` verify
@@ -160,5 +161,4 @@ Things worth considering later, no commitment:
 - Pattern matching
 - A module / import system
 - Recursion with termination proofs
-- Several `invariant` clauses in a loop, one per line, as in a contract
 - Quantifiers over collections in contracts (`forall`)

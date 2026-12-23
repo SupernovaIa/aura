@@ -384,7 +384,7 @@ struct State {
 }
 
 struct Loop<'a> {
-    invariant: Option<&'a Expr>,
+    invariants: &'a [Expr],
     /// How many scopes were open when the loop started.
     depth: usize,
     /// The state at each `break`.
@@ -772,9 +772,9 @@ impl<'a> Verifier<'a> {
             }
             ExprKind::While {
                 condition,
-                invariant,
+                invariants,
                 body,
-            } => self.repeat(condition, invariant.as_deref(), body),
+            } => self.repeat(condition, invariants, body),
             ExprKind::Break => {
                 if let Some(current) = self.loops.last_mut() {
                     let mut state = self.state.clone();
@@ -857,10 +857,10 @@ impl<'a> Verifier<'a> {
     fn repeat(
         &mut self,
         condition: &'a Expr,
-        invariant: Option<&'a Expr>,
+        invariants: &'a [Expr],
         body: &'a Expr,
     ) -> Eval {
-        if let Some(invariant) = invariant {
+        for invariant in invariants {
             let names = self.visible();
             self.claim(
                 invariant,
@@ -886,7 +886,7 @@ impl<'a> Verifier<'a> {
                 self.state.loose = true;
             }
         }
-        if let Some(invariant) = invariant {
+        for invariant in invariants {
             let holds = self.clause(invariant, None);
             self.assume(holds);
         }
@@ -899,7 +899,7 @@ impl<'a> Verifier<'a> {
 
         self.assume(condition.smt.clone());
         self.loops.push(Loop {
-            invariant,
+            invariants,
             depth: self.state.scopes.len(),
             breaks: Vec::new(),
         });
@@ -917,20 +917,21 @@ impl<'a> Verifier<'a> {
         Some(Term::nil())
     }
 
-    /// The invariant must hold again before the next turn.
+    /// Every invariant must hold again before the next turn.
     fn end_of_turn(&mut self) {
         let Some(current) = self.loops.last() else { return };
-        let Some(invariant) = current.invariant else { return };
-        let depth = current.depth;
-        let names = self.state.scopes[..depth].iter().flatten().cloned().collect();
-        self.claim(
-            invariant,
-            names,
-            Code::E406,
-            invariant.span,
-            "This invariant can be false after a turn of the loop".to_string(),
-            "fix the loop's body, or the invariant".to_string(),
-        );
+        let (invariants, depth) = (current.invariants, current.depth);
+        let names: Vec<_> = self.state.scopes[..depth].iter().flatten().cloned().collect();
+        for invariant in invariants {
+            self.claim(
+                invariant,
+                names.clone(),
+                Code::E406,
+                invariant.span,
+                "This invariant can be false after a turn of the loop".to_string(),
+                "fix the loop's body, or the invariant".to_string(),
+            );
+        }
     }
 }
 

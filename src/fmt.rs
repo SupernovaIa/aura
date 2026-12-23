@@ -11,8 +11,8 @@
 //! - A block with a single simple item (no block, `if` or `while` inside)
 //!   stays on one line if it fits: `if x < lo { return lo }`. Function bodies
 //!   and blocks with several items always take several lines.
-//! - Each clause of a contract goes on its own line, one level in, and the
-//!   body's `{` on the line after the last one.
+//! - Each clause of a contract or a loop (`invariant`) goes on its own line,
+//!   one level in, and the body's `{` on the line after the last one.
 //! - A signature or a call stays on one line if it fits in 100 characters;
 //!   otherwise one element per line with a trailing comma. A list with a
 //!   comment inside is always split.
@@ -457,17 +457,13 @@ impl Formatter {
             }
             ExprKind::While {
                 condition,
-                invariant,
+                invariants,
                 body,
             } => {
-                if self.comment_in(expr.span) {
+                if !invariants.is_empty() || self.comment_in(expr.span) {
                     return None;
                 }
-                let invariant = match invariant {
-                    Some(invariant) => format!(" invariant {}", self.flat(invariant)?),
-                    None => String::new(),
-                };
-                format!("while {}{} {}", self.flat(condition)?, invariant, self.flat(body)?)
+                format!("while {} {}", self.flat(condition)?, self.flat(body)?)
             }
         };
         Some(text)
@@ -498,16 +494,13 @@ impl Formatter {
             }
             ExprKind::While {
                 condition,
-                invariant,
+                invariants,
                 body,
             } => {
-                let mut text = format!("while {}", self.expr(condition, level, col + 6));
-                if let Some(invariant) = invariant {
-                    let col = advance(col, &text) + " invariant ".len();
-                    text.push_str(&format!(" invariant {}", self.expr(invariant, level, col)));
-                }
-                text.push_str(&format!(" {}", self.block(body, level)));
-                text
+                let text = format!("while {}", self.expr(condition, level, col + 6));
+                let clauses: Vec<(&str, &Expr)> =
+                    invariants.iter().map(|clause| ("invariant", clause)).collect();
+                self.with_clauses(text, condition.span.end.line, &clauses, body, level)
             }
             ExprKind::Call { name, args } => {
                 let elements: Vec<(&Expr, Span)> = args.iter().map(|arg| (arg, arg.span)).collect();
@@ -605,28 +598,41 @@ impl Formatter {
             format!("fn {}({}{}", function.name, list, return_type)
         };
         // Function bodies always take several lines, unless empty.
-        if clauses.is_empty() {
-            return format!("{} {}", signature, self.block(&function.body, 0));
-        }
+        self.with_clauses(signature, close.line, &clauses, &function.body, 0)
+    }
 
+    /// A header that ends on source line `last_line`, its clauses, one per
+    /// line, and its body. Without clauses, `{` stays on the header's line.
+    fn with_clauses(
+        &mut self,
+        header: String,
+        mut last_line: usize,
+        clauses: &[(&str, &Expr)],
+        block: &Expr,
+        level: usize,
+    ) -> String {
+        if clauses.is_empty() {
+            return format!("{} {}", header, self.block(block, level));
+        }
+        let body = block.span.start;
         // A comment at the end of a line belongs to the last thing on it.
-        let mut text = signature;
-        let mut last_line = close.line;
+        let mut text = header;
         for (keyword, clause) in clauses {
             if clause.span.start.line > last_line {
                 text.push_str(&self.trailing(last_line));
             }
-            text.push_str(&format!("\n{}", self.comments_before(clause.span.start, 1)));
-            let col = INDENT.len() + keyword.len() + 1;
-            let written = self.expr(clause, 1, col);
-            text.push_str(&format!("{}{} {}", INDENT, keyword, written));
+            text.push_str(&format!("\n{}", self.comments_before(clause.span.start, level + 1)));
+            let col = (level + 1) * INDENT.len() + keyword.len() + 1;
+            let written = self.expr(clause, level + 1, col);
+            text.push_str(&format!("{}{} {}", indent(level + 1), keyword, written));
             last_line = clause.span.end.line;
         }
         if body.line > last_line {
             text.push_str(&self.trailing(last_line));
         }
-        text.push_str(&format!("\n{}", self.comments_before(body, 1)));
-        text.push_str(&self.block(&function.body, 0));
+        text.push_str(&format!("\n{}", self.comments_before(body, level + 1)));
+        text.push_str(&indent(level));
+        text.push_str(&self.block(block, level));
         text
     }
 }

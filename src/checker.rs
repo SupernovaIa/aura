@@ -443,12 +443,12 @@ impl Checker {
             }
             ExprKind::While {
                 condition,
-                invariant,
+                invariants,
                 body,
             } => {
                 let condition_ty = self.expr(condition, true);
                 self.expect_bool(condition_ty, condition.span, "A `while` condition");
-                if let Some(invariant) = invariant {
+                for invariant in invariants {
                     self.clause(invariant, "A loop invariant");
                 }
                 self.expr(body, false);

@@ -80,10 +80,11 @@ pub enum ExprKind {
         then_branch: Box<Expr>,
         else_branch: Option<Box<Expr>>,
     },
-    /// `while cond invariant inv { ... }`. Evaluates to `nil`.
+    /// `while cond`, its `invariant` clauses and `{ ... }`. Evaluates to
+    /// `nil`.
     While {
         condition: Box<Expr>,
-        invariant: Option<Box<Expr>>,
+        invariants: Vec<Expr>,
         body: Box<Expr>,
     },
     Break,

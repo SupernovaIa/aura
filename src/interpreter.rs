@@ -370,21 +370,21 @@ impl Interpreter {
             }
             ExprKind::While {
                 condition,
-                invariant,
+                invariants,
                 body,
             } => {
                 loop {
-                    // The invariant must hold every time the loop reaches its
+                    // The invariants must hold every time the loop reaches its
                     // condition: before the first iteration and after each one.
-                    if let Some(invariant) = invariant
-                        && !self.holds(invariant)?
-                    {
-                        return Err(Diagnostic::new(
-                            Code::E303,
-                            invariant.span,
-                            "Loop invariant violated",
-                        )
-                        .into());
+                    for invariant in invariants {
+                        if !self.holds(invariant)? {
+                            return Err(Diagnostic::new(
+                                Code::E303,
+                                invariant.span,
+                                "Loop invariant violated",
+                            )
+                            .into());
+                        }
                     }
                     let keep_going = Self::expect_bool(
                         &self.evaluate(condition)?,

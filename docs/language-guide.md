@@ -225,13 +225,19 @@ while true {
 ```
 
 A loop can state an **invariant**: something true every time the loop
-reaches its condition. It goes between the condition and the block, and is
+reaches its condition. It goes between the condition and the block, one line
+for each, and is
 proven before running, like the contracts below.
 
 ```aura
 let n = 3
 var k = 0
-while k < n invariant 0 <= k and k <= n { k = k + 1 }
+while k < n
+  invariant 0 <= k
+  invariant k <= n
+{
+  k = k + 1
+}
 ```
 
 ## Functions
@@ -330,7 +336,10 @@ fn sum_to(n: Int) -> Int
 {
   var i = 0
   var total = 0
-  while i < n invariant i <= n and total == i * (i + 1) // 2 {
+  while i < n
+    invariant i <= n
+    invariant total == i * (i + 1) // 2
+  {
     i = i + 1
     total = total + i
   }

@@ -120,7 +120,10 @@ fn sum(n: Int) -> Int
 {
   var i = 0
   var total = 0
-  while i < n invariant i <= n and total == i * (i + 1) // 2 {
+  while i < n
+    invariant i <= n
+    invariant total == i * (i + 1) // 2
+  {
     i = i + 1
     total = total + i
   }
@@ -128,10 +131,11 @@ fn sum(n: Int) -> Int
 }
 ",
         &[
-            ("i <= n and ", "", Code::E404, 3),
-            ("i = 0", "i = 1", Code::E406, 7),
-            ("i < n", "i <= n", Code::E406, 7),
-            ("total + i", "total + n", Code::E406, 7),
+            ("invariant i <= n", "invariant true", Code::E404, 3),
+            // Each error points at the clause that fails.
+            ("total = 0", "total = 1", Code::E406, 9),
+            ("i < n", "i <= n", Code::E406, 8),
+            ("total + i", "total + n", Code::E406, 9),
             ("total\n}", "total + 1\n}", Code::E404, 3),
         ],
     );
@@ -334,10 +338,11 @@ impl Random {
                     let mut inner = names.to_vec();
                     inner.insert(0, &i);
                     let end = self.below(4);
-                    let invariant = match self.below(3) {
+                    let invariant = match self.below(4) {
                         0 => String::new(),
                         1 => format!(" invariant 0 <= {} and {} <= {}", i, i, end),
-                        _ => format!(" invariant {}", self.clause(&inner)),
+                        2 => format!(" invariant {}", self.clause(&inner)),
+                        _ => format!("\ninvariant {}\ninvariant {}\n", self.clause(&inner), self.clause(&inner)),
                     };
                     let (condition, stop) = match self.below(3) {
                         0 => ("true".to_string(), format!("if {} >= {} {{ break }}\n", i, end)),
