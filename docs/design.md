@@ -698,9 +698,9 @@ becomes, only that equal ones give equal results.
 rejected. Another test writes random programs and compares each verdict with
 running them on every input.
 
-**Left for the VM:** proving that overflow and division by zero can't happen.
-It only pays off by dropping their runtime checks, which is the VM's job
-(milestone 8).
+**Left for later:** proving that overflow and division by zero can't happen.
+It only pays off by dropping their runtime checks, which is up to the backend
+(see D22).
 
 *Why:*
 
@@ -732,6 +732,61 @@ while i < n
 changes (D20), so real loops need several facts. One per line is easier to
 read, and an error points at the one that failed. One layout for every clause
 means one rule to remember (D13).
+
+### D22 — Bytecode and VM *(2026-12-23)*
+
+How stage 1 of D10 works. `aura run` checks and verifies a program, compiles
+it to bytecode and runs it in a virtual machine. The REPL keeps using the
+tree-walker.
+
+**Registers, not a stack.** Each instruction names where its operands are and
+where the result goes (`Add d, a, b`), so there are fewer of them and less
+copying than in a stack machine. Each call has its own registers, and a call
+starts the new ones where the arguments already are.
+
+**Types decide the instruction.** The compiler knows every type (D11), so
+there is an `Add` for `Int` and another for `Float`, and values carry no tag:
+a number is 64 bits and nothing else. Strings live in a second set of
+registers and are freed when nothing uses them. `nil` takes no space.
+
+**Contracts leave no code.** `requires`, `ensures`, `invariant` and `assert`
+are proven before running (D20), so the VM never evaluates them.
+
+**What it still checks:** overflow, division by zero, ordering a NaN and
+10,000 nested calls. Its errors have the same code, message and position as
+the tree-walker's.
+
+**Those checks stay, even when they could be proven unnecessary.** D12 planned
+to drop them. We measured the most that could give, removing *all* of them:
+up to a quarter less time in a loop of pure `Int` arithmetic, and nothing in
+the other four benchmarks. In a VM, reading each instruction costs more than
+checking it, and starting Z3 to prove it costs more than it saves. It goes to
+native code (milestone 10), where a check is a large part of an addition.
+
+**Speed.** On an Apple Silicon Mac, against the tree-walker:
+
+| Benchmark | Tree-walker | VM | Faster |
+|-----------|------------:|---:|-------:|
+| calls     | 487 ms | 25 ms | 19x |
+| loops     | 410 ms | 18 ms | 23x |
+| primes    | 296 ms | 25 ms | 12x |
+| floats    | 485 ms | 28 ms | 17x |
+| strings   |  76 ms | 14 ms |  5x |
+
+The programs are in `benchmarks/`.
+
+**Tests.** Every program in the tests runs in both, and so do random programs
+that mix every type with blocks, assignments and jumps in the middle of
+expressions. Output and errors must be identical.
+
+*Why:*
+
+- **The tree-walker in the REPL:** it already keeps variables from one line to
+  the next, and nobody types a program where speed matters.
+- **No `unsafe` code:** Rust checks every register access. It costs some
+  speed, but a compiler bug can't corrupt memory.
+- **Strings apart:** it needs no garbage collector and doesn't decide the
+  memory model of collections, which is still open (Q10).
 
 ## Values (current)
 
@@ -778,5 +833,5 @@ means one rule to remember (D13).
 Design decisions gate implementation. Milestones 2 (control flow, D15),
 3 (functions, D16), 4 (the type checker, D17), 5 (the agent toolkit, D18),
 6 (contracts at runtime, D19) and 7 (the verifier, D20) are done. Milestone 8
-is the bytecode VM.
+(the bytecode VM, D22) is done too. Milestone 9 brings collections.
 See [roadmap.md](roadmap.md).
