@@ -220,7 +220,8 @@ Rules:
   its body. Changing a body only re-verifies that function.
 - **Implicit obligations.** Overflow (D9) and, later, index bounds are proof
   obligations even without a written contract. When proven, the runtime check
-  is dropped. When not proven, the runtime check stays.
+  is dropped. When not proven, the runtime check stays. *(Changed by D28:
+  proving them is optional, and the checks always stay.)*
 - **No hand-written proofs.** The solver does the proving. When it can't, the
   author adds a hint, such as an `assert` inside the body, never a proof.
 - **First subset:** `Int` and `Bool` arithmetic, `if`, calls and loops with
@@ -230,8 +231,8 @@ Rules:
 processor, dependent types. Aura trusts its compiler and its solver.
 
 *Why:* this is the core idea of Rattle (a program that doesn't run unless it
-does what it promises) at a size one person can build. Proven contracts also
-make programs faster, since a proven check is never executed.
+does what it promises) at a size one person can build. A proven contract also
+costs nothing at runtime, since it isn't checked there.
 
 ### D13 — Minimalism: fewer ideas, not fewer characters *(2026-12-20)*
 
@@ -699,9 +700,7 @@ becomes, only that equal ones give equal results.
 rejected. Another test writes random programs and compares each verdict with
 running them on every input.
 
-**Left for later:** proving that overflow and division by zero can't happen.
-It only pays off by dropping their runtime checks, which is up to the backend
-(see D22).
+**Left for later:** proving that overflow and division by zero can't happen (D28).
 
 *Why:*
 
@@ -990,8 +989,8 @@ ours take to run.
 corrupt memory; then it could. The random programs, compared with the VM, are
 the defence.
 
-Dropping the checks that are proven (D12) would save 13% to 33% more. It comes
-after, as a second step.
+Dropping the checks that are proven (D12) looked worth 13% to 33% more in these
+measurements. With the real generator it is much less, and it was discarded (D28).
 
 **The library comes first.** A program that can't read its data or turn a number into
 text is limited by that, not by its speed, and every operation added after
@@ -1107,7 +1106,61 @@ kind, which finds the mistakes of the cases with none left. After each run, ever
 of the program must have one owner: with more, memory is never freed, and with
 fewer, it is freed while in use. 19 mistakes made on purpose are all caught.
 
-*Left for later:* x86-64 Linux, and dropping the checks that are proven (D12).
+*Left for later:* x86-64 Linux.
+
+### D28 — Where a program can stop *(2026-12-23, changes D12)*
+
+`aura check --stops` also reports every place where the program can stop with a runtime
+error, with values that make it happen. If it reports nothing, it is proven that none
+of those errors can happen, whatever the input.
+
+```
+error[E302]: `total / len(xs)` can divide by zero (len(xs) = 0, xs = [])
+```
+
+**What it covers:** integer overflow (`E301`), division by zero (`E302`), ordering a NaN
+(`E305`), an index out of range (`E306`), a missing key (`E307`) and a conversion that
+doesn't work (`E308`). It uses the code the error has at runtime. `E408` means the
+solver could neither prove it nor find a case. As with contracts (D20), values that come
+from a loop or a call may be impossible in practice, and an `invariant` or an `ensures`
+settles it.
+
+**What it doesn't:** too many nested calls (`E304`), input that isn't text (`E309`),
+running out of memory, and never ending. The first and the last need a proof that
+recursion and loops end, which Aura can't do yet.
+
+**It is optional, and only in `check`.** Most programs that work can stop for some input:
+`a + b` overflows unless something limits `a` and `b`. Requiring the proof would fill
+every function with limits. `aura run` neither asks nor gets slower.
+
+**One report per place.** After an operation that can stop, the code below takes for
+granted that it didn't, as the verifier already did (D20). So one cause isn't reported
+ten times.
+
+**The runtime checks stay, proven or not.** D12 wanted to drop them to gain speed. Measured
+with the real generator (D27), that isn't worth it:
+
+| Benchmark | Without any check | Without the ones that can be proven |
+|-----------|------------------:|------------------------------------:|
+| calls     | 0% | 0% |
+| floats    | 0% | 0% |
+| grid      | 4% | 0% |
+| lists     | 11% | 0% |
+| primes    | 16% | 6% |
+| loops     | 16% | up to 16% |
+
+The processor predicts the jump of a check that never fails, so it costs almost nothing.
+Asking Z3 costs about 10 ms to start and 8 ms per question, more than these programs
+take to run. And a mistake in the verifier would become memory corruption, when today the
+check is still there.
+
+**Tests.** The random programs run on every small input. The first place where one stops must
+be one that was reported. In programs without loops or calls, something that is reported must
+also happen in one of the runs.
+
+*Why do it at all:* a contract says what a function promises when it returns, and nothing about
+whether it gets there. An agent wants to know which inputs break its program before anyone
+finds them, and it gets them written down.
 
 ## Values (current)
 
@@ -1160,5 +1213,6 @@ Design decisions gate implementation. Milestones 2 (control flow, D15),
 6 (contracts at runtime, D19) and 7 (the verifier, D20) are done. Milestone 8
 (the bytecode VM, D22) is done too. Milestone 9 brings
 collections: lists (D23) and maps (D24). Milestone 10 is the library (D26), and
-native code (D25, D27) is milestone 11.
+native code (D25, D27) is milestone 11. Milestone 12 is finding where a program can stop
+(D28).
 See [roadmap.md](roadmap.md).
