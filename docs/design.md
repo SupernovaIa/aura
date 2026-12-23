@@ -222,8 +222,8 @@ Rules:
   is dropped. When not proven, the runtime check stays.
 - **No hand-written proofs.** The solver does the proving. When it can't, the
   author adds a hint, such as an `assert` inside the body, never a proof.
-- **First subset:** `Int` and `Bool` arithmetic, `if`, and calls. Loops
-  (with invariants) and recursion (with termination) come later.
+- **First subset:** `Int` and `Bool` arithmetic, `if`, calls and loops with
+  invariants. Proving that recursion ends comes later (D19).
 
 *Out of scope*, unlike Rattle: a verified compiler, a formal model of the
 processor, dependent types. Aura trusts its compiler and its solver.
@@ -325,7 +325,7 @@ Since milestone 4 the type checker enforces these rules before running
 - **Loops yield `nil`:** a value out of a loop (`break value`) is rare and
   adds complexity.
 - **Invariant placement now:** fixing the syntax early avoids changing it
-  when the verifier arrives (milestone 8).
+  when the verifier arrives (milestone 7).
 - **Word operators:** readable, Python-like, and consistent with how
   contracts are written.
 - **Scopes and shadowing:** the most predictable rule for an agent.
@@ -429,7 +429,7 @@ use fail again.
 
 **Runtime checks stay in the tree-walker.** It is the reference
 implementation (D10), so it keeps checking types as it runs. The VM
-(milestone 7) relies on the checker and skips them. Errors that depend on
+(milestone 8) relies on the checker and skips them. Errors that depend on
 values stay at runtime: overflow, division by zero, invariants, too many
 nested calls.
 
@@ -559,6 +559,89 @@ error to report more than one.
 - **Examples checked by a test:** a skill that teaches wrong syntax is worse
   than none.
 
+### D19 — Contracts in detail *(2026-12-23, resolves Q11)*
+
+How D12 works, first at runtime (milestone 6) and then proven (milestone 7).
+
+**Clauses.** `requires` and `ensures` go between the signature and the body,
+each followed by one `Bool`. A function can have several of each, and all of
+them must hold. Every `requires` comes before the first `ensures`.
+
+```
+fn clamp(x: Int, lo: Int, hi: Int) -> Int
+  requires lo <= hi
+  ensures lo <= result
+  ensures result <= hi
+{
+  if x < lo { return lo }
+  if x > hi { hi } else { x }
+}
+```
+
+`aura fmt` puts each clause on its own line, one level in, and the body's
+`{` on the line after the last one.
+
+**A contract is a formula, not code.** It can hold values, names, arithmetic,
+comparisons, `and`, `or`, `not` and parentheses. It can't call functions or
+contain blocks, `if` or `while` (`E401`). Loop invariants follow the same
+rule; until now they could call functions.
+
+**Names.** A contract sees the parameters and, in an `ensures`, `result`: the
+returned value. Parameters are immutable (D16), so an `ensures` always talks
+about the values the function was called with. `result` isn't a keyword, but
+a function with an `ensures` can't have a parameter with that name (`E402`).
+
+**Integers are mathematical.** In a contract, `Int` arithmetic never
+overflows: `a + b <= max` is about the exact sum. The runtime computes with
+128 bits, and a number that doesn't fit even there is an error (`E405`),
+never a wrong answer. `Float` works as in ordinary code.
+
+**Who is to blame.** A broken `requires` is the caller's mistake: the error
+points at the call, and the body doesn't run (`E403`). A broken `ensures` is
+the function's: the error points at the clause (`E404`). Both show the clause
+and the values that broke it.
+
+**No chained comparisons.** Write `lo <= x and x <= hi`, in contracts as
+anywhere else.
+
+**Decided now, built with the verifier (milestone 7):**
+
+- **`ensures` only speaks about calls that return.** A function that never
+  returns meets any `ensures`. Proving that functions end is a separate
+  feature, and until it exists the documentation says so.
+- **Hints** are `assert`: an item with the same rules as a clause, which is
+  proven at that point and can be used from there on.
+- **"False" and "don't know" are different errors.** When the solver finds a
+  counterexample, the error shows it. When it gives up, there is none to
+  show, and the hint is to add an `assert`. The program is rejected in both
+  cases.
+- **Contracts must make sense by themselves.** A division in a clause needs
+  its divisor proven not to be zero, by an earlier clause or the left side of
+  an `and` / `or`.
+- **`//` rounds down**, while Z3's integer division rounds differently for
+  negative divisors. The translation has to account for it.
+- **Tests that must not prove.** Each verified test program comes with broken
+  versions that the verifier must reject.
+
+Quantifiers (`forall`) wait for collections (Q6).
+
+**The verifier comes before the VM.** Milestones 7 and 8 swap places, and
+loops with invariants move from milestone 9 into the verifier's.
+
+*Why:*
+
+- **No calls:** a function can print, fail or never return, so a contract
+  that calls one could change what the program does or prove nothing. Rattle
+  draws the same line. Calls to functions known to be harmless can be allowed
+  later without breaking code.
+- **Mathematical integers:** otherwise a contract about overflow would
+  overflow itself. It is also what the solver reasons about best.
+- **Several clauses:** one fact per line, and the error names the one that
+  failed.
+- **No chains:** `a <= b and b <= c` already says it (D13).
+- **Verifier first:** it is what sets Aura apart, and it tells the VM which
+  checks it can drop. Without loops it could verify very little.
+
 ## Values (current)
 
 | Type    | Notes                                   |
@@ -595,12 +678,13 @@ error to report more than one.
   over the VM (D10).
 - **Q10 — Memory model:** garbage collection, reference counting or
   ownership. It decides speed, and how much the verifier must reason about.
-- **Q11 — Contract syntax:** chained comparisons (`0 <= lo <= hi`),
-  quantifiers over collections (`forall`), how hints are written (D12).
+- ~~**Q11 — Contract syntax**~~ → resolved by **D19**: `requires` /
+  `ensures` clauses that are formulas over mathematical integers, no chained
+  comparisons, `assert` for hints, quantifiers left for collections (Q6).
 
 ## Milestone alignment
 
 Design decisions gate implementation. Milestones 2 (control flow, D15),
-3 (functions, D16), 4 (the type checker, D17) and 5 (the agent toolkit,
-D18) are done. Milestone 6 (contracts at runtime) needs Q11 decided first.
+3 (functions, D16), 4 (the type checker, D17), 5 (the agent toolkit, D18) and
+6 (contracts at runtime, D19) are done. Milestone 7 is the verifier.
 See [roadmap.md](roadmap.md).
