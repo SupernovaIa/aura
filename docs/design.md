@@ -888,7 +888,67 @@ two programs:
 | grid: multiplying two 80 x 80 matrices | 244 ms | 17 ms |
 
 *Left out for now:* taking part of a list, removing items, `len` of a string,
-lists of functions, and `forall` in ordinary code. Maps come next.
+lists of functions, and `forall` in ordinary code.
+
+### D24 — Maps *(2026-12-23, resolves Q6)*
+
+A map holds a value for each key: `[String: Int]` is the type of a map from
+Strings to Ints. It is a value, like a list (D23): a copy is independent, and
+nothing is shared.
+
+```
+var ages = ["ada": 36, "alan": 41]
+ages["grace"] = 85
+if "ada" in ages { print ages["ada"] }
+for name in keys(ages) { print name }
+```
+
+| Code | What it does |
+|------|--------------|
+| `m[k]` | the value of `k`, which must be there |
+| `m[k] = v` | change the value of `k`, or add it |
+| `k in m` | whether `k` is there |
+| `len(m)` | how many keys |
+| `keys(m)` | the keys, as a list |
+| `m == n` | the same keys with the same values, in any order |
+
+**Reading a key that isn't there stops the program** (`E307`), like an index
+out of range. `k in m` asks first.
+
+*Why not `nil`?* Then every read would be "an Int or nil", and Aura has no such
+type: a missing key would turn into a type error far from the mistake, or
+into a new kind of type only for this. And in a proof, "the key is there" is
+a fact like any other: `requires k in m` gives it to the function, and the
+branch of an `if k in m` has it.
+
+*Why not a default?* A word that isn't in a count and one that was counted zero
+times are different things, and a silent zero hides the difference.
+
+**Keys** are `Int`, `String` or `Bool`. A `Float` can't be one, since a NaN
+isn't equal to itself, and neither can a list or a map: nothing needs it yet.
+Values can be of any type except `nil`.
+
+**Order.** Keys keep the order they were added in, and changing a value doesn't
+move its key. So a program prints the same every time, which a test or an
+agent can rely on. `==` ignores the order, because two maps with the same
+answers to every question should be equal. In a literal with a repeated key,
+the last value wins, as if each pair had been assigned.
+
+**An empty map** is `[:]`, and takes its type from where it goes, like `[]`.
+
+**`keys(m)` is the only way to go through a map.** It gives a list, so `for`,
+`forall`, `exists` and everything said about lists already work, positions
+included. `for k in m` would need a second kind of `for` and leave a doubt
+about what it gives. For the same reason `in` works only on maps: on a list it
+would look at every item, which `exists` says better in a contract. `keys`, like `len`, can't be the name
+of a function.
+
+**In the verifier**, a map is the list of its keys, the position of each one in
+that list, and an array with the values. `k in m` says that the position of
+`k` is inside the list and that `k` is the key there, which needs no
+quantifier. An assignment with a new key adds it at the end.
+
+*Left out for now:* removing a key, joining two maps, and `in` for lists.
 
 ## Values (current)
 
@@ -900,6 +960,7 @@ lists of functions, and `forall` in ordinary code. Maps come next.
 | Boolean | `true` / `false`                        |
 | Nil     | `nil`                                    |
 | List    | `[1, 2]`, of type `[Int]`; a value, never shared (D23) |
+| Map     | `["a": 1]`, of type `[String: Int]`; a value too (D24) |
 
 **Truthiness:** none since D15. Conditions and `and` / `or` / `not` take a
 `Bool`.
@@ -918,11 +979,12 @@ lists of functions, and `forall` in ordinary code. Maps come next.
   values (for now), immutable parameters, no outside variables, positional
   calls.
 - **Q5 — Error handling:** exceptions vs a `Result`-like value vs panics.
-- **Q6 — Collections:** lists are resolved by **D23**; maps are open. Also
-  revisit function values and lambdas here (D16).
+- ~~**Q6 — Collections**~~ → resolved by **D23** (lists) and **D24** (maps).
+  Function values and lambdas (D16) stay out until something needs them.
 - **Q7 — Naming conventions:** `snake_case` vs `camelCase`; keyword list.
 - ~~**Q8 — Equality & ordering**~~ → resolved by **D17** and **D23**:
-  structural, between values of one type or two numbers. Lists have no order.
+  structural, between values of one type or two numbers. Lists and maps have
+  no order.
 - **Q9 — Native backend:** Cranelift, LLVM or our own, and when it pays off
   over the VM (D10).
 - ~~**Q10 — Memory model**~~ → resolved by **D23**: values that are never
@@ -937,5 +999,5 @@ Design decisions gate implementation. Milestones 2 (control flow, D15),
 3 (functions, D16), 4 (the type checker, D17), 5 (the agent toolkit, D18),
 6 (contracts at runtime, D19) and 7 (the verifier, D20) are done. Milestone 8
 (the bytecode VM, D22) is done too. Milestone 9 brings
-collections: lists are done (D23) and maps are next.
+collections: lists (D23) and maps (D24).
 See [roadmap.md](roadmap.md).
