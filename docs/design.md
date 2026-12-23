@@ -488,7 +488,7 @@ dependencies.
 **Commands.**
 
 ```
-aura run file.aura      # check, then run
+aura run file.aura      # check, then run (--vm: without machine code, D27)
 aura check file.aura    # check only, never runs
 aura fmt file.aura      # format in place
 aura fmt --check file   # only report whether it is formatted
@@ -1051,6 +1051,64 @@ that, and a counterexample may be impossible; the error says so.
 *Left out for now:* ordering Strings, upper and lower case, removing spaces, part of a
 String or a list, files and the arguments of the command.
 
+### D27 — How the native code works *(2026-12-23)*
+
+The first backend of D25, for Apple Silicon. `aura run` turns the bytecode into machine
+code in memory and jumps to it. It writes no file and needs no other program.
+
+**Only numbers, jumps, calls and lists have machine code of their own.** What each other
+instruction does is in one Rust function, `Runtime::apply`, which the VM uses for
+everything and the machine code calls for the rest: maps, text, printing. The same goes
+for the cases that are rare, such as an index out of range or a list with no room left.
+
+*Why:* those operations take much longer than the call, so nothing is lost. There is one
+place for each operation and for each error message, and a new function of the library
+works in both on the first day. D25 feared having to write everything twice.
+
+**One home per register.** Each number register of the bytecode has a machine register for
+the whole function, or a place in memory when there are none left. The ones used most
+choose first, and a loop counts as ten turns. The ones that are still needed after a call
+go in registers that calls respect. There is no other optimization.
+
+**Its own stack.** The 10,000 nested calls of `E304` need a known amount of memory, so
+Aura reserves it before starting. Running out is not possible, and the limit is
+the same as in the VM.
+
+**What it relies on.** Rust doesn't promise where a list keeps its length or its items.
+Aura looks at a real one at the start, and if anything isn't as expected, the VM runs the
+program. The VM also runs the ones that don't fit: a function with more than 1 MB of
+machine code.
+
+**`aura run --vm`** runs a program in the VM. It is there to find out whether a
+strange result comes from the machine code.
+
+**Speed**, without starting the process and with the translation included:
+
+| Benchmark | Tree-walker | VM | Machine code | Faster than the VM |
+|-----------|------------:|---:|-------------:|-------:|
+| calls     |  480 ms | 32.2 ms |  2.2 ms | 15x |
+| loops     |  503 ms | 15.4 ms |  1.3 ms | 12x |
+| primes    |  311 ms | 23.5 ms |  1.6 ms | 15x |
+| floats    |  563 ms | 26.1 ms |  2.0 ms | 13x |
+| lists     | 1356 ms | 10.5 ms |  1.0 ms | 10x |
+| grid      |  231 ms | 15.7 ms |  4.1 ms |  4x |
+| memo      |  164 ms |  2.9 ms |  1.5 ms |  2x |
+| words     |   69 ms |  6.8 ms |  6.3 ms | same |
+| text      | 1678 ms | 17.4 ms | 15.6 ms | same |
+| strings   |   91 ms | 12.7 ms | 13.1 ms | same |
+
+`fib(38)` takes 0.14 s of processor, and 0.12 s written in C with the same
+checks and `clang -O2`. The last three spend their time creating strings and looking for
+them in maps, which is Rust either way.
+
+**Tests.** Every program that was compared with the tree-walker now runs in four ways: the
+tree-walker, the VM, machine code, and machine code with one register of each
+kind, which finds the mistakes of the cases with none left. After each run, every string
+of the program must have one owner: with more, memory is never freed, and with
+fewer, it is freed while in use. 19 mistakes made on purpose are all caught.
+
+*Left for later:* x86-64 Linux, and dropping the checks that are proven (D12).
+
 ## Values (current)
 
 | Type    | Notes                                   |
@@ -1102,5 +1160,5 @@ Design decisions gate implementation. Milestones 2 (control flow, D15),
 6 (contracts at runtime, D19) and 7 (the verifier, D20) are done. Milestone 8
 (the bytecode VM, D22) is done too. Milestone 9 brings
 collections: lists (D23) and maps (D24). Milestone 10 is the library (D26), and
-native code (D25) is milestone 11.
+native code (D25, D27) is milestone 11.
 See [roadmap.md](roadmap.md).
