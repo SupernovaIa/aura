@@ -167,7 +167,7 @@ fn same(a: u64, b: u64, floats: bool) -> bool {
 
 impl Object {
     /// How a map says that it is one, in memory.
-    #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+    #[cfg_attr(not(native), allow(dead_code))]
     pub const MAP: u32 = 4;
 
     pub fn text(&self) -> &Rc<str> {

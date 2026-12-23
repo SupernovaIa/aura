@@ -1,0 +1,31 @@
+# Every test on each machine that Aura writes code for (D29).
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      # The version matters: another one can give up where this one proves.
+      - run: pipx install z3-solver==5.5.0
+      - run: cargo clippy --release --all-targets -- -D warnings
+      - run: cargo test --release
+      # New random programs each time, in the VM and as machine code.
+      - run: cargo test --release random_programs_run_the_same -- --nocapture
+        env:
+          AURA_FUZZ: 5000
+          AURA_SEED: ${{ github.run_number }}

@@ -50,7 +50,9 @@ In the REPL, the AST goes from the checker straight to the interpreter.
 | `src/native.rs`       | Native code (D27): the memory it runs in, and what it calls in Rust. The only module with `unsafe`. |
 | `src/native/plan.rs`  | Which machine register each number register gets. |
 | `src/native/translate.rs` | From bytecode to machine code. |
-| `src/native/asm.rs`   | How each machine instruction is written, bit by bit. |
+| `src/native/arm.rs`, `src/native/x86.rs` | How each machine writes every operation, bit by bit, and what its registers are for. |
+| `src/native/asm.rs`   | What both have in common: conditions and labels. |
+| `build.rs`            | Says whether there is machine code for the target, as `cfg(native)`. |
 | `src/interpreter.rs`  | The tree-walker, for the REPL and the tests: walks the AST and evaluates it. Owns the variable environment and the `Value` type. |
 | `src/main.rs`         | CLI entry point: file runner and REPL.                    |
 | `src/tests.rs`        | End-to-end tests: Aura source in, printed output or error out (`cargo test`). |
@@ -221,8 +223,9 @@ where a runtime error points.
 ### The machine code
 
 `translate.rs` goes through each routine once and writes the machine code of one
-instruction after another. The table at its top says what each machine register is
-for.
+instruction after another. It doesn't know which machine it is for: `arm.rs` and
+`x86.rs` have the same operations with the same names (D29), and `native.rs` picks one.
+The table at the top of each says what every machine register is for.
 
 `plan.rs` runs before. It finds out which registers are still to be read at each
 point (liveness), going backwards until nothing changes, and gives each one a home.
@@ -244,7 +247,9 @@ objects are in an array that Rust frees.
 
 To add an instruction: write it in `Runtime::apply` and say in `Instr::numbers` which
 registers it reads and writes. That is enough for both. If it matters for speed, give
-it its own code in `translate.rs`.
+it its own code in `translate.rs`. If that needs a new operation, write it in both
+`arm.rs` and `x86.rs`. The result may go to the same register as any of the operands,
+so read them all before writing it.
 
 To compare the three on many more random programs, and to
 measure them:
@@ -253,6 +258,17 @@ measure them:
 AURA_FUZZ=100000 AURA_SEED=7 cargo test --release random_programs_run -- --nocapture
 cargo test --release benchmark -- --ignored --nocapture
 ```
+
+A Mac with Apple Silicon can also try the code for x86-64, through Rosetta. One test at a
+time, because when several threads free and reserve memory for code, Rosetta
+sometimes runs the old one:
+
+```sh
+rustup target add x86_64-apple-darwin
+cargo test --release --target x86_64-apple-darwin -- --test-threads=1
+```
+
+GitHub Actions runs every test on Linux x86-64, Apple Silicon and an Intel Mac.
 
 ### The formatter
 

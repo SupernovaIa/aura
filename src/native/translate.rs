@@ -1,21 +1,12 @@
-//! From bytecode to the machine code of Apple Silicon (D27).
+//! From bytecode to machine code (D27).
 //!
 //! One pass, one instruction at a time. Jumps, calls and numbers have their own
 //! code here, and so do the parts of lists that matter for speed. The rest
 //! calls `Runtime::apply`, which finds the number registers in their slots.
 //!
-//! What each machine register is for:
-//!
-//! | | |
-//! |---|---|
-//! | `x0`–`x7`, `d0`–`d7` | arguments and results |
-//! | `x1`, `x8`, `x16`, `x17`, `d16`, `d17` | for one instruction |
-//! | `x15` | addresses that don't fit in an instruction |
-//! | `x9`–`x14`, `d18`–`d31` | homes that a call destroys |
-//! | `x19`–`x25`, `d8`–`d15` | homes that survive a call |
-//! | `x26` | how many more nested calls there can be |
-//! | `x27` | the first object register of this call |
-//! | `x28` | the `Context` |
+//! It doesn't know which machine it writes for: each one has an assembler with the
+//! same operations (D29), which says what every machine register is for. Here
+//! they have names: `A`, `B` and `C` hold something during one instruction.
 //!
 //! Each call has this in the stack, from the lowest address: the arguments
 //! that don't fit in registers for the calls it makes, a slot for each number
@@ -24,38 +15,25 @@
 
 use std::mem::offset_of;
 
-use super::asm::{Asm, If, Label, R, SP, ZERO};
-use super::plan::{Calls, Home, Machine, Plan, numbers, params, plan, result};
+use super::asm::{If, Label, R};
+use super::machine::{
+    A, ARGS, Asm, B, C, CALLS_LEFT, CONTEXT, FLOAT_A, FLOAT_B, MACHINE, OBJECTS, PLACE, RESULT,
+    RUST_ARGS, SP,
+};
+#[cfg(test)]
+use super::machine::SMALL_MACHINE;
+use super::plan::{Calls, Home, Plan, numbers, params, plan, result};
 use super::{Context, Failed, Layout};
 use crate::bytecode::{Instr, Kind, Program, Reg, Routine};
 use crate::interpreter::MAX_CALL_DEPTH;
 use crate::object::Object;
 
-const MACHINE: Machine = Machine {
-    kept_ints: &[19, 20, 21, 22, 23, 24, 25],
-    free_ints: &[9, 10, 11, 12, 13, 14],
-    kept_floats: &[8, 9, 10, 11, 12, 13, 14, 15],
-    free_floats: &[18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31],
-};
-
-/// With almost none, so the tests find the mistakes of using slots.
-#[cfg(test)]
-const SMALL_MACHINE: Machine = Machine {
-    kept_ints: &[19],
-    free_ints: &[9],
-    kept_floats: &[8],
-    free_floats: &[18],
-};
-
-const CALLS_LEFT: R = 26;
-const OBJECTS: R = 27;
-const CONTEXT: R = 28;
 /// Arguments that go in registers.
-const IN_REGISTERS: Reg = 8;
+const IN_REGISTERS: Reg = ARGS.len() as Reg;
 const OBJECT_SIZE: u32 = size_of::<Object>() as u32;
 
 pub struct Code {
-    pub words: Vec<u32>,
+    pub bytes: Vec<u8>,
     /// The stack that the deepest calls can need.
     pub stack: usize,
 }
@@ -106,7 +84,7 @@ pub fn translate(program: &Program, layout: &Layout, small: bool) -> Option<Code
     let mut asm = Asm::default();
     let mut routines: Vec<Label> = program.routines.iter().map(|_| asm.label()).collect();
     let exit = asm.label();
-    enter(&mut asm, routines[routines.len() - 1], exit);
+    asm.enter(routines[routines.len() - 1], exit);
     let mut largest = 0;
     for (index, routine) in program.routines.iter().enumerate() {
         let mut translator = Translator {
@@ -126,41 +104,9 @@ pub fn translate(program: &Program, layout: &Layout, small: bool) -> Option<Code
         (asm, routines) = (translator.asm, translator.routines);
     }
     Some(Code {
-        words: asm.finish()?,
+        bytes: asm.finish()?,
         stack: largest as usize * (MAX_CALL_DEPTH + 1),
     })
-}
-
-/// From Rust: `enter(context, stack)`. It returns when the program ends.
-fn enter(asm: &mut Asm, main: Label, exit: Label) {
-    const SAVED: i32 = 160;
-    asm.push(29, 30, SAVED);
-    for (i, reg) in (19..29).step_by(2).enumerate() {
-        asm.stp(reg, reg + 1, SP, 16 + 16 * i as i32);
-    }
-    for (i, reg) in (8..16).step_by(2).enumerate() {
-        asm.stp_float(reg, reg + 1, SP, 96 + 16 * i as i32);
-    }
-    asm.add_number(29, SP, 0);
-    asm.str(29, 0, offset_of!(Context, rust_stack) as u32);
-    asm.add_number(SP, 1, 0);
-    asm.mov(CONTEXT, 0);
-    asm.ldr(OBJECTS, CONTEXT, offset_of!(Context, objects) as u32);
-    asm.number(CALLS_LEFT, MAX_CALL_DEPTH as i64);
-    asm.bl(main);
-
-    // Also from the middle of any call: the ones in progress are forgotten.
-    asm.land(exit);
-    asm.ldr(16, CONTEXT, offset_of!(Context, rust_stack) as u32);
-    asm.add_number(SP, 16, 0);
-    for (i, reg) in (19..29).step_by(2).enumerate() {
-        asm.ldp(reg, reg + 1, SP, 16 + 16 * i as i32);
-    }
-    for (i, reg) in (8..16).step_by(2).enumerate() {
-        asm.ldp_float(reg, reg + 1, SP, 96 + 16 * i as i32);
-    }
-    asm.pop(29, 30, SAVED);
-    asm.ret();
 }
 
 fn calls(instr: Instr) -> Calls {
@@ -222,14 +168,14 @@ impl Translator<'_> {
     fn int_for(&self, reg: Reg) -> R {
         match self.plan.homes[reg as usize] {
             Home::Int(x) => x,
-            _ => 16,
+            _ => A,
         }
     }
 
     fn float_for(&self, reg: Reg) -> R {
         match self.plan.homes[reg as usize] {
             Home::Float(d) => d,
-            _ => 16,
+            _ => FLOAT_A,
         }
     }
 
@@ -272,41 +218,35 @@ impl Translator<'_> {
     fn routine(&mut self) -> Option<u32> {
         let kept_ints = self.plan.kept_ints.clone();
         let kept_floats = self.plan.kept_floats.clone();
-        let pairs = kept_ints.len().div_ceil(2) + kept_floats.len().div_ceil(2);
-        let saved = 16 + 16 * pairs as i32;
         let rest = (self.slot(self.routine.numbers) + 16).next_multiple_of(16);
         if rest >= 1 << 24 || self.routine.objects >= (1 << 24) / OBJECT_SIZE {
             return None;
         }
 
         self.asm.land(self.routines[self.index]);
-        self.asm.push(29, 30, saved);
-        self.asm.add_number(29, SP, 0);
-        self.kept(&kept_ints, &kept_floats, true);
-        self.asm.sub_number(SP, SP, rest & 4095);
-        if rest > 4095 {
-            self.asm.sub_pages(SP, SP, rest >> 12);
-        }
+        let saved = self.asm.open(&kept_ints, &kept_floats, rest);
+        assert!((saved + rest).is_multiple_of(16), "Rust needs its stack like that");
 
+        // First the ones in registers, which the others would write over.
         for (reg, kind) in params(self.routine) {
             if !self.plan.alive_at_start.contains(&reg) {
                 continue;
             }
             match (kind, reg < IN_REGISTERS) {
                 (Kind::Float, true) => self.put_float(reg, reg as R),
-                (_, true) => self.put_int(reg, reg as R),
+                (_, true) => self.put_int(reg, ARGS[reg as usize]),
                 (_, false) => {
-                    let offset = saved as u32 + 8 * (reg - IN_REGISTERS);
-                    self.asm.ldr(16, 29, offset);
-                    self.put_int(reg, 16);
+                    let offset = rest + saved + 8 * (reg - IN_REGISTERS);
+                    self.asm.ldr(A, SP, offset);
+                    self.put_int(reg, A);
                 }
             }
         }
         let objects = self.routine.objects;
         if objects > 0 {
-            self.asm.ldr(16, CONTEXT, offset_of!(Context, objects_end) as u32);
-            self.object_address(17, objects);
-            self.asm.cmp(17, 16);
+            self.asm.ldr(A, CONTEXT, offset_of!(Context, objects_end) as u32);
+            self.asm.add_bytes(B, OBJECTS, objects * OBJECT_SIZE);
+            self.asm.cmp(B, A);
             let (from, back) = self.detour(Rare::Grow, 0);
             self.asm.b_if(If::Above, from);
             self.asm.land(back);
@@ -331,54 +271,19 @@ impl Translator<'_> {
             } else {
                 for object in from..objects {
                     self.release(OBJECTS, object * OBJECT_SIZE, clear);
-                    self.asm.str(ZERO, OBJECTS, object * OBJECT_SIZE);
+                    self.asm.clear(OBJECTS, object * OBJECT_SIZE);
                 }
             }
             self.asm.land(back);
         }
-        self.asm.add_number(SP, 29, 0);
-        self.kept(&kept_ints, &kept_floats, false);
-        self.asm.pop(29, 30, saved);
-        self.asm.ret();
+        self.asm.close(&kept_ints, &kept_floats, rest);
 
         for detour in std::mem::take(&mut self.detours) {
             self.rare(detour);
         }
         self.asm.land(self.failed);
         self.asm.b(self.exit);
-        Some(saved as u32 + rest)
-    }
-
-    /// Save or restore the kept registers.
-    fn kept(&mut self, ints: &[R], floats: &[R], save: bool) {
-        let mut offset = 16;
-        for pair in ints.chunks(2) {
-            let (a, b) = (pair[0], *pair.last().unwrap_or(&pair[0]));
-            match save {
-                true => self.asm.stp(a, b, 29, offset),
-                // Loading the same register twice isn't allowed.
-                false if a == b => self.asm.ldr(a, 29, offset as u32),
-                false => self.asm.ldp(a, b, 29, offset),
-            }
-            offset += 16;
-        }
-        for pair in floats.chunks(2) {
-            let (a, b) = (pair[0], *pair.last().unwrap_or(&pair[0]));
-            match save {
-                true => self.asm.stp_float(a, b, 29, offset),
-                false if a == b => self.asm.ldr_float(a, 29, offset as u32),
-                false => self.asm.ldp_float(a, b, 29, offset),
-            }
-            offset += 16;
-        }
-    }
-
-    fn object_address(&mut self, d: R, object: Reg) {
-        let bytes = object * OBJECT_SIZE;
-        self.asm.add_number(d, OBJECTS, bytes & 4095);
-        if bytes > 4095 {
-            self.asm.add_pages(d, d, bytes >> 12);
-        }
+        Some(saved + rest)
     }
 
     // --- What rarely happens ---
@@ -405,7 +310,7 @@ impl Translator<'_> {
                 self.load_free(&alive);
             }
             Rare::Fail(failed) => {
-                self.asm.number(1, failed as i64);
+                self.asm.number(RUST_ARGS[1], failed as i64);
                 self.position(2, detour.pc);
                 self.call(offset_of!(Context, fail));
                 self.asm.b(self.failed);
@@ -414,20 +319,20 @@ impl Translator<'_> {
             Rare::Grow => {
                 let alive = self.plan.alive_at_start.clone();
                 alive.iter().for_each(|reg| self.save(*reg));
-                self.asm.mov(1, OBJECTS);
-                self.asm.number(2, i64::from(self.routine.objects));
+                self.asm.mov(RUST_ARGS[1], OBJECTS);
+                self.asm.number(RUST_ARGS[2], i64::from(self.routine.objects));
                 self.call(offset_of!(Context, grow));
-                self.asm.mov(OBJECTS, 0);
+                self.asm.mov(OBJECTS, RESULT);
                 self.load_free(&alive);
             }
             Rare::Clear(from) => {
                 let saved = self.slot(self.routine.numbers);
-                self.asm.str(0, SP, saved);
+                self.asm.str(RESULT, SP, saved);
                 self.asm.str_float(0, SP, saved + 8);
-                self.object_address(1, from);
-                self.asm.number(2, i64::from(self.routine.objects - from));
+                self.asm.add_bytes(RUST_ARGS[1], OBJECTS, from * OBJECT_SIZE);
+                self.asm.number(RUST_ARGS[2], i64::from(self.routine.objects - from));
                 self.call(offset_of!(Context, clear));
-                self.asm.ldr(0, SP, saved);
+                self.asm.ldr(RESULT, SP, saved);
                 self.asm.ldr_float(0, SP, saved + 8);
             }
         }
@@ -450,30 +355,25 @@ impl Translator<'_> {
 
     /// Call one of the functions of the context, which is its first argument.
     fn call(&mut self, function: usize) {
-        self.asm.mov(0, CONTEXT);
-        self.asm.ldr(16, CONTEXT, function as u32);
-        self.asm.blr(16);
+        self.asm.mov(RUST_ARGS[0], CONTEXT);
+        self.asm.call_rust(function);
     }
 
-    /// The position of an instruction, in two arguments.
-    fn position(&mut self, first: R, pc: usize) {
-        self.asm.number(first, self.index as i64);
-        self.asm.number(first + 1, pc as i64);
+    /// The position of an instruction, in two arguments from this one.
+    fn position(&mut self, first: usize, pc: usize) {
+        self.asm.number(RUST_ARGS[first], self.index as i64);
+        self.asm.number(RUST_ARGS[first + 1], pc as i64);
     }
 
     /// Let `Runtime::apply` do an instruction.
     fn apply(&mut self, pc: usize) {
         let (write, reads) = numbers(self.program, self.routine.code[pc]);
         reads.iter().for_each(|(reg, _)| self.save(*reg));
-        self.asm.mov(1, OBJECTS);
-        let slots = self.slots;
-        self.asm.add_number(2, SP, slots & 4095);
-        if slots > 4095 {
-            self.asm.add_pages(2, 2, slots >> 12);
-        }
+        self.asm.mov(RUST_ARGS[1], OBJECTS);
+        self.asm.add_bytes(RUST_ARGS[2], SP, self.slots);
         self.position(3, pc);
         self.call(offset_of!(Context, apply));
-        self.asm.cbnz(0, self.failed);
+        self.asm.cbnz(RESULT, self.failed);
         if let Some((reg, _)) = write {
             self.load(reg);
         }
@@ -492,8 +392,8 @@ impl Translator<'_> {
             Instr::Float(d, k) => {
                 let to = self.float_for(d);
                 if !self.asm.float(to, k) {
-                    self.asm.number(16, k.to_bits() as i64);
-                    self.asm.float_from_bits(to, 16);
+                    self.asm.number(A, k.to_bits() as i64);
+                    self.asm.float_from_bits(to, A);
                 }
                 self.put_float(d, to);
             }
@@ -504,86 +404,71 @@ impl Translator<'_> {
                     Home::Float(to) => drop(self.float(a, to)),
                     Home::Int(to) => drop(self.int(a, to)),
                     Home::Slot => {
-                        let from = self.int(a, 16);
+                        let from = self.int(a, A);
                         self.put_int(d, from);
                     }
                 },
             },
             Instr::ToFloat(d, a) => {
-                let (a, to) = (self.int(a, 16), self.float_for(d));
+                let (a, to) = (self.int(a, A), self.float_for(d));
                 self.asm.float_from_int(to, a);
                 self.put_float(d, to);
             }
 
             Instr::Add(d, a, b) => {
-                let (a, b, to) = (self.int(a, 16), self.int(b, 17), self.int_for(d));
+                let (a, b, to) = (self.int(a, A), self.int(b, B), self.int_for(d));
                 self.asm.adds(to, a, b);
                 self.fail_if(If::Overflow, Failed::Overflow, pc);
                 self.put_int(d, to);
             }
             Instr::Sub(d, a, b) => {
-                let (a, b, to) = (self.int(a, 16), self.int(b, 17), self.int_for(d));
+                let (a, b, to) = (self.int(a, A), self.int(b, B), self.int_for(d));
                 self.asm.subs(to, a, b);
                 self.fail_if(If::Overflow, Failed::Overflow, pc);
                 self.put_int(d, to);
             }
             Instr::Mul(d, a, b) => {
-                let (a, b) = (self.int(a, 16), self.int(b, 17));
-                self.product(d, a, b, pc);
+                let (a, b, to) = (self.int(a, A), self.int(b, B), self.int_for(d));
+                let failed = self.asm.product(to, a, b);
+                self.fail_if(failed, Failed::Overflow, pc);
+                self.put_int(d, to);
             }
             Instr::MulConst(d, a, k) => {
-                let a = self.int(a, 16);
-                self.asm.number(17, i64::from(k));
-                self.product(d, a, 17, pc);
+                let (a, to) = (self.int(a, A), self.int_for(d));
+                let failed = self.asm.product_const(to, a, k);
+                self.fail_if(failed, Failed::Overflow, pc);
+                self.put_int(d, to);
             }
             Instr::Negate(d, a) => {
-                let (a, to) = (self.int(a, 16), self.int_for(d));
-                self.asm.subs(to, ZERO, a);
+                let (a, to) = (self.int(a, A), self.int_for(d));
+                self.asm.negs(to, a);
                 self.fail_if(If::Overflow, Failed::Overflow, pc);
                 self.put_int(d, to);
             }
             Instr::AddConst(d, a, k) => {
-                let (a, to) = (self.int(a, 16), self.int_for(d));
-                match k {
-                    0..4096 => self.asm.adds_number(to, a, k as u32),
-                    -4095..0 => self.asm.subs_number(to, a, k.unsigned_abs()),
-                    _ => {
-                        self.asm.number(17, i64::from(k));
-                        self.asm.adds(to, a, 17);
-                    }
-                }
+                let (a, to) = (self.int(a, A), self.int_for(d));
+                self.asm.adds_const(to, a, k);
                 self.fail_if(If::Overflow, Failed::Overflow, pc);
                 self.put_int(d, to);
             }
             Instr::FloorDiv(d, a, b) => {
-                let (a, b) = (self.int(a, 16), self.int(b, 17));
+                let (a, b) = (self.int(a, A), self.int(b, B));
                 let (zero, back) = self.detour(Rare::Fail(Failed::DivisionByZero), pc);
                 self.asm.cbz(b, zero);
                 self.asm.land(back);
-                // Only the smallest number divided by -1 overflows.
-                self.asm.adds_number(ZERO, b, 1);
-                self.asm.if_equal_cmp_one(a);
-                self.fail_if(If::Overflow, Failed::Overflow, pc);
-                // The machine rounds towards zero. If something is left with
-                // the other sign, the result is one less (D9).
-                let exact = self.asm.label();
-                self.asm.sdiv(8, a, b);
-                self.asm.msub(15, 8, b, a);
-                self.asm.cbz(15, exact);
-                self.asm.eor(15, 15, b);
-                self.asm.add_sign(8, 8, 15);
-                self.asm.land(exact);
-                self.put_int(d, 8);
+                let (big, back) = self.detour(Rare::Fail(Failed::Overflow), pc);
+                self.asm.b_if_too_big(a, b, big);
+                self.asm.land(back);
+                let to = self.int_for(d);
+                self.asm.floor_div(to, a, b);
+                self.put_int(d, to);
             }
             Instr::FloorDivConst(d, a, k) => {
-                let (a, to) = (self.int(a, 16), self.int_for(d));
+                let (a, to) = (self.int(a, A), self.int_for(d));
                 if k.count_ones() == 1 {
                     self.asm.asr(to, a, k.trailing_zeros());
                 } else {
-                    self.asm.number(17, i64::from(k));
-                    self.asm.sdiv(8, a, 17);
-                    self.asm.msub(15, 8, 17, a);
-                    self.asm.add_sign(to, 8, 15);
+                    self.asm.floor_div_const(to, a, k);
                 }
                 self.put_int(d, to);
             }
@@ -592,18 +477,19 @@ impl Translator<'_> {
             Instr::SubFloat(d, a, b) => self.floats(d, a, b, Asm::fsub),
             Instr::MulFloat(d, a, b) => self.floats(d, a, b, Asm::fmul),
             Instr::DivFloat(d, a, b) | Instr::FloorDivFloat(d, a, b) => {
-                let divisor = self.float(b, 17);
-                self.asm.fcmp_zero(divisor);
-                self.fail_if(If::Equal, Failed::DivisionByZero, pc);
-                let (a, to) = (self.float(a, 16), self.float_for(d));
+                let divisor = self.float(b, FLOAT_B);
+                let (zero, back) = self.detour(Rare::Fail(Failed::DivisionByZero), pc);
+                self.asm.b_if_float_zero(divisor, zero);
+                self.asm.land(back);
+                let (a, to) = (self.float(a, FLOAT_A), self.float_for(d));
                 self.asm.fdiv(to, a, divisor);
                 if let Instr::FloorDivFloat(..) = instr {
-                    self.asm.frintm(to, to);
+                    self.asm.round_down(to, to);
                 }
                 self.put_float(d, to);
             }
             Instr::NegateFloat(d, a) => {
-                let (a, to) = (self.float(a, 16), self.float_for(d));
+                let (a, to) = (self.float(a, FLOAT_A), self.float_for(d));
                 self.asm.fneg(to, a);
                 self.put_float(d, to);
             }
@@ -613,21 +499,20 @@ impl Translator<'_> {
             Instr::Less(d, a, b) => self.compare(d, a, b, If::Less),
             Instr::LessEqual(d, a, b) => self.compare(d, a, b, If::LessEqual),
             Instr::EqualFloat(d, a, b) => {
-                self.compare_floats(a, b);
-                self.set(d, If::Equal);
+                let (a, b, to) = (self.float(a, FLOAT_A), self.float(b, FLOAT_B), self.int_for(d));
+                self.asm.equal_floats(to, a, b);
+                self.put_int(d, to);
             }
             Instr::LessFloat(d, a, b) => {
-                self.compare_floats(a, b);
-                self.fail_if(If::Overflow, Failed::Nan, pc);
+                self.compare_floats(a, b, pc);
                 self.set(d, If::LessFloat);
             }
             Instr::LessEqualFloat(d, a, b) => {
-                self.compare_floats(a, b);
-                self.fail_if(If::Overflow, Failed::Nan, pc);
+                self.compare_floats(a, b, pc);
                 self.set(d, If::LessEqualFloat);
             }
             Instr::Not(d, a) => {
-                let (a, to) = (self.int(a, 16), self.int_for(d));
+                let (a, to) = (self.int(a, A), self.int_for(d));
                 self.asm.not(to, a);
                 self.put_int(d, to);
             }
@@ -638,11 +523,11 @@ impl Translator<'_> {
                 }
             }
             Instr::JumpIf(a, to) => {
-                let a = self.int(a, 16);
+                let a = self.int(a, A);
                 self.asm.cbnz(a, label(to));
             }
             Instr::JumpIfNot(a, to) => {
-                let a = self.int(a, 16);
+                let a = self.int(a, A);
                 self.asm.cbz(a, label(to));
             }
             Instr::JumpIfEqual(a, b, to) => self.jump_if(a, b, If::Equal, label(to)),
@@ -674,8 +559,8 @@ impl Translator<'_> {
                         self.asm.fmov(0, a);
                     }
                     _ => {
-                        let a = self.int(a, 0);
-                        self.asm.mov(0, a);
+                        let a = self.int(a, RESULT);
+                        self.asm.mov(RESULT, a);
                     }
                 }
                 self.asm.b(leave);
@@ -684,10 +569,10 @@ impl Translator<'_> {
                 // The caller takes it from the first one.
                 if a != 0 {
                     for word in (0..OBJECT_SIZE).step_by(8) {
-                        self.asm.ldr(16, OBJECTS, word);
-                        self.asm.ldr(17, OBJECTS, a * OBJECT_SIZE + word);
-                        self.asm.str(17, OBJECTS, word);
-                        self.asm.str(16, OBJECTS, a * OBJECT_SIZE + word);
+                        self.asm.ldr(A, OBJECTS, word);
+                        self.asm.ldr(B, OBJECTS, a * OBJECT_SIZE + word);
+                        self.asm.str(B, OBJECTS, word);
+                        self.asm.str(A, OBJECTS, a * OBJECT_SIZE + word);
                     }
                 }
                 self.asm.b(leave);
@@ -696,12 +581,12 @@ impl Translator<'_> {
 
             Instr::Len(d, a) => {
                 let (rare, back) = self.detour(Rare::Apply, pc);
-                self.asm.ldr(16, OBJECTS, a * OBJECT_SIZE);
-                self.asm.subs_number(ZERO, 16, self.layout.map);
+                self.asm.ldr(A, OBJECTS, a * OBJECT_SIZE);
+                self.asm.cmp_const(A, self.layout.map as i32);
                 self.asm.b_if(If::Equal, rare);
                 self.list(a);
                 let to = self.int_for(d);
-                self.asm.ldr(to, 17, self.layout.len);
+                self.asm.ldr(to, B, self.layout.len);
                 self.put_int(d, to);
                 self.asm.land(back);
             }
@@ -709,12 +594,12 @@ impl Translator<'_> {
                 let (rare, back) = self.detour(Rare::Apply, pc);
                 self.list(a);
                 let i = self.position_in_list(b, rare);
-                self.asm.ldr(17, 17, self.layout.items);
+                self.asm.ldr(B, B, self.layout.items);
                 if let Home::Float(to) = self.plan.homes[d as usize] {
-                    self.asm.ldr_float_item(to, 17, i);
+                    self.asm.ldr_float_item(to, B, i);
                 } else {
                     let to = self.int_for(d);
-                    self.asm.ldr_item(to, 17, i);
+                    self.asm.ldr_item(to, B, i);
                     self.put_int(d, to);
                 }
                 self.asm.land(back);
@@ -723,7 +608,7 @@ impl Translator<'_> {
                 let (rare, back) = self.detour(Rare::Apply, pc);
                 self.own_list(d, rare);
                 let i = self.position_in_list(a, rare);
-                self.asm.ldr(17, 17, self.layout.items);
+                self.asm.ldr(B, B, self.layout.items);
                 self.store_item(b, i);
                 self.asm.land(back);
             }
@@ -737,7 +622,7 @@ impl Translator<'_> {
             Instr::Drop(a) => {
                 let (rare, back) = self.detour(Rare::Apply, pc);
                 self.release(OBJECTS, a * OBJECT_SIZE, rare);
-                self.asm.str(ZERO, OBJECTS, a * OBJECT_SIZE);
+                self.asm.clear(OBJECTS, a * OBJECT_SIZE);
                 self.asm.land(back);
             }
             Instr::GetObject(d, a, b) => {
@@ -745,7 +630,7 @@ impl Translator<'_> {
                 self.list(a);
                 self.object_in_list(b, rare);
                 self.release(OBJECTS, d * OBJECT_SIZE, rare);
-                self.share((1, 0), (OBJECTS, d * OBJECT_SIZE));
+                self.share((PLACE, 0), (OBJECTS, d * OBJECT_SIZE));
                 self.asm.land(back);
             }
             Instr::TakeObject(d, a, b) => {
@@ -753,32 +638,32 @@ impl Translator<'_> {
                 self.own_list(a, rare);
                 self.object_in_list(b, rare);
                 self.release(OBJECTS, d * OBJECT_SIZE, rare);
-                self.copy_object((1, 0), (OBJECTS, d * OBJECT_SIZE));
-                self.asm.str(ZERO, 1, 0);
+                self.copy_object((PLACE, 0), (OBJECTS, d * OBJECT_SIZE));
+                self.asm.clear(PLACE, 0);
                 self.asm.land(back);
             }
             Instr::SetObject(d, a, b) => {
                 let (rare, back) = self.detour(Rare::Apply, pc);
                 self.own_list(d, rare);
                 self.object_in_list(a, rare);
-                self.release(1, 0, rare);
-                self.share((OBJECTS, b * OBJECT_SIZE), (1, 0));
+                self.release(PLACE, 0, rare);
+                self.share((OBJECTS, b * OBJECT_SIZE), (PLACE, 0));
                 self.asm.land(back);
             }
             Instr::PushObject(d, a) => {
                 let (rare, back) = self.detour(Rare::Apply, pc);
                 self.own_list(d, rare);
                 self.push(rare);
-                self.item_address(16);
-                self.share((OBJECTS, a * OBJECT_SIZE), (1, 0));
+                self.item_address(A);
+                self.share((OBJECTS, a * OBJECT_SIZE), (PLACE, 0));
                 self.asm.land(back);
             }
             Instr::PushNumber(d, a) => {
                 let (rare, back) = self.detour(Rare::Apply, pc);
                 self.own_list(d, rare);
                 self.push(rare);
-                self.asm.ldr(17, 17, self.layout.items);
-                self.store_item(a, 16);
+                self.asm.ldr(B, B, self.layout.items);
+                self.store_item(a, A);
                 self.asm.land(back);
             }
 
@@ -786,17 +671,8 @@ impl Translator<'_> {
         }
     }
 
-    fn product(&mut self, d: Reg, a: R, b: R, pc: usize) {
-        self.asm.mul(8, a, b);
-        // It fits if the high half only repeats the sign of the low one.
-        self.asm.smulh(17, a, b);
-        self.asm.cmp_sign(17, 8);
-        self.fail_if(If::NotEqual, Failed::Overflow, pc);
-        self.put_int(d, 8);
-    }
-
     fn floats(&mut self, d: Reg, a: Reg, b: Reg, op: fn(&mut Asm, R, R, R)) {
-        let (a, b, to) = (self.float(a, 16), self.float(b, 17), self.float_for(d));
+        let (a, b, to) = (self.float(a, FLOAT_A), self.float(b, FLOAT_B), self.float_for(d));
         op(&mut self.asm, to, a, b);
         self.put_float(d, to);
     }
@@ -808,119 +684,108 @@ impl Translator<'_> {
     }
 
     fn compare(&mut self, d: Reg, a: Reg, b: Reg, condition: If) {
-        let (a, b) = (self.int(a, 16), self.int(b, 17));
+        let (a, b) = (self.int(a, A), self.int(b, B));
         self.asm.cmp(a, b);
         self.set(d, condition);
     }
 
-    fn compare_floats(&mut self, a: Reg, b: Reg) {
-        let (a, b) = (self.float(a, 16), self.float(b, 17));
+    /// Which one is less. It stops the program if there is a NaN.
+    fn compare_floats(&mut self, a: Reg, b: Reg, pc: usize) {
+        let (a, b) = (self.float(a, FLOAT_A), self.float(b, FLOAT_B));
         self.asm.fcmp(a, b);
+        self.fail_if(If::Nan, Failed::Nan, pc);
     }
 
     fn jump_if(&mut self, a: Reg, b: Reg, condition: If, to: Label) {
-        let (a, b) = (self.int(a, 16), self.int(b, 17));
+        let (a, b) = (self.int(a, A), self.int(b, B));
         self.asm.cmp(a, b);
         self.asm.b_if(condition, to);
     }
 
     fn jump_if_const(&mut self, a: Reg, k: i32, condition: If, to: Label) {
-        let a = self.int(a, 16);
-        match k {
-            0..4096 => self.asm.subs_number(ZERO, a, k as u32),
-            -4095..0 => self.asm.adds_number(ZERO, a, k.unsigned_abs()),
-            _ => {
-                self.asm.number(17, i64::from(k));
-                self.asm.cmp(a, 17);
-            }
-        }
+        let a = self.int(a, A);
+        self.asm.cmp_const(a, k);
         self.asm.b_if(condition, to);
     }
 
     fn call_routine(&mut self, function: u32, first: Reg, objects: Reg, pc: usize) {
-        self.asm.subs_number(CALLS_LEFT, CALLS_LEFT, 1);
+        self.asm.subs_one(CALLS_LEFT, CALLS_LEFT);
         self.fail_if(If::Below, Failed::TooManyCalls, pc);
         let callee = &self.program.routines[function as usize];
-        for (reg, kind) in params(callee) {
-            let from = first + reg;
-            match (kind, reg < IN_REGISTERS) {
-                (Kind::Float, true) => {
-                    let from = self.float(from, reg as R);
-                    self.asm.fmov(reg as R, from);
-                }
-                (_, true) => {
-                    let from = self.int(from, reg as R);
-                    self.asm.mov(reg as R, from);
-                }
-                (_, false) => {
-                    let from = self.int(from, 16);
-                    self.asm.str(from, SP, 8 * (reg - IN_REGISTERS));
-                }
+        // Last the ones in registers, which the others would write over.
+        for (reg, _) in params(callee).skip(ARGS.len()) {
+            let from = self.int(first + reg, A);
+            self.asm.str(from, SP, 8 * (reg - IN_REGISTERS));
+        }
+        for (reg, kind) in params(callee).take(ARGS.len()) {
+            if kind == Kind::Float {
+                let from = self.float(first + reg, reg as R);
+                self.asm.fmov(reg as R, from);
+            } else {
+                let to = ARGS[reg as usize];
+                let from = self.int(first + reg, to);
+                self.asm.mov(to, from);
             }
         }
         let bytes = objects * OBJECT_SIZE;
         if bytes > 0 {
-            self.object_address(OBJECTS, objects);
+            self.asm.add_bytes(OBJECTS, OBJECTS, bytes);
         }
         self.asm.bl(self.routines[function as usize]);
-        if bytes & 4095 > 0 {
-            self.asm.sub_number(OBJECTS, OBJECTS, bytes & 4095);
+        if bytes > 0 {
+            self.asm.sub_bytes(OBJECTS, OBJECTS, bytes);
         }
-        if bytes > 4095 {
-            self.asm.sub_pages(OBJECTS, OBJECTS, bytes >> 12);
-        }
-        self.asm.add_number(CALLS_LEFT, CALLS_LEFT, 1);
+        self.asm.adds_const(CALLS_LEFT, CALLS_LEFT, 1);
         match result(callee) {
             Some(Kind::Float) => self.put_float(first, 0),
-            Some(_) => self.put_int(first, 0),
+            Some(_) => self.put_int(first, RESULT),
             None => {}
         }
     }
 
     // --- Lists ---
 
-    /// Leave in `x17` the address of the list in an object register.
+    /// Leave in `B` the address of the list in an object register.
     fn list(&mut self, object: Reg) {
-        self.asm.ldr(17, OBJECTS, object * OBJECT_SIZE + 8);
+        self.asm.ldr(B, OBJECTS, object * OBJECT_SIZE + 8);
     }
 
     /// The same, only if nothing else holds the list.
     fn own_list(&mut self, object: Reg, shared: Label) {
         self.list(object);
-        self.asm.ldr(8, 17, self.layout.owners);
-        self.asm.subs_number(ZERO, 8, 1);
+        self.asm.ldr(C, B, self.layout.owners);
+        self.asm.cmp_const(C, 1);
         self.asm.b_if(If::NotEqual, shared);
     }
 
-    /// The position that an integer says, if the list in `x17` has it.
+    /// The position that an integer says, if the list in `B` has it.
     fn position_in_list(&mut self, reg: Reg, rare: Label) -> R {
-        let i = self.int(reg, 16);
-        self.asm.ldr(8, 17, self.layout.len);
-        self.asm.cmp(i, 8);
+        let i = self.int(reg, A);
+        self.asm.ldr(C, B, self.layout.len);
+        self.asm.cmp(i, C);
         self.asm.b_if(If::AtLeast, rare);
         i
     }
 
-    /// One more item in the list in `x17`, if it fits. Its position is in `x16`.
+    /// One more item in the list in `B`, if it fits. Its position is in `A`.
     fn push(&mut self, full: Label) {
-        self.asm.ldr(16, 17, self.layout.len);
-        self.asm.ldr(8, 17, self.layout.capacity);
-        self.asm.cmp(16, 8);
+        self.asm.ldr(A, B, self.layout.len);
+        self.asm.ldr(C, B, self.layout.capacity);
+        self.asm.cmp(A, C);
         self.asm.b_if(If::Equal, full);
-        self.asm.add_number(8, 16, 1);
-        self.asm.str(8, 17, self.layout.len);
+        self.asm.add_bytes(C, A, 1);
+        self.asm.str(C, B, self.layout.len);
     }
 
-    /// Leave in `x1` the address of the object at a position.
+    /// Leave in `PLACE` the address of the object at a position.
     fn object_in_list(&mut self, reg: Reg, rare: Label) {
         let i = self.position_in_list(reg, rare);
         self.item_address(i);
     }
 
     fn item_address(&mut self, i: R) {
-        self.asm.ldr(1, 17, self.layout.items);
-        self.asm.number(8, i64::from(OBJECT_SIZE));
-        self.asm.madd(1, i, 8, 1);
+        self.asm.ldr(PLACE, B, self.layout.items);
+        self.asm.add_items(PLACE, i, OBJECT_SIZE);
     }
 
     // --- Objects, by their address and an offset ---
@@ -929,43 +794,43 @@ impl Translator<'_> {
     /// it. This goes before any change, because then Rust starts again.
     fn release(&mut self, base: R, offset: u32, last: Label) {
         let empty = self.asm.label();
-        self.asm.ldr(16, base, offset);
-        self.asm.cbz(16, empty);
-        self.asm.ldr(17, base, offset + 8);
-        self.asm.ldr(8, 17, self.layout.owners);
-        self.asm.subs_number(8, 8, 1);
+        self.asm.ldr(A, base, offset);
+        self.asm.cbz(A, empty);
+        self.asm.ldr(B, base, offset + 8);
+        self.asm.ldr(C, B, self.layout.owners);
+        self.asm.subs_one(C, C);
         self.asm.b_if(If::Equal, last);
-        self.asm.str(8, 17, self.layout.owners);
+        self.asm.str(C, B, self.layout.owners);
         self.asm.land(empty);
     }
 
     /// Copy an object, which gets one more owner.
     fn share(&mut self, from: (R, u32), to: (R, u32)) {
         let empty = self.asm.label();
-        self.asm.ldr(16, from.0, from.1);
-        self.asm.cbz(16, empty);
-        self.asm.ldr(17, from.0, from.1 + 8);
-        self.asm.ldr(8, 17, self.layout.owners);
-        self.asm.add_number(8, 8, 1);
-        self.asm.str(8, 17, self.layout.owners);
+        self.asm.ldr(A, from.0, from.1);
+        self.asm.cbz(A, empty);
+        self.asm.ldr(B, from.0, from.1 + 8);
+        self.asm.ldr(C, B, self.layout.owners);
+        self.asm.add_bytes(C, C, 1);
+        self.asm.str(C, B, self.layout.owners);
         self.asm.land(empty);
         self.copy_object(from, to);
     }
 
     fn copy_object(&mut self, from: (R, u32), to: (R, u32)) {
         for word in (0..OBJECT_SIZE).step_by(8) {
-            self.asm.ldr(16, from.0, from.1 + word);
-            self.asm.str(16, to.0, to.1 + word);
+            self.asm.ldr(A, from.0, from.1 + word);
+            self.asm.str(A, to.0, to.1 + word);
         }
     }
 
-    /// Write a number at position `i` of the items in `x17`.
+    /// Write a number at position `i` of the items in `B`.
     fn store_item(&mut self, reg: Reg, i: R) {
         if let Home::Float(d) = self.plan.homes[reg as usize] {
-            self.asm.str_float_item(d, 17, i);
+            self.asm.str_float_item(d, B, i);
         } else {
-            let from = self.int(reg, 8);
-            self.asm.str_item(from, 17, i);
+            let from = self.int(reg, C);
+            self.asm.str_item(from, B, i);
         }
     }
 }

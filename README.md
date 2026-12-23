@@ -9,8 +9,8 @@ agents, with a Python/Ruby-flavored syntax, implemented in Rust.
 > See the [design](docs/design.md) for the goals and the decisions behind them.
 >
 > Today Aura checks types, proves contracts with Z3, and runs programs as
-> machine code on Apple Silicon and in its own virtual machine elsewhere. See
-> the [roadmap](docs/roadmap.md) for what comes next.
+> machine code on Apple Silicon and x86-64 (Linux and macOS), and in its own virtual
+> machine elsewhere. See the [roadmap](docs/roadmap.md) for what comes next.
 
 ## Quick start
 
@@ -126,7 +126,7 @@ Full documentation lives in [`docs/`](docs/):
 
 ## Status
 
-Milestones 1 to 10 are complete: numbers, strings, booleans, `let` / `var`
+Milestones 1 to 12 are complete: numbers, strings, booleans, `let` / `var`
 bindings, `if` / `else` and `while` as expressions, loop invariants, typed
 functions with recursion, a static type checker that reports
 every type error before running, errors with stable codes and positions
@@ -134,8 +134,8 @@ every type error before running, errors with stable codes and positions
 execution, and contracts (`requires` / `ensures` / `assert`) proven before the
 program runs, a bytecode compiler and VM, lists with `for`, `forall` and
 `exists`, maps, and functions for text, conversions and the standard input.
-Milestone 11, native code, is done for Apple Silicon, and x86-64 Linux is next. With
-milestone 12, `aura check --stops` finds where a program can stop with an error.
+Milestone 11 is native code, for Apple Silicon and x86-64. With milestone 12,
+`aura check --stops` finds where a program can stop with an error.
 See the [roadmap](docs/roadmap.md) for details. Run the tests with
 `cargo test`.
 

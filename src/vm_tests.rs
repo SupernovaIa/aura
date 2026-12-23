@@ -8,7 +8,7 @@ use crate::ast::Expr;
 use crate::diagnostic::{Code, Diagnostic};
 use crate::interpreter::Interpreter;
 use crate::verifier_tests::{Random, setting};
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(native)]
 use crate::native;
 use crate::bytecode::Program;
 use crate::{compiler, runtime, vm};
@@ -26,11 +26,11 @@ type Runner = fn(&Program, &mut dyn Read, &mut dyn Write) -> Result<(), runtime:
 
 const RUNNERS: &[(&str, Runner)] = &[
     ("the VM", vm::run),
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(native)]
     ("machine code", |program, input, out| {
         native::Code::new(program).expect("it fits").run(program, input, out)
     }),
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(native)]
     ("machine code with few registers", |program, input, out| {
         native::Code::small(program).expect("it fits").run(program, input, out)
     }),
@@ -187,9 +187,9 @@ fn a_function_can_be_large() {
     prints_compiled(&source, "12209\n");
 }
 
-/// Jumps with a condition reach 1 MB. The program still runs, in the VM.
+/// On Arm, jumps with a condition reach 1 MB. The program still runs, in the VM.
 #[test]
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(native, target_arch = "aarch64"))]
 fn code_that_is_too_long_is_left_to_the_vm() {
     let source = |lines| {
         format!("var n = 0\nfor i in 0..2 {{\n{}}}\nprint n", "  n = n * 3 // 7 + i\n".repeat(lines))
@@ -873,4 +873,22 @@ fn benchmark() {
         }
         println!();
     }
+}
+
+/// Dividing rounds down (D9), with every pair of signs and with nothing left.
+#[test]
+fn division_rounds_down() {
+    prints(
+        "\
+fn all(a: Int, b: Int) {
+  print [a // b, -a // b, a // -b, -a // -b, a // 3, -a // 3, a // 4, -a // 4]
+}
+all(7, 2)
+all(6, 2)
+all(1, 9223372036854775807)
+all(9223372036854775807, 1)",
+        "[3, -4, -4, 3, 2, -3, 1, -2]\n[3, -3, -3, 3, 2, -2, 1, -2]\n[0, -1, -1, 0, 0, -1, 0, -1]\n\
+         [9223372036854775807, -9223372036854775807, -9223372036854775807, 9223372036854775807, \
+         3074457345618258602, -3074457345618258603, 2305843009213693951, -2305843009213693952]\n",
+    );
 }

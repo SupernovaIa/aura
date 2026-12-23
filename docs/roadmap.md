@@ -163,13 +163,14 @@ Designed in D26:
 - [x] `input`
 - [x] All of them in contracts, except `input`
 
-## Milestone 11 — Native code
+## Milestone 11 — Native code (done)
 
 Stage 2 of D10, designed in D25.
 
 - [x] Decide Q9 (native backend): our own
 - [x] Native backend for Apple Silicon (D27)
-- [ ] Native backend for x86-64 Linux
+- [x] Native backend for x86-64, on Linux and Intel Macs (D29)
+- [x] Every test on the three machines at each push
 - Discarded: dropping the runtime checks that are proven. It gained nothing in
   most programs (D28)
 

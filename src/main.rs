@@ -14,7 +14,7 @@ mod ast;
 mod builtin;
 // On other machines, for now, nobody asks what an instruction does with its
 // registers.
-#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+#[cfg_attr(not(native), allow(dead_code))]
 mod bytecode;
 mod checker;
 mod compiler;
@@ -25,7 +25,7 @@ mod interpreter;
 mod lexer;
 // The only module with `unsafe` code.
 #[allow(unsafe_code)]
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(native)]
 mod native;
 mod object;
 mod parser;
@@ -187,11 +187,11 @@ fn run_program(
     input: &mut dyn io::Read,
     out: &mut dyn Write,
 ) -> Result<(), runtime::Stop> {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(native)]
     if !in_vm && let Some(code) = native::Code::new(program) {
         return code.run(program, input, out);
     }
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    #[cfg(not(native))]
     let _ = in_vm;
     vm::run(program, input, out)
 }

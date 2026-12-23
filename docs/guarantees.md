@@ -34,7 +34,7 @@ To trust a program you still need to read its contracts, but not its bodies.
   proven. Some of the tests write random programs, to check that the verifier's
   answers match what the programs do, and that the VM and the machine code do the
   same as a simpler interpreter.
-- **The machine code in particular** (on Apple Silicon). A mistake in it could
+- **The machine code in particular** (on Apple Silicon and x86-64). A mistake in it could
   corrupt memory, while the VM is written in Rust that can't. `aura run --vm`
   doesn't use it.
 - **Z3**, the solver that does the proving.

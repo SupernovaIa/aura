@@ -1187,7 +1187,25 @@ is needed after one waits in memory.
 the VM runs the program.
 
 **Tests on real machines.** GitHub Actions runs every test on Linux x86-64 and on Apple
-Silicon at each push, including the random programs in the four ways of D27.
+Silicon at each push, including the random programs in the four ways of D27. An Intel Mac
+runs them too.
+
+**Speed** on a Linux machine of GitHub Actions, measured as in D27:
+
+| Benchmark | VM | Machine code | Faster than the VM |
+|-----------|---:|-------------:|-------:|
+| calls     | 52.8 ms |  4.9 ms | 11x |
+| loops     | 39.3 ms |  3.9 ms | 10x |
+| primes    | 23.0 ms |  2.9 ms |  8x |
+| floats    | 44.4 ms |  3.0 ms | 15x |
+| lists     | 20.8 ms |  1.4 ms | 15x |
+| grid      | 45.7 ms |  6.5 ms |  7x |
+| memo      |  4.2 ms |  2.7 ms |  2x |
+| words     | 16.4 ms | 16.1 ms | same |
+| text      | 30.9 ms | 28.1 ms | same |
+| strings   | 13.5 ms | 13.3 ms | same |
+
+On Apple Silicon nothing changed: programs run as many instructions as before.
 
 ## Values (current)
 

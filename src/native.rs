@@ -1,14 +1,25 @@
 //! Native code (D25, D27): programs as machine code, written straight into
-//! memory and run from there. Today, for Apple Silicon.
+//! memory and run from there, on Apple Silicon and on x86-64.
 //!
 //! This is the only part of Aura with `unsafe` code: the machine does what the
 //! code says, and nothing checks a mistake here. That is why it leaves
 //! everything that isn't a number, a jump or a call to `Runtime::apply`, and
 //! why the tests compare it with the VM on random programs.
 
+#[cfg(any(test, target_arch = "aarch64"))]
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+mod arm;
 mod asm;
 mod plan;
 mod translate;
+#[cfg(any(test, target_arch = "x86_64"))]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+mod x86;
+
+#[cfg(target_arch = "aarch64")]
+use arm as machine;
+#[cfg(target_arch = "x86_64")]
+use x86 as machine;
 
 use std::ffi::c_void;
 use std::io::{Read, Write};
@@ -21,7 +32,7 @@ use crate::object::{Object, Table};
 use crate::runtime::{Failure, Runtime, Stop};
 
 /// What the machine code needs from Rust. It finds each field by its
-/// position. `x28` holds its address while the program runs.
+/// position. The register `CONTEXT` holds its address while the program runs.
 #[repr(C)]
 struct Context<'a> {
     /// The stack of Rust, to go back to it.
@@ -201,14 +212,20 @@ mod system {
     pub const WRITE: i32 = 2;
     pub const EXECUTE: i32 = 4;
     /// Private memory, with nothing in it.
+    #[cfg(target_os = "macos")]
     pub const NEW: i32 = 0x1002;
+    /// On Linux, also without asking whether there is enough for all of it.
+    #[cfg(target_os = "linux")]
+    pub const NEW: i32 = 0x4022;
 
     unsafe extern "C" {
         pub fn mmap(at: *mut c_void, size: usize, can: i32, kind: i32, file: i32, from: i64)
         -> *mut c_void;
         pub fn mprotect(at: *mut c_void, size: usize, can: i32) -> i32;
         pub fn munmap(at: *mut c_void, size: usize) -> i32;
-        /// Make the machine forget old code from these addresses.
+        /// Make the machine forget old code from these addresses. x86-64 does it
+        /// by itself.
+        #[cfg(target_arch = "aarch64")]
         pub fn sys_icache_invalidate(at: *mut c_void, size: usize);
     }
 }
@@ -266,15 +283,18 @@ impl Code {
     }
 
     fn with(program: &Program, small: bool) -> Option<Code> {
-        let translate::Code { words, stack } = translate::translate(program, &Layout::find()?, small)?;
-        let size = words.len() * 4;
-        let memory = Memory::new(size)?;
+        if !machine::Asm::can_run() {
+            return None;
+        }
+        let translate::Code { bytes, stack } = translate::translate(program, &Layout::find()?, small)?;
+        let memory = Memory::new(bytes.len())?;
         // SAFETY: the memory is new and has this size. It stops being writable
         // before it can run.
         unsafe {
-            ptr::copy_nonoverlapping(words.as_ptr(), memory.start.cast(), words.len());
-            memory.protect(0, size, system::READ | system::EXECUTE)?;
-            system::sys_icache_invalidate(memory.start, size);
+            ptr::copy_nonoverlapping(bytes.as_ptr(), memory.start.cast(), bytes.len());
+            memory.protect(0, bytes.len(), system::READ | system::EXECUTE)?;
+            #[cfg(target_arch = "aarch64")]
+            system::sys_icache_invalidate(memory.start, bytes.len());
         }
         // What the deepest calls need, some more for the Rust they call, and a
         // page at the end that stops whoever goes past it.
@@ -305,7 +325,7 @@ impl Code {
         };
         context.find_objects();
         let stack = self.stack.start.wrapping_byte_add(self.stack.size);
-        // SAFETY: the memory holds the code of `translate::enter`, which has
+        // SAFETY: the memory holds first the code of `Asm::enter`, which has
         // these arguments and leaves everything as Rust expects.
         unsafe {
             let enter: extern "C" fn(&mut Context, *mut c_void) =
