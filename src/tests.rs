@@ -15,12 +15,15 @@ fn describe(diagnostics: &[Diagnostic]) -> String {
         .join("\n")
 }
 
-/// Run a program and return what it printed.
+/// Run a program, in the tree-walker and in the VM, and return what it
+/// printed.
+#[track_caller]
 fn output(source: &str) -> String {
     let mut interpreter = Interpreter::capturing();
     if let Err(e) = crate::run(source, &mut interpreter) {
         panic!("program failed: {}\n--- source ---\n{}", describe(&e), source);
     }
+    assert_eq!(crate::vm_tests::same_in_the_vm(source).0, interpreter.output());
     interpreter.output().to_string()
 }
 
@@ -35,7 +38,14 @@ fn diagnostics(source: &str) -> Vec<Diagnostic> {
     let mut interpreter = Interpreter::capturing();
     match crate::run(source, &mut interpreter) {
         Ok(_) => panic!("program should have failed:\n{}", source),
-        Err(e) => e,
+        Err(e) => {
+            // The VM must stop in the same way. Not when a contract stops the
+            // program: the VM skips them, and it might never end.
+            if e[0].code.stage() == "runtime" {
+                crate::vm_tests::same_in_the_vm(source);
+            }
+            e
+        }
     }
 }
 
@@ -566,7 +576,7 @@ fn every_documented_example_gives_its_code() {
                 let items = crate::compile(example, &Interpreter::new());
                 let found = match items.map(|items| crate::verifier::verify(&items)) {
                     Ok(Err(crate::verifier::Failure::Program(found))) if code != "E303" => found,
-                    Ok(Err(crate::verifier::Failure::Solver(message))) => panic!("{}", message),
+                    Ok(Err(crate::verifier::Failure::Tool(message))) => panic!("{}", message),
                     _ => diagnostics(example),
                 };
                 assert_eq!(found[0].code.as_str(), code, "example:\n{}", example);

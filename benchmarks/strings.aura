@@ -1,0 +1,18 @@
+# Joining and comparing strings
+fn repeat(text: String, times: Int) -> String {
+  var out = ""
+  var i = 0
+  while i < times {
+    out = out + text
+    i = i + 1
+  }
+  out
+}
+
+var i = 0
+var equal = 0
+while i < 3000 {
+  if repeat("ab", 50) == repeat("ab", 50) { equal = equal + 1 }
+  i = i + 1
+}
+print equal

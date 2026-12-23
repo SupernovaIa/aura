@@ -7,7 +7,9 @@
 //!   aura fmt [--check] FILE... format files in place, or only report
 
 mod ast;
+mod bytecode;
 mod checker;
+mod compiler;
 mod contract;
 mod diagnostic;
 mod fmt;
@@ -17,13 +19,16 @@ mod parser;
 mod solver;
 mod token;
 mod verifier;
+mod vm;
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod verifier_tests;
+#[cfg(test)]
+mod vm_tests;
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 use ast::Expr;
@@ -104,15 +109,12 @@ fn cli(args: &[String]) -> ExitCode {
         Err(e) => return usage_error(&format!("Could not read '{}': {}", path, e)),
     };
 
-    let mut interpreter = Interpreter::new();
-    let result = compile(&source, &interpreter)
+    let result = compile(&source, &Interpreter::new())
         .map_err(verifier::Failure::Program)
         .and_then(|items| verifier::verify(&items).map(|()| items))
         .and_then(|items| {
             if command == "run" {
-                interpreter
-                    .run(&items)
-                    .map_err(|e| verifier::Failure::Program(vec![e]))?;
+                execute(&items)?;
             }
             Ok(())
         });
@@ -120,7 +122,7 @@ fn cli(args: &[String]) -> ExitCode {
         Ok(()) => Vec::new(),
         Err(verifier::Failure::Program(diagnostics)) => diagnostics,
         // Nothing is wrong with the program, so there is no diagnostic.
-        Err(verifier::Failure::Solver(message)) => {
+        Err(verifier::Failure::Tool(message)) => {
             eprintln!("error: {}", message);
             return ExitCode::from(USAGE_ERROR);
         }
@@ -135,6 +137,26 @@ fn cli(args: &[String]) -> ExitCode {
     } else {
         ExitCode::from(PROGRAM_ERRORS)
     }
+}
+
+/// Compile a verified program and run it in the VM.
+fn execute(items: &[Expr]) -> Result<(), verifier::Failure> {
+    let program = compiler::compile(items);
+    let stdout = io::stdout().lock();
+    // Someone watching wants each line at once; a file or a pipe, speed.
+    let result = if stdout.is_terminal() {
+        vm::run(&program, &mut io::LineWriter::new(stdout))
+    } else {
+        vm::run(&program, &mut io::BufWriter::with_capacity(64 * 1024, stdout))
+    };
+    result.map_err(|stop| match stop {
+        vm::Stop::Error(diagnostic) => verifier::Failure::Program(vec![diagnostic]),
+        // The reader left (`aura run x.aura | head`): nobody to tell.
+        vm::Stop::Output(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+            std::process::exit(i32::from(PROGRAM_ERRORS))
+        }
+        vm::Stop::Output(e) => verifier::Failure::Tool(format!("Could not write the output: {}", e)),
+    })
 }
 
 /// `aura fmt`: formats each file in place, or with `--check` only reports

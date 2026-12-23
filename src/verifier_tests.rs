@@ -15,7 +15,7 @@ fn verify(source: &str) -> Vec<Diagnostic> {
     match verifier::verify(&items) {
         Ok(()) => Vec::new(),
         Err(Failure::Program(diagnostics)) => diagnostics,
-        Err(Failure::Solver(message)) => panic!("{}\n{}", message, source),
+        Err(Failure::Tool(message)) => panic!("{}\n{}", message, source),
     }
 }
 
@@ -247,17 +247,26 @@ fn giving_up_is_not_a_counterexample() {
 // --- Random programs ---
 
 /// A small pseudo-random generator, so a failure can be repeated.
-struct Random(u64);
+pub struct Random(u64);
+
+/// A number from the environment, to run more random programs than usual.
+pub fn setting(name: &str, default: u64) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
 
 impl Random {
-    fn below(&mut self, n: u64) -> u64 {
+    pub fn new(seed: u64) -> Self {
+        Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    pub fn below(&mut self, n: u64) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         (self.0 >> 11) % n
     }
 
-    fn pick<'a>(&mut self, options: &[&'a str]) -> &'a str {
+    pub fn pick<'a>(&mut self, options: &[&'a str]) -> &'a str {
         options[self.below(options.len() as u64) as usize]
     }
 
@@ -412,10 +421,7 @@ fn broken_when_run(source: &str) -> Vec<(Code, i64, i64)> {
 /// `AURA_FUZZ=2000 AURA_SEED=7 cargo test random -- --nocapture` runs more.
 #[test]
 fn random_programs_behave_as_the_verifier_says() {
-    let setting = |name: &str, default: u64| {
-        std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
-    };
-    let mut random = Random(setting("AURA_SEED", 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut random = Random::new(setting("AURA_SEED", 1));
     let (mut proven, mut refuted, mut unknown) = (0, 0, 0);
     for _ in 0..setting("AURA_FUZZ", 60) {
         let source = random.program();

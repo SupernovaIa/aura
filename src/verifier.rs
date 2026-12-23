@@ -27,8 +27,9 @@ use crate::solver::{self, Answer, Question};
 pub enum Failure {
     /// Contracts that don't hold, or that the solver can't decide.
     Program(Vec<Diagnostic>),
-    /// Something is wrong with the solver, not with the program.
-    Solver(String),
+    /// Something around the program went wrong (Z3 is missing, say), not the
+    /// program itself.
+    Tool(String),
 }
 
 /// Prove every contract of a program that has passed the type checker.
@@ -54,7 +55,7 @@ pub fn verify(items: &[Expr]) -> Result<(), Failure> {
     claims.append(&mut verifier.claims);
 
     let questions: Vec<Question> = claims.iter_mut().map(Claim::question).collect();
-    let answers = solver::ask(&questions).map_err(Failure::Solver)?;
+    let answers = solver::ask(&questions).map_err(Failure::Tool)?;
 
     // The same clause can fail on several ways out: one error is enough.
     let mut seen = HashSet::new();
@@ -936,7 +937,7 @@ impl<'a> Verifier<'a> {
 }
 
 /// The names assigned anywhere inside an expression, once each.
-fn assignments(expr: &Expr, found: &mut Vec<String>) {
+pub fn assignments(expr: &Expr, found: &mut Vec<String>) {
     match &expr.kind {
         ExprKind::Int(_)
         | ExprKind::Float(_)

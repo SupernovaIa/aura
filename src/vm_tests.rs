@@ -1,0 +1,389 @@
+//! Tests of the compiler and the VM (D22): they must do exactly what the
+//! tree-walker does, down to where each error points.
+//!
+//! Every program in `tests.rs` runs in both (see `same_in_the_vm`). Here is
+//! what depends on how the compiler works, random programs, and a benchmark.
+
+use crate::ast::Expr;
+use crate::diagnostic::{Code, Diagnostic};
+use crate::interpreter::Interpreter;
+use crate::verifier_tests::{Random, setting};
+use crate::{compiler, vm};
+
+/// What a program prints, and the error that stops it.
+type Outcome = (String, Option<Diagnostic>);
+
+fn in_the_vm(items: &[Expr]) -> Outcome {
+    let mut out = Vec::new();
+    let error = match vm::run(&compiler::compile(items), &mut out) {
+        Ok(()) => None,
+        Err(vm::Stop::Error(diagnostic)) => Some(diagnostic),
+        Err(vm::Stop::Output(e)) => panic!("{}", e),
+    };
+    (String::from_utf8(out).unwrap(), error)
+}
+
+fn in_the_tree_walker(items: &[Expr]) -> Outcome {
+    // Without contracts: the VM leaves them to the verifier.
+    let mut interpreter = Interpreter::trusting();
+    let error = interpreter.run(items).err();
+    (interpreter.output().to_string(), error)
+}
+
+/// Run a program in both and compare. Returns what happened.
+#[track_caller]
+pub fn same_in_the_vm(source: &str) -> Outcome {
+    let items = match crate::compile(source, &Interpreter::new()) {
+        Ok(items) => items,
+        Err(e) => panic!("doesn't check: {}\n{}", e[0].message, source),
+    };
+    let expected = in_the_tree_walker(&items);
+    let got = in_the_vm(&items);
+    assert_eq!(got, expected, "(VM, then tree-walker)\n{}", source);
+    got
+}
+
+#[track_caller]
+fn prints(source: &str, expected: &str) {
+    assert_eq!(same_in_the_vm(source), (expected.to_string(), None));
+}
+
+#[test]
+fn a_left_side_keeps_its_value_when_the_right_one_assigns() {
+    prints("var x = 1\nprint x + {\n  x = 5\n  x\n}\nprint x", "6\n5\n");
+    prints("var x = 1\nx = x * 10 + {\n  x = 5\n  x\n} * x\nprint x", "35\n");
+    prints("var s = \"a\"\nprint s + {\n  s = \"b\"\n  s\n} + s", "abb\n");
+    prints("fn f(a: Int, b: Int) -> Int { a * 10 + b }\nvar x = 1\nprint f(x, {\n  x = 2\n  x\n})", "12\n");
+    prints("var x = 1\nif x < { \n  x = 0\n  x + 1\n} { print \"less\" } else { print \"not\" }", "not\n");
+}
+
+#[test]
+fn values_move_between_registers() {
+    prints("var a = 1\nvar b = 2\nlet t = a\na = b\nb = t\nprint a\nprint b", "2\n1\n");
+    prints("let a = 1\nvar b = a\nb = b + 1\nprint a\nprint b", "1\n2\n");
+    prints("let a = {\n  let b = 2\n  let c = 3\n  c\n}\nlet d = 4\nprint a\nprint d", "3\n4\n");
+    prints("var x = 1\nx = { x }\nx = if true { x } else { 0 }\nx = (x)\nprint x", "1\n");
+    prints("let n = nil\nlet m = { let k = n }\nprint n\nprint n == m\nprint n != nil", "nil\ntrue\nfalse\n");
+    prints("print if 1 < 2 { \"a\" } else { \"b\" }\nlet s = if 1 > 2 { \"a\" } else { \"b\" }\nprint s", "a\nb\n");
+}
+
+#[test]
+fn calls_mix_every_type() {
+    prints(
+        "fn f(a: Int, s: String, x: Float, n: Nil, c: Bool, t: String) -> String {\n  if c { return t + s }\n  let u = f(a - 1, t, x, n, a < 2, s + \".\")\n  print a\n  print x\n  u\n}\nprint 1 + 2 * 3\nprint f(3, \"x\", 0.5, nil, false, \"y\") + \"!\"",
+        "7\n1\n0.5\n2\n0.5\n3\n0.5\nx..y.!\n",
+    );
+}
+
+#[test]
+fn jumps_inside_expressions() {
+    prints("fn f(x: Int) -> Int {\n  let y = 1 + if x > 0 { x } else { return -1 }\n  y * 2\n}\nprint f(3)\nprint f(0)", "8\n-1\n");
+    prints("fn f(c: Bool) -> Int {\n  let d = c and { return 1 }\n  if d { 2 } else { 3 }\n}\nprint f(true)\nprint f(false)", "1\n3\n");
+    prints("fn f(c: Bool) -> Int {\n  if c or { return 1 } { 2 } else { 3 }\n}\nprint f(true)\nprint f(false)", "2\n1\n");
+    prints("fn f() -> Int {\n  while { return 7 } {}\n  8\n}\nprint f()", "7\n");
+    prints("var i = 0\nwhile true {\n  i = i + 1\n  let j = i * if i == 2 { continue } else if i > 3 { break } else { 10 }\n  print j\n}\nprint i", "10\n30\n4\n");
+}
+
+#[test]
+fn a_value_is_safe_when_the_other_branch_jumps_away() {
+    prints("fn f(c: Bool) -> Int {\n  0 - if c { 2 } else { return 1 }\n}\nprint f(true)\nprint f(false)", "-2\n1\n");
+    prints("fn f(c: Bool) -> Int {\n  0 - if c { return 1 } else { 2 }\n}\nprint f(true)\nprint f(false)", "1\n-2\n");
+    prints("fn f(c: Bool) -> String {\n  let s = if c { \"a\" } else { return \"b\" }\n  let t = \"c\"\n  s + t\n}\nprint f(true)\nprint f(false)", "ac\nb\n");
+}
+
+#[test]
+fn numbers_at_the_limits() {
+    let (max, min) = (i64::MAX, "(-9223372036854775807 - 1)");
+    for source in [
+        format!("print {max} + 1"),
+        format!("var x = {max}\nprint x - -1"),
+        format!("let m = {min}\nprint m\nprint m // -1"),
+        format!("let m = {min}\nprint m // 2\nprint -m"),
+        format!("let m = {min}\nprint m - 1"),
+        format!("print {max} * 2"),
+        "print 3000000000 * 3000000000\nprint 3000000000 * 4000000000".to_string(),
+        "let a = 1\nprint a - -2147483648\nprint a + 2147483648\nprint a < 2147483648\nprint 2147483648 < a".to_string(),
+        "let z = 0\nprint 1 // z".to_string(),
+        "let z = 0\nprint 1 / z".to_string(),
+        "let z = 0.0\nprint 1 // z".to_string(),
+        "let h = 1e308 * 10.0\nprint h\nprint h - h\nprint h - h == h - h\nif h - h < 1.0 { print 1 }".to_string(),
+        "print -0.0\nprint 0.0 == -0.0\nprint -7 // 2\nprint 7 // -2\nprint -7.5 // 2\nprint 1 == 1.0".to_string(),
+    ] {
+        same_in_the_vm(&source);
+    }
+}
+
+#[test]
+fn deep_calls_stop_at_the_same_place() {
+    let source = "fn down(n: Int) -> Int {\n  if n == 0 { 0 } else { 1 + down(n - 1) }\n}\nprint down(9999)";
+    let items = crate::compile(source, &Interpreter::new()).unwrap();
+    assert_eq!(in_the_vm(&items), ("9999\n".to_string(), None));
+    let items = crate::compile(&source.replace("9999", "10000"), &Interpreter::new()).unwrap();
+    assert_eq!(in_the_vm(&items).1.unwrap().code, Code::E304);
+}
+
+// --- Random programs ---
+
+const TYPES: [&str; 4] = ["Int", "Float", "Bool", "String"];
+
+/// Writes programs that use every type, with blocks, assignments and jumps
+/// in the middle of expressions.
+struct Writer {
+    random: Random,
+    /// The variables in scope: name, type and whether they can change.
+    names: Vec<(String, usize, bool)>,
+    count: usize,
+    /// How many functions can be called: only earlier ones, so calls end.
+    functions: Vec<([usize; 3], usize)>,
+    returns: Option<usize>,
+    in_loop: bool,
+}
+
+impl Writer {
+    fn name(&mut self, ty: usize, mutable: bool) -> String {
+        self.count += 1;
+        let name = format!("v{}", self.count);
+        self.names.push((name.clone(), ty, mutable));
+        name
+    }
+
+    fn known(&mut self, ty: usize, mutable: bool) -> Option<String> {
+        let names: Vec<&str> = self
+            .names
+            .iter()
+            .filter(|(_, other, can_change)| *other == ty && (*can_change || !mutable))
+            .map(|(name, _, _)| name.as_str())
+            .collect();
+        (!names.is_empty()).then(|| self.random.pick(&names).to_string())
+    }
+
+    fn literal(&mut self, ty: usize) -> String {
+        let options: &[&str] = match ty {
+            0 => &["0", "1", "2", "-1", "7", "-3", "5000000000", "9223372036854775807"],
+            1 => &["0.0", "0.5", "-2.0", "3.25", "1e300"],
+            2 => &["true", "false"],
+            _ => &["\"\"", "\"a\"", "\"é\\n\""],
+        };
+        self.random.pick(options).to_string()
+    }
+
+    fn expr(&mut self, ty: usize, depth: u32) -> String {
+        if depth == 0 || self.random.below(5) == 0 {
+            return match self.known(ty, false) {
+                Some(name) if self.random.below(4) > 0 => name,
+                _ => self.literal(ty),
+            };
+        }
+        let d = depth - 1;
+        match self.random.below(12) {
+            0 | 1 => {
+                let condition = self.expr(2, d);
+                let (a, b) = (self.branch(ty, d), self.branch(ty, d));
+                format!("(if {} {} else {})", condition, a, b)
+            }
+            2 => format!("({})", self.branch(ty, d)),
+            3 | 4 => {
+                let callable: Vec<usize> = (0..self.functions.len())
+                    .filter(|&i| self.functions[i].1 == ty)
+                    .collect();
+                if callable.is_empty() {
+                    return self.expr(ty, d);
+                }
+                let i = callable[self.random.below(callable.len() as u64) as usize];
+                let args = self.functions[i].0.map(|ty| self.expr(ty, d));
+                format!("f{}({})", i, args.join(", "))
+            }
+            _ => match ty {
+                0 => {
+                    let op = self.random.pick(&["+", "-", "*", "//", "+", "-"]);
+                    match self.random.below(8) {
+                        0 => format!("(-{})", self.expr(0, d)),
+                        _ => format!("({} {} {})", self.expr(0, d), op, self.expr(0, d)),
+                    }
+                }
+                1 => {
+                    let op = self.random.pick(&["+", "-", "*", "/", "//"]);
+                    let (a, b) = match self.random.below(3) {
+                        0 => (0, 1),
+                        1 => (1, 0),
+                        _ => (1, 1),
+                    };
+                    format!("({} {} {})", self.expr(a, d), op, self.expr(b, d))
+                }
+                2 => match self.random.below(6) {
+                    0 => format!("(not {})", self.expr(2, d)),
+                    1 | 2 => {
+                        let op = self.random.pick(&["and", "or"]);
+                        format!("({} {} {})", self.expr(2, d), op, self.expr(2, d))
+                    }
+                    3 => {
+                        let ty = self.random.below(4) as usize;
+                        let op = self.random.pick(&["==", "!="]);
+                        format!("({} {} {})", self.expr(ty, d), op, self.expr(ty, d))
+                    }
+                    _ => {
+                        let op = self.random.pick(&["<", "<=", ">", ">=", "==", "!="]);
+                        let (a, b) = match self.random.below(4) {
+                            0 => (0, 1),
+                            1 => (1, 1),
+                            _ => (0, 0),
+                        };
+                        format!("({} {} {})", self.expr(a, d), op, self.expr(b, d))
+                    }
+                },
+                _ => format!("({} + {})", self.expr(3, d), self.expr(3, d)),
+            },
+        }
+    }
+
+    /// `{ ... value }`, or sometimes a branch that jumps away.
+    fn branch(&mut self, ty: usize, depth: u32) -> String {
+        let scope = self.names.len();
+        let mut out = String::from("{\n");
+        if self.random.below(2) == 0 {
+            out.push_str(&self.items(1, depth));
+        }
+        match (self.random.below(12), self.returns) {
+            (0, Some(result)) => out.push_str(&format!("return {}", self.expr(result, depth))),
+            (1, _) if self.in_loop => out.push_str(self.random.pick(&["break", "continue"])),
+            _ => out.push_str(&self.expr(ty, depth)),
+        }
+        self.names.truncate(scope);
+        out + "\n}"
+    }
+
+    fn items(&mut self, count: u64, depth: u32) -> String {
+        let mut out = String::new();
+        for _ in 0..count {
+            let ty = self.random.below(4) as usize;
+            let item = match self.random.below(if depth == 0 { 6 } else { 9 }) {
+                0 | 1 => {
+                    let value = self.expr(ty, depth);
+                    let mutable = self.random.below(3) > 0;
+                    let keyword = if mutable { "var" } else { "let" };
+                    format!("{} {} = {}", keyword, self.name(ty, mutable), value)
+                }
+                2..=4 => match self.known(ty, true) {
+                    Some(name) => format!("{} = {}", name, self.expr(ty, depth)),
+                    None => format!("print {}", self.expr(ty, depth)),
+                },
+                5 => format!("print {}", self.expr(ty, depth)),
+                6 => format!("if {} {}", self.expr(2, depth - 1), self.block(depth - 1)),
+                7 => format!(
+                    "if {} {} else {}",
+                    self.expr(2, depth - 1),
+                    self.block(depth - 1),
+                    self.block(depth - 1)
+                ),
+                _ => {
+                    // The counter can't be assigned by anything else.
+                    self.count += 1;
+                    let i = format!("i{}", self.count);
+                    self.names.push((i.clone(), 0, false));
+                    let was_in_loop = std::mem::replace(&mut self.in_loop, true);
+                    let body = self.block(depth - 1);
+                    self.in_loop = was_in_loop;
+                    self.names.pop();
+                    let and = match self.random.below(3) {
+                        0 => format!(" and {}", self.expr(2, depth - 1)),
+                        _ => String::new(),
+                    };
+                    let body = body.replacen('{', &format!("{{\n{i} = {i} + 1"), 1);
+                    format!("var {i} = 0\nwhile {i} < {}{and} {body}", self.random.below(4))
+                }
+            };
+            out.push_str(&item);
+            out.push('\n');
+        }
+        out
+    }
+
+    fn block(&mut self, depth: u32) -> String {
+        let scope = self.names.len();
+        let count = 1 + self.random.below(2);
+        let items = self.items(count, depth);
+        self.names.truncate(scope);
+        format!("{{\n{}}}", items)
+    }
+
+    fn program(&mut self) -> String {
+        let mut out = String::new();
+        self.functions.clear();
+        for i in 0..self.random.below(4) as usize {
+            let params: [usize; 3] = std::array::from_fn(|_| self.random.below(4) as usize);
+            let result = self.random.below(4) as usize;
+            self.names = (0..3).map(|p| (format!("p{}", p), params[p], false)).collect();
+            self.returns = Some(result);
+            let (items, value) = (self.items(2, 2), self.expr(result, 2));
+            out.push_str(&format!(
+                "fn f{}(p0: {}, p1: {}, p2: {}) -> {} {{\n{}{}\n}}\n",
+                i, TYPES[params[0]], TYPES[params[1]], TYPES[params[2]], TYPES[result], items, value
+            ));
+            self.functions.push((params, result));
+        }
+        self.names.clear();
+        self.returns = None;
+        out.push_str(&self.items(6, 3));
+        // Every variable, to see any register written by mistake.
+        for (name, _, _) in std::mem::take(&mut self.names) {
+            out.push_str(&format!("print {}\n", name));
+        }
+        out
+    }
+}
+
+/// `AURA_FUZZ=100000 AURA_SEED=7 cargo test --release random_programs_run -- --nocapture`
+/// runs more.
+#[test]
+fn random_programs_run_the_same() {
+    let mut writer = Writer {
+        random: Random::new(setting("AURA_SEED", 1)),
+        names: Vec::new(),
+        count: 0,
+        functions: Vec::new(),
+        returns: None,
+        in_loop: false,
+    };
+    let (mut whole, mut stopped) = (0, 0);
+    for _ in 0..setting("AURA_FUZZ", 1000) {
+        writer.count = 0;
+        match same_in_the_vm(&writer.program()).1 {
+            None => whole += 1,
+            Some(_) => stopped += 1,
+        }
+    }
+    println!("{} ran to the end, {} stopped with an error", whole, stopped);
+    assert!(whole > 0 && stopped > 0);
+}
+
+// --- Speed ---
+
+/// `cargo test --release benchmark -- --ignored --nocapture`
+#[test]
+#[ignore = "slow, and only means something with --release"]
+fn benchmark() {
+    let programs = [
+        ("calls", include_str!("../benchmarks/calls.aura")),
+        ("loops", include_str!("../benchmarks/loops.aura")),
+        ("primes", include_str!("../benchmarks/primes.aura")),
+        ("floats", include_str!("../benchmarks/floats.aura")),
+        ("strings", include_str!("../benchmarks/strings.aura")),
+    ];
+    println!("{:<10}{:>14}{:>10}{:>10}", "", "tree-walker", "VM", "faster");
+    for (name, source) in programs {
+        let items = crate::compile(source, &Interpreter::new()).ok().unwrap();
+        let time = |run: fn(&[Expr]) -> Outcome| {
+            let (mut best, mut outcome) = (f64::MAX, None);
+            for _ in 0..3 {
+                let start = std::time::Instant::now();
+                outcome = Some(run(&items));
+                best = best.min(start.elapsed().as_secs_f64());
+            }
+            (best, outcome)
+        };
+        let (tree, expected) = time(in_the_tree_walker);
+        let (vm, got) = time(in_the_vm);
+        assert_eq!(got, expected);
+        println!("{:<10}{:>12.0}ms{:>8.1}ms{:>9.0}x", name, tree * 1e3, vm * 1e3, tree / vm);
+    }
+}

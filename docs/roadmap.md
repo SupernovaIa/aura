@@ -121,18 +121,20 @@ Stage 2 of D12, designed in D19 and D20.
 - [x] Random programs, to compare the verifier with the interpreter
 - [x] [A page](guarantees.md) on what Aura guarantees and what it trusts
 
-## Milestone 8 — Bytecode compiler and VM (next)
+## Milestone 8 — Bytecode compiler and VM ✅ (done)
 
-Stage 1 of D10. The tree-walker stays as the reference implementation.
+Stage 1 of D10, designed in D22. The tree-walker stays as the reference
+implementation and runs the REPL.
 
-- [ ] Bytecode format and VM in Rust
-- [ ] Compiler from the typed AST to bytecode
-- [ ] Differential tests: VM output must match the tree-walker
-- [ ] Overflow and division by zero as implicit obligations (D12); drop the
-      runtime check when proven
-- [ ] Benchmarks, to measure the speed-up
+- [x] Bytecode format and VM in Rust
+- [x] Compiler from the AST to bytecode
+- [x] Differential tests: VM output and errors must match the tree-walker,
+      also on random programs
+- [x] Benchmarks: 5 to 23 times faster
+- [x] Measure what dropping proven checks would give: too little in a VM, so
+      it moves to milestone 10
 
-## Milestone 9 — Richer data
+## Milestone 9 — Richer data (next)
 
 - [ ] Decide Q10 (memory model)
 - [ ] Lists and dictionaries / maps
@@ -145,13 +147,16 @@ Stage 2 of D10.
 
 - [ ] Decide Q9 (native backend)
 - [ ] Native backend
+- [ ] Overflow and division by zero as implicit obligations (D12); drop the
+      runtime check when proven
 - [ ] Standard library basics (`len`, `input`, type conversions, ...)
 
 ## Known problems
 
-- [ ] Deep recursion inside nested blocks and expressions can overflow the
-      native stack and crash before the 10,000-call limit reports `E304`.
-      Seen in debug builds; older than milestone 6.
+- [ ] In the REPL, deep recursion inside nested blocks and expressions can
+      overflow the native stack and crash before the 10,000-call limit reports
+      `E304`. Seen in debug builds. `aura run` isn't affected: the VM doesn't
+      use the native stack for calls.
 
 ## Ideas parking lot
 

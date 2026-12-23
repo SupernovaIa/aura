@@ -13,8 +13,7 @@ for every possible input, not only the ones you tried:
 - **That the program ends.** A function that never returns never breaks its
   `ensures`, and neither does one that calls itself forever.
 - **That it never stops with an error.** Overflow, division by zero, ordering
-  a NaN and too many nested calls still stop the program at runtime. A clause
-  whose numbers don't fit in 128 bits does too (`E405`).
+  a NaN and too many nested calls still stop the program at runtime.
 - **Anything you didn't write.** A function without an `ensures` promises
   nothing. A `requires` that no value can meet makes the rest of its contract
   meaningless: the function can never be called.
@@ -26,9 +25,10 @@ To trust a program you still need to read its contracts, but not its bodies.
 ## What you have to trust
 
 - **Aura itself**: the parser, the type checker, the verifier's translation of
-  the program and the interpreter. They are tested, not proven. One of the
-  tests writes random programs and checks that the verifier and the
-  interpreter agree.
+  the program, the compiler and the VM. They are tested, not proven. Some of
+  the tests write random programs, to check that the verifier's answers match
+  what the programs do, and that the VM does the same as a simpler
+  interpreter.
 - **Z3**, the solver that does the proving.
 - **The Rust compiler, the operating system and the processor.**
 

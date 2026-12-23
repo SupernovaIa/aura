@@ -1,0 +1,12 @@
+# Nested loops with Int arithmetic
+var total = 0
+var i = 0
+while i < 2000 {
+  var j = 0
+  while j < 1000 {
+    total = total + i * j - (i + j) // 3
+    j = j + 1
+  }
+  i = i + 1
+}
+print total

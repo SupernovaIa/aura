@@ -431,7 +431,8 @@ Fix the body. Change the contract only if it promises the wrong thing.
 ## E405 — Number too large to check a contract
 
 Integers in a contract are exact (D19). At runtime they are computed with 128
-bits, and this one doesn't fit. No sum or product of two `Int`s gets there.
+bits, and this one doesn't fit. Only the REPL gives this error: `aura run`
+proves contracts first and doesn't evaluate them. No sum or product of two `Int`s gets there.
 
 ```aura
 fn cube(x: Int)

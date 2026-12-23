@@ -8,8 +8,8 @@ agents, with a Python/Ruby-flavored syntax, implemented in Rust.
 > [Rattle](https://github.com/anthropics/rattle), at a much smaller scale.
 > See the [design](docs/design.md) for the goals and the decisions behind them.
 >
-> Today Aura checks types, proves contracts with Z3 and runs programs with a
-> tree-walking interpreter (milestone 7); the compiler is on the
+> Today Aura checks types, proves contracts with Z3, compiles to bytecode
+> and runs it in a virtual machine (milestone 8). Native code is on the
 > [roadmap](docs/roadmap.md).
 
 ## Quick start
@@ -86,19 +86,19 @@ Full documentation lives in [`docs/`](docs/):
 - [Language Guide](docs/language-guide.md) — a tour of the language
 - [Grammar](docs/grammar.md) — syntax reference and grammar
 - [Errors](docs/errors.md) — every error code, with an example and a fix
-- [Architecture](docs/architecture.md) — how the interpreter is built
+- [Architecture](docs/architecture.md) — how Aura is built
 - [Guarantees](docs/guarantees.md) — what a verified program promises, and what it trusts
 - [Roadmap](docs/roadmap.md) — what's done and what's next
 
 ## Status
 
-Milestones 1 to 7 are complete: numbers, strings, booleans, `let` / `var`
+Milestones 1 to 8 are complete: numbers, strings, booleans, `let` / `var`
 bindings, `if` / `else` and `while` as expressions, loop invariants, typed
 functions with recursion, a static type checker that reports
 every type error before running, errors with stable codes and positions
 (also as JSON), `aura check`, `aura fmt`, an Agent Skill, a REPL and file
 execution, and contracts (`requires` / `ensures` / `assert`) proven before the
-program runs. Next is a bytecode compiler and VM.
+program runs, and a bytecode compiler and VM. Next are lists and maps.
 See the [roadmap](docs/roadmap.md) for details. Run the tests with
 `cargo test`.
 

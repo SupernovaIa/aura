@@ -1,6 +1,6 @@
 //! Tree-walking interpreter: evaluates the AST directly.
 //!
-//! It stays as Aura's reference implementation once the compiler exists (D10),
+//! It runs the REPL, and it is the reference the VM is tested against (D22),
 //! so it keeps its own runtime type checks even though the checker runs first
 //! (D17).
 
@@ -129,6 +129,18 @@ fn internal(span: Span, message: impl Into<String>) -> Signal {
     )
 }
 
+pub fn too_many_calls(name: &str, span: Span) -> Diagnostic {
+    Diagnostic::new(
+        Code::E304,
+        span,
+        format!(
+            "Too many nested calls (more than {}) while calling '{}'",
+            MAX_CALL_DEPTH, name
+        ),
+    )
+    .with_help("check that the recursion reaches a case that stops it")
+}
+
 struct Binding {
     value: Value,
     mutable: bool,
@@ -143,6 +155,8 @@ pub struct Interpreter {
     functions: HashMap<String, Rc<Function>>,
     /// How many calls are in progress.
     depth: usize,
+    /// Skip contracts, as the VM does (used by tests to compare them).
+    trusting: bool,
     /// When set, `print` writes here instead of stdout (used by tests).
     captured: Option<String>,
 }
@@ -153,6 +167,7 @@ impl Default for Interpreter {
             scopes: vec![HashMap::new()],
             functions: HashMap::new(),
             depth: 0,
+            trusting: false,
             captured: None,
         }
     }
@@ -169,6 +184,14 @@ impl Interpreter {
         Interpreter {
             captured: Some(String::new()),
             ..Interpreter::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub fn trusting() -> Self {
+        Interpreter {
+            trusting: true,
+            ..Interpreter::capturing()
         }
     }
 
@@ -458,16 +481,7 @@ impl Interpreter {
         }
 
         if self.depth >= MAX_CALL_DEPTH {
-            return Err(Diagnostic::new(
-                Code::E304,
-                span,
-                format!(
-                    "Too many nested calls (more than {}) while calling '{}'",
-                    MAX_CALL_DEPTH, name
-                ),
-            )
-            .with_help("check that the recursion reaches a case that stops it")
-            .into());
+            return Err(too_many_calls(name, span).into());
         }
 
         // A function sees only its parameters and the other functions (D16):
@@ -544,6 +558,9 @@ impl Interpreter {
 
     /// Whether a contract clause or an invariant holds in the current scope.
     fn holds(&self, clause: &Expr) -> Result<bool, Diagnostic> {
+        if self.trusting {
+            return Ok(true);
+        }
         contract::holds(clause, &|name| {
             self.lookup(name).map(|binding| binding.value.clone())
         })

@@ -1,28 +1,30 @@
 # Architecture
 
-Aura is a **tree-walking interpreter**: source text is turned into a tree of
-nodes (the AST), and the interpreter executes the program by walking that tree
-directly. There is no bytecode and no compilation step — this is the simplest
-design that runs real programs, which makes it ideal for learning.
-
-> **Where this is heading.** This page describes the code as it is today.
-> Aura is moving to a compiled design: a bytecode VM (D10) as the backend. The tree-walker stays as the
-> reference implementation. See [design.md](design.md).
+Source text becomes a tree of nodes (the AST). The tree is checked and
+verified, compiled to bytecode, and the bytecode runs in a virtual machine.
+The REPL runs the tree directly, with a **tree-walking interpreter** that is
+also the reference the VM is tested against. See [design.md](design.md) for
+the reasons.
 
 ## The pipeline
 
 ```
 source text
-    │
+    │ Lexer
     ▼
-┌───────┐ Vec<Token> ┌────────┐ Vec<Expr> ┌─────────┐ ok ┌──────────┐ ok ┌─────────────┐
-│ Lexer │ ─────────▶ │ Parser │ ────────▶ │ Checker │ ─▶ │ Verifier │ ─▶ │ Interpreter │
-└───────┘            └────────┘           └─────────┘    └──────────┘    └─────────────┘
-                                               │           │      ▲             │
-                                               ▼           ▼      ▼             ▼
-                                          type errors  contract   Z3       side effects
-                                         (all at once)  errors            (print, state)
+  tokens
+    │ Parser
+    ▼
+   AST ──▶ Checker ──▶ type errors (all at once)
+    │         │ ok
+    │         ▼
+    │      Verifier ◀──▶ Z3 ──▶ contract errors
+    │         │ ok
+    ▼         ▼
+      Compiler ──▶ bytecode ──▶ VM ──▶ output, or a runtime error
 ```
+
+In the REPL, the AST goes from the checker straight to the interpreter.
 
 ## Modules
 
@@ -38,10 +40,14 @@ source text
 | `src/solver.rs`       | Runs `z3`, asks the questions and reads the answers and counterexamples. |
 | `src/diagnostic.rs`   | Positions and spans, the error codes, and how errors print: for people (Rust style) or as JSON. |
 | `src/fmt.rs`          | `aura fmt`: prints the AST back out in the one layout, putting the comments back in place. |
-| `src/interpreter.rs`  | Walks the AST and evaluates it. Owns the variable environment and the `Value` type. |
+| `src/compiler.rs`     | From the AST to bytecode (D22): picks registers and typed instructions. |
+| `src/bytecode.rs`     | The instructions, and what a compiled program is. |
+| `src/vm.rs`           | Runs bytecode. |
+| `src/interpreter.rs`  | The tree-walker, for the REPL and the tests: walks the AST and evaluates it. Owns the variable environment and the `Value` type. |
 | `src/main.rs`         | CLI entry point: file runner and REPL.                    |
 | `src/tests.rs`        | End-to-end tests: Aura source in, printed output or error out (`cargo test`). |
 | `src/verifier_tests.rs` | Programs that must prove, broken versions that must not, and random programs. |
+| `src/vm_tests.rs`     | The VM against the tree-walker, also on random programs, and the benchmark. |
 | `tests/cli.rs`        | Tests of the `aura` command: subcommands, `--json` and exit codes. |
 | `tests/programs.rs`   | Runs every program in `tests/programs/` and compares its output and diagnostics with the `.out` and `.err.json` next to it. |
 | `skills/aura/`        | The Aura Agent Skill. Its examples are checked by `src/tests.rs`. |
@@ -132,6 +138,35 @@ comes with the counterexample.
 To try the verifier on many more random programs than the tests do:
 `AURA_FUZZ=600 AURA_SEED=7 cargo test random -- --nocapture`.
 
+### The compiler and the VM
+
+The compiler walks the AST once. Registers work like a stack: a variable
+takes the next free one until its block ends, and a value needed on the way
+goes above the variables and is released when it has been used. `expr` returns
+where the value ended up, which avoids copies: reading a variable gives its
+own register, and `x = x + 1` writes straight into `x`.
+
+The delicate case is an expression that changes a variable that was already
+read, as in `x + { x = 5  x }`. The left side is copied first if the right one
+contains an assignment.
+
+Conditions compile to jumps, not to values: `if a < b and c` needs no `Bool`
+in a register. A loop's condition goes after its body, so each turn takes one
+jump.
+
+The VM keeps the registers of all calls in one array, and a call only moves
+where its part starts. It uses no native stack, so deep recursion ends in
+`E304`, never in a crash. Every instruction has a span next to it, which is
+where a runtime error points.
+
+To compare the VM and the tree-walker on many more random programs, and to
+measure them:
+
+```sh
+AURA_FUZZ=100000 AURA_SEED=7 cargo test --release random_programs_run -- --nocapture
+cargo test --release benchmark -- --ignored --nocapture
+```
+
 ### The formatter
 
 `aura fmt` lexes with `tokenize_with_comments`, which keeps the comments
@@ -164,7 +199,7 @@ point at where the value comes from (`Expr::value_span`): the last item of a
 block, not the whole block.
 
 The lexer and the parser stop at their first error, the checker collects all
-of them, and the interpreter stops at the first runtime error. `main` prints
+of them, and the VM and the interpreter stop at the first runtime error. `main` prints
 them all to standard error, either in Rust's style (`diagnostic::render`) or
 as one JSON document (`diagnostic::to_json`), and exits with `1`; a misused
 command exits with `2`. Standard output only carries what the program
@@ -182,7 +217,7 @@ checker should have caught them first, so reaching one is a bug.
 
 ## Why this shape?
 
-The lexer/parser/interpreter split mirrors how most real language
-implementations are organized, so the concepts transfer. Starting with a
-tree-walker (rather than a bytecode VM or a native compiler) keeps every stage
-small and independently testable while still running real programs.
+Each stage does one thing and can be tested alone, as in most language
+implementations. Keeping the tree-walker next to the VM costs little and pays
+for itself: two implementations that must agree catch mistakes that tests
+written by hand miss.

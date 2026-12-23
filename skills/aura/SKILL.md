@@ -23,7 +23,7 @@ error has a stable code.
    at the first one, so check again after fixing it. Follow `help` when it is
    there.
 4. Run `aura run prog.aura`. Standard output carries only what the program
-   prints; runtime errors (`E3xx`, `E405`) go to standard error.
+   prints; runtime errors (`E3xx`) go to standard error.
 5. Run `aura fmt prog.aura` before handing the file over. There are no style
    options.
 
