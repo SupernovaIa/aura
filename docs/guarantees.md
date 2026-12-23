@@ -13,7 +13,7 @@ for every possible input, not only the ones you tried:
 - **That the program ends.** A function that never returns never breaks its
   `ensures`, and neither does one that calls itself forever.
 - **That it never stops with an error.** Overflow, division by zero, an
-  index out of range, a missing key, ordering a NaN and too many nested calls
+  index out of range, a missing key, a text that isn't a number, ordering a NaN and too many nested calls
   still stop the program at runtime.
 - **Anything you didn't write.** A function without an `ensures` promises
   nothing. A `requires` that no value can meet makes the rest of its contract

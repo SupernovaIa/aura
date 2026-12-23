@@ -1,0 +1,49 @@
+# D26 — text, numbers and the input. Try it with:
+#   printf 'ana 3\nluis x\nana 4\n' | aura run examples/text.aura
+
+let price = 12.5
+print "The price is " + str(price) + " euros"  # The price is 12.5 euros
+print int("42") + 1                            # 43
+print int(2.9)                                 # 2
+
+# Not every text is a number, so ask first
+let word = "forty"
+print if is_int(word) { int(word) } else { 0 }  # 0
+
+# A list of parts, and back
+let parts = split("2026-12-23", "-")
+print parts             # ["2026", "12", "23"]
+print join(parts, "/")  # 2026/12/23
+
+# With an empty separator, the characters
+fn reversed(s: String) -> String {
+  let letters = split(s, "")
+  var out = letters
+  for i, letter in letters { out[len(letters) - 1 - i] = letter }
+  join(out, "")
+}
+
+print reversed("aura")  # arua
+
+# The caller has to know that it is a number
+fn double(s: String) -> String
+  requires is_int(s)
+{
+  str(int(s) * 2)
+}
+
+print double("21")  # 42
+
+# Add up the number after each name, and skip the lines that aren't like that
+var totals: [String: Int] = [:]
+for line in input() {
+  let fields = split(line, " ")
+  if len(fields) == 2 and is_int(fields[1]) {
+    let name = fields[0]
+    let before = if name in totals { totals[name] } else { 0 }
+    totals[name] = before + int(fields[1])
+  } else {
+    print "skipped: " + line
+  }
+}
+for name in keys(totals) { print name + ": " + str(totals[name]) }

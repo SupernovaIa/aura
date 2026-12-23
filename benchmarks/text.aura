@@ -1,0 +1,17 @@
+# Text: numbers to text and back, splitting and joining
+
+fn sum(line: String) -> Int {
+  var total = 0
+  for part in split(line, ",") {
+    if is_int(part) { total = total + int(part) }
+  }
+  total
+}
+
+var total = 0
+for round in 0..200 {
+  var parts: [String] = []
+  for i in 0..1000 { parts = parts + [str(i * round)] }
+  total = total + sum(join(parts, ","))
+}
+print total

@@ -9,7 +9,8 @@
 
 use std::rc::Rc;
 
-use crate::ast::{BUILT_IN, BinaryOp, Expr, ExprKind, Header, LogicalOp, Type, UnaryOp};
+use crate::ast::{BinaryOp, Expr, ExprKind, Header, LogicalOp, Type, UnaryOp};
+use crate::builtin;
 use crate::diagnostic::{Code, Diagnostic, Span};
 use crate::fmt::{binary_symbol, logical_symbol};
 use crate::interpreter::{Interpreter, Value, missing_key, out_of_range, put};
@@ -48,7 +49,8 @@ fn collect(expr: &Expr, found: &mut Vec<Diagnostic>) {
                 collect(value, found);
             });
         }
-        ExprKind::Call { name, args: parts } if BUILT_IN.contains(&name.as_str()) => {
+        ExprKind::Call { name, .. } if name == "input" => "read the input",
+        ExprKind::Call { name, args: parts } if builtin::is_built_in(name) => {
             return parts.iter().for_each(|part| collect(part, found));
         }
         ExprKind::Quantifier { header, body, .. } => {
@@ -66,7 +68,7 @@ fn collect(expr: &Expr, found: &mut Vec<Diagnostic>) {
     };
     found.push(
         Diagnostic::new(Code::E401, expr.span, format!("A contract can't {}", what))
-            .with_help("use only values, names, arithmetic, comparisons, `and`, `or`, `not`, `in`, `len`, `keys`, `forall` and `exists`"),
+            .with_help("use only values, names, arithmetic, comparisons, `and`, `or`, `not`, `in`, `forall`, `exists` and the functions Aura brings, such as `len`"),
     );
 }
 
@@ -352,6 +354,16 @@ fn term(expr: &Expr, lookup: Names) -> Result<Term, Diagnostic> {
             match term(&args[0], lookup)? {
                 Term::Other(map @ Value::Map(..)) => map.keys(),
                 _ => return Err(internal(span, "`keys` takes a map")),
+            }
+        }
+        ExprKind::Call { name, args } if !args.is_empty() => {
+            let mut values = Vec::new();
+            for arg in args {
+                values.push(stored(arg, lookup)?);
+            }
+            match builtin::call(name, &values, args[0].span) {
+                Some(result) => return Ok(result?.into()),
+                None => return Err(internal(span, "This can't be part of a contract")),
             }
         }
         ExprKind::Quantifier { all, header, body } => {

@@ -81,6 +81,15 @@ ages["ada"] = 36               # adds the key, or changes its value
 let age = if "bob" in ages { ages["bob"] } else { 0 }
 for name in keys(ages) { print name }
 
+# Text: `str` of anything; `int` and `float` of a String, asking first
+print "total: " + str(count)
+let n = if is_int("42") { int("42") } else { 0 }
+let parts = split("a,b", ",")  # ["a", "b"]; split(s, "") gives the characters
+print join(parts, " and ")
+
+# The lines of the standard input, all at once: `aura run prog.aura < data.txt`
+for line in input() { print line }
+
 # `forall` and `exists`, in contracts, invariants and asserts only
 fn max(xs: [Int]) -> Int
   requires len(xs) > 0
@@ -125,7 +134,10 @@ The rules that matter:
 - `==` and `!=` take two values of the same type, or two numbers.
   `< <= > >=` take numbers only.
 - `+` adds numbers, or joins two strings or two lists. Nothing converts automatically:
-  there is no number-to-string conversion.
+  use `str(x)`, `int(x)` and `float(x)`.
+- `int(s)` takes only digits with an optional `-`; `float(s)` also a point and an
+  exponent. No spaces. `int` of a Float drops its decimals.
+- `input()` gives the same list every time. It can't ask and wait for an answer.
 - Functions live at the top level only, in any order (a call may come before
   the declaration). A function sees its parameters and the other functions,
   never variables declared outside it. Parameters are immutable. Calls are
@@ -143,7 +155,10 @@ The rules that matter:
   added in. `keys(m)` is a list, and the only way to go through a map. Keys can't be
   removed. `in` works on maps, not on lists.
 - A `for` reads its list once, at the start. Its names can't be assigned.
-- `print expr` is the only output.
+- `print expr` is the only output. To put several things on a line, join them:
+  `print name + ": " + str(n)`.
+- Strings have no index and no order (`<`). For a character or a length, go through
+  `split(s, "")`.
 
 ## Contracts
 
@@ -151,8 +166,9 @@ The rules that matter:
   Several clauses must all hold. They are proven before the program runs, for
   every input.
 - A clause, like a loop `invariant`, is a `Bool` formula: values, names,
-  arithmetic, comparisons, `and`, `or`, `not`, lists, maps, `in`, `len`,
-  `keys`, `forall`, `exists`.
+  arithmetic, comparisons, `and`, `or`, `not`, `in`, lists, maps, `forall`,
+  `exists`, and Aura's own functions (`len`, `keys`, `is_int`, `split`...) except
+  `input`.
   No other calls, `if` or blocks. For "if a then b", write `not a or b`.
 - It sees only the parameters and, in an `ensures`, `result`. Its integers
   never overflow.
@@ -195,7 +211,11 @@ really happen:
 | `x = 1` to create `x` | `let x = 1` or `var x = 1` | E201 |
 | `let` for something you reassign | `var` | E207 |
 | `if count { ... }` | `if count > 0 { ... }` | E205 |
-| `"total: " + 3` | print the text and the number separately | E203 |
+| `"total: " + 3` | `"total: " + str(3)` | E203 |
+| `int(line)` with any `line` | `if is_int(line) { int(line) } else { ... }` | E308 |
+| `len(s)` with a String | `len(split(s, ""))` | E218 |
+| `s.split(",")` | `split(s, ",")` | E101 |
+| `print a, b` | `print str(a) + " " + str(b)` | E106 |
 | `1 == "1"` | compare values of the same type | E204 |
 | `let s = if c { 1 }` | `let s = if c { 1 } else { 0 }` | E211 |
 | `if c { 1 } else { "one" }` | the same type in both branches | E210 |
@@ -222,8 +242,8 @@ really happen:
 
 ## Not in Aura yet
 
-Slices, removing items from a list or keys from a map, string conversion or formatting,
-`%`, reading input, function values, `match` and modules are planned but don't exist. Don't
+Slices, removing items from a list or keys from a map, ordering strings, files,
+command arguments, `%`, function values, `match` and modules are planned but don't exist. Don't
 invent them: if a task needs one, say so.
 
 ## Error codes

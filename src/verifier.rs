@@ -23,9 +23,11 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::ast::{BUILT_IN, BinaryOp, Expr, ExprKind, Function, Header, LogicalOp, Type, UnaryOp};
+use crate::ast::{BinaryOp, Expr, ExprKind, Function, Header, LogicalOp, Type, UnaryOp};
+use crate::builtin;
 use crate::contract;
 use crate::diagnostic::{Code, Diagnostic, Pos, Span};
+use crate::interpreter::Value;
 use crate::solver::{self, Answer, Question};
 
 pub enum Failure {
@@ -235,6 +237,51 @@ impl Term {
     fn nil() -> Self {
         // All `nil`s are equal, so any constant does.
         Term::new("true", Type::Nil)
+    }
+
+    /// The value, when it is one written in the program.
+    fn value(&self) -> Option<Value> {
+        match self.ty {
+            Type::Int => i64::try_from(self.number()?).ok().map(Value::Int),
+            Type::Float => {
+                let (number, sign) = match self.smt.strip_prefix("(fp.neg ") {
+                    Some(rest) => (rest.strip_suffix(')')?, -1.0),
+                    None => (self.smt.as_str(), 1.0),
+                };
+                let bits = number.strip_prefix("((_ to_fp 11 53) #x")?.strip_suffix(')')?;
+                let bits = u64::from_str_radix(bits, 16).ok()?;
+                Some(Value::Float(sign * f64::from_bits(bits)))
+            }
+            Type::Bool => self.smt.parse().ok().map(Value::Bool),
+            Type::String => {
+                let text = self.smt.strip_prefix('"')?.strip_suffix('"')?;
+                // More than Z3's characters: see `string`.
+                let whole = !text.contains("\\u{2ffff}");
+                whole.then(|| Value::Str(solver::unescape(&text.replace("\"\"", "\""))))
+            }
+            Type::List(ty) => {
+                let items = self.items.as_ref()?;
+                let values: Option<Vec<Value>> =
+                    items.iter().map(|item| Term::new(item.clone(), *ty).value()).collect();
+                Some(Value::List(*ty, Rc::new(values?)))
+            }
+            _ => None,
+        }
+    }
+
+    /// The term of a value.
+    fn known(value: &Value) -> Term {
+        match value {
+            Value::Int(n) if *n < 0 => Term::new(format!("(- {})", n.unsigned_abs()), Type::Int),
+            Value::Int(n) => Term::new(n.to_string(), Type::Int),
+            Value::Float(x) => float(*x),
+            Value::Str(s) => string(s),
+            Value::Bool(b) => Term::new(b.to_string(), Type::Bool),
+            Value::List(ty, items) => {
+                list(items.iter().map(|item| Term::known(item).smt).collect(), *ty)
+            }
+            _ => unreachable!("no function about text gives this"),
+        }
     }
 
     /// The value of an `Int` written as a number.
@@ -697,6 +744,153 @@ fn promote(term: &Term) -> String {
     }
 }
 
+/// The functions about text, of which the solver only knows what `about_text`
+/// and `text_facts` say. `str` isn't here: there is one for each type.
+const TEXTS: [(&str, &str); 8] = [
+    ("is_int_", "(String) Bool"),
+    ("int_of_", "(String) Int"),
+    ("is_float_", "(String) Bool"),
+    ("float_of_", "(String) (_ FloatingPoint 11 53)"),
+    ("truncate_", "((_ FloatingPoint 11 53)) Int"),
+    ("split_", "(String String) (Seq_ String)"),
+    ("join_", "((Seq_ String) String) String"),
+    ("input_", "() (Seq_ String)"),
+];
+
+/// Declare the functions about text that a question mentions.
+fn declare_texts(script: &str, goal: &str) -> String {
+    let mut found = String::new();
+    for (name, ty) in TEXTS {
+        let mention = match name {
+            "input_" => name.to_string(),
+            _ => format!("({} ", name),
+        };
+        if script.contains(&mention) || goal.contains(&mention) {
+            found.push_str(&format!("(declare-fun {} {})\n", name, ty));
+        }
+    }
+    let mut sorts: Vec<&str> = Vec::new();
+    for text in [script, goal] {
+        for rest in text.split("(|str ").skip(1) {
+            let sort = rest.split('|').next().unwrap_or("");
+            if !sorts.contains(&sort) {
+                sorts.push(sort);
+            }
+        }
+    }
+    for sort in sorts {
+        found.push_str(&format!("(declare-fun |str {}| ({}) String)\n", sort, sort));
+    }
+    found
+}
+
+/// A call to one of the functions about text: what must be true for it to work,
+/// and its result. With values written in the program, the result is known.
+fn about_text(name: &str, args: &[Term]) -> (String, Term) {
+    let known: Option<Vec<Value>> = args.iter().map(Term::value).collect();
+    if let Some(known) = known
+        && let Some(result) = builtin::call(name, &known, Span::default())
+    {
+        let failed = || ("false".to_string(), Term::new("0", Type::Int));
+        return match result {
+            Ok(value) => ("true".to_string(), Term::known(&value)),
+            Err(_) if name == "float" => ("false".to_string(), float(0.0)),
+            Err(_) => failed(),
+        };
+    }
+    let (a, ty) = (&args[0].smt, args[0].ty);
+    let one = |function: &str, result: Type| Term::new(format!("({} {})", function, a), result);
+    match (name, ty) {
+        ("str", Type::String) => ("true".to_string(), args[0].clone()),
+        ("str", Type::Bool) => {
+            let text = format!("(ite {} \"true\" \"false\")", a);
+            ("true".to_string(), Term::new(text, Type::String))
+        }
+        ("str", ty) => {
+            let works = if ty == Type::Int { in_range(a) } else { "true".to_string() };
+            (works, one(&format!("|str {}|", sort(ty)), Type::String))
+        }
+        ("int", Type::Float) => {
+            // The limits are exact as Floats, and one past the highest Int.
+            let limit = i64::MIN as f64;
+            let works = format!("(and (fp.leq {} {a}) (fp.lt {a} {}))", float(limit).smt, float(-limit).smt);
+            (works, one("truncate_", Type::Int))
+        }
+        ("int", _) => (one("is_int_", Type::Bool).smt, one("int_of_", Type::Int)),
+        ("float", Type::Int) => (in_range(a), Term::new(promote(&args[0]), Type::Float)),
+        ("float", _) => (one("is_float_", Type::Bool).smt, one("float_of_", Type::Float)),
+        ("is_int", _) => ("true".to_string(), one("is_int_", Type::Bool)),
+        ("is_float", _) => ("true".to_string(), one("is_float_", Type::Bool)),
+        _ => {
+            let result = if name == "join" { Type::String } else { Type::list(Type::String) };
+            let value = format!("({}_ {} {})", name, a, args[1].smt);
+            ("true".to_string(), Term::new(value, result))
+        }
+    }
+}
+
+/// What is always true of the result of a function about text.
+fn text_facts(name: &str, args: &[Term], result: &Term) -> Vec<String> {
+    let r = &result.smt;
+    match (name, args[0].ty) {
+        ("str", Type::Int) => vec![
+            format!("(is_int_ {})", r),
+            format!("(= (int_of_ {}) {})", r, args[0].smt),
+        ],
+        ("int", Type::String) => {
+            vec![format!("(=> (is_int_ {}) {})", args[0].smt, in_range(r))]
+        }
+        ("split", _) => vec![
+            format!("(<= 0 (size {}) {})", r, i64::MAX),
+            format!("(or (= {} \"\") (<= 1 (size {})))", args[1].smt, r),
+            format!("(= (join_ {} {}) {})", r, args[1].smt, args[0].smt),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// What is always true of the calls to functions about text in a clause. Not of
+/// those inside a `forall` or an `exists`, which are about many values at once.
+fn clause_facts(expr: &Expr, names: &dyn Fn(&str) -> Term, facts: &mut Vec<String>) {
+    match &expr.kind {
+        ExprKind::Grouping(inner) | ExprKind::Unary { right: inner, .. } => {
+            clause_facts(inner, names, facts);
+        }
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Logical { left, right, .. }
+        | ExprKind::Index { list: left, index: right } => {
+            clause_facts(left, names, facts);
+            clause_facts(right, names, facts);
+        }
+        ExprKind::List { items, .. } => {
+            items.iter().for_each(|item| clause_facts(item, names, facts));
+        }
+        ExprKind::Map { pairs, .. } => {
+            for (key, value) in pairs {
+                clause_facts(key, names, facts);
+                clause_facts(value, names, facts);
+            }
+        }
+        ExprKind::Call { name, args } => {
+            args.iter().for_each(|arg| clause_facts(arg, names, facts));
+            let terms: Vec<Term> = args.iter().map(|arg| formula(arg, names).1).collect();
+            if name != "len" && name != "keys" {
+                let (_, result) = about_text(name, &terms);
+                if result.value().is_none() {
+                    facts.extend(text_facts(name, &terms, &result));
+                }
+            }
+        }
+        ExprKind::Quantifier { header, .. } => {
+            clause_facts(&header.over, names, facts);
+            if let Some(end) = &header.end {
+                clause_facts(end, names, facts);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// An operation: what must be true for it to work at runtime (besides an
 /// `Int` result being in range), and its result.
 fn binary(left: &Term, op: BinaryOp, right: &Term) -> (String, Term) {
@@ -916,6 +1110,17 @@ fn formula(expr: &Expr, names: &dyn Fn(&str) -> Term) -> (String, Term) {
             let (key, value) = *types.get().expect("the checker knows them");
             (works, pairs(terms, Type::map(key, value)))
         }
+        ExprKind::Call { name, args } if name != "len" && name != "keys" => {
+            let mut works = fine();
+            let mut terms = Vec::new();
+            for arg in args {
+                let (arg_works, term) = formula(arg, names);
+                works = and(&works, &arg_works);
+                terms.push(term);
+            }
+            let (text_works, value) = about_text(name, &terms);
+            (and(&works, &text_works), value)
+        }
         ExprKind::Call { name, args } => {
             let (works, value) = formula(&args[0], names);
             (works, if name == "keys" { keys(&value) } else { len(&value) })
@@ -1066,11 +1271,15 @@ impl<'a> Verifier<'a> {
     }
 
     /// A clause as one formula, with the names in scope and maybe `result`.
-    fn clause(&self, clause: &Expr, result: Option<&Term>) -> String {
-        let (works, value) = formula(clause, &|name| match result {
+    fn clause(&mut self, clause: &Expr, result: Option<&Term>) -> String {
+        let names = |name: &str| match result {
             Some(result) if name == "result" => result.clone(),
             _ => self.lookup(name),
-        });
+        };
+        let (works, value) = formula(clause, &names);
+        let mut facts = Vec::new();
+        clause_facts(clause, &names, &mut facts);
+        facts.into_iter().for_each(|fact| self.assume(fact));
         and(&works, &value.smt)
     }
 
@@ -1092,8 +1301,12 @@ impl<'a> Verifier<'a> {
                 .find(|(other, _)| other == name)
                 .map(|(_, term)| term.clone())
         };
-        let (works, value) = formula(clause, &|name| find(name).expect("checked before"));
+        let term = |name: &str| find(name).expect("checked before");
+        let (works, value) = formula(clause, &term);
         let goal = and(&works, &value.smt);
+        let mut facts = Vec::new();
+        clause_facts(clause, &term, &mut facts);
+        facts.into_iter().for_each(|fact| self.assume(fact));
 
         let shown: Vec<(String, Term)> = contract::names(clause)
             .into_iter()
@@ -1114,6 +1327,8 @@ impl<'a> Verifier<'a> {
         for fact in &self.state.facts {
             script.push_str(&format!("(assert {})\n", fact));
         }
+        let texts = declare_texts(&script, &goal);
+        script.insert_str(0, &texts);
         let mentions = |words: [&str; 2]| {
             words.iter().any(|word| script.contains(word) || goal.contains(word))
         };
@@ -1136,7 +1351,7 @@ impl<'a> Verifier<'a> {
             help,
             names: shown,
             params,
-            loose: !fixed && (self.state.loose || converts),
+            loose: !fixed && (self.state.loose || converts) || !texts.is_empty(),
         });
         self.assume(goal);
     }
@@ -1399,7 +1614,29 @@ impl<'a> Verifier<'a> {
                 let (key, value) = *types.get().expect("the checker knows them");
                 Some(pairs(terms, Type::map(key, value)))
             }
-            ExprKind::Call { name, args } if BUILT_IN.contains(&name.as_str()) => {
+            ExprKind::Call { name, .. } if name == "input" => {
+                // The same one every time.
+                Some(self.checked("true".to_string(), Term::new("input_", Type::list(Type::String))))
+            }
+            ExprKind::Call { name, args } if builtin::is_built_in(name) && name != "len" && name != "keys" => {
+                let mut terms = Vec::new();
+                for arg in args {
+                    let term = self.expr(arg)?;
+                    terms.push(self.named(term));
+                }
+                let (works, value) = about_text(name, &terms);
+                let known = value.value().is_some();
+                let value = self.checked(works, value);
+                if known {
+                    return Some(value);
+                }
+                let value = self.named(value);
+                for fact in text_facts(name, &terms, &value) {
+                    self.assume(fact);
+                }
+                Some(value)
+            }
+            ExprKind::Call { name, args } if name == "len" || name == "keys" => {
                 let value = self.expr(&args[0])?;
                 let value = self.named(value);
                 let result = if name == "keys" { keys(&value) } else { len(&value) };

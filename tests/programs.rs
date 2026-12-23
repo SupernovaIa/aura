@@ -2,6 +2,7 @@
 //! `aura run --json` and must match:
 //!
 //! - `NAME.out`: what it prints (no file means it prints nothing);
+//! - `NAME.in`: what it reads (no file means nothing);
 //! - `NAME.err.json`: its diagnostics (no file means none, and exit 0).
 //!
 //! The examples in `examples/` must also run cleanly. To write the expected
@@ -10,10 +11,15 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 fn aura_run(dir: &Path, file: &str) -> (String, String, Option<i32>) {
+    let input = match fs::File::open(dir.join(file).with_extension("in")) {
+        Ok(file) => file.into(),
+        Err(_) => Stdio::null(),
+    };
     let out = Command::new(env!("CARGO_BIN_EXE_aura"))
+        .stdin(input)
         .args(["run", "--json", file])
         .current_dir(dir)
         .output()

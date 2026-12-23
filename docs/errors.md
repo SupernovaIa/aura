@@ -476,12 +476,35 @@ Ask first: `if name in ages { ages[name] } else { 0 }`. In a function, a
 `requires name in ages` leaves it to the caller. Assigning needs nothing:
 `ages[name] = 1` adds the key.
 
+## E308 — Not a number
+
+`int` and `float` turn a String into a number, and this one isn't written as
+one: digits with an optional `-`, and for `float` also a decimal point and an
+exponent. There can't be spaces or a `+`, and the number has to fit. `int` of a
+`Float` also fails when it is too large, or a NaN.
+
+```aura
+print int("12 apples")
+```
+
+Ask first: `if is_int(s) { int(s) } else { 0 }`. In a function, a
+`requires is_int(s)` leaves it to the caller.
+
+## E309 — The input can't be read
+
+`input()` gives the lines of the standard input. It fails when they aren't
+UTF-8 text, and always in the REPL, where the standard input is what you type.
+It has no example, since it doesn't depend on the program.
+
+Put the program in a file and give it the input:
+`aura run prog.aura < data.txt`.
+
 ## E401 — Not allowed in a contract
 
 A `requires`, an `ensures` or an `invariant` is a formula: values, names,
 arithmetic, comparisons, `and`, `or`, `not`, `in`, parentheses, lists, maps,
-`len`, `keys`, `forall` and `exists`. It can't call other functions or contain
-blocks, `if` or `while` (D19).
+`forall`, `exists` and the functions that Aura brings, except `input`. It can't
+call other functions or contain blocks, `if` or `while` (D19).
 
 ```aura
 fn double(x: Int) -> Int { x * 2 }

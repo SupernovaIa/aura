@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::ast::{BinaryOp, Expr, ExprKind, Function, Header, LogicalOp, Type, UnaryOp};
+use crate::builtin;
 use crate::bytecode::{Instr, Program, Reg, Routine};
 use crate::diagnostic::Span;
 use crate::verifier::assignments;
@@ -396,12 +397,8 @@ impl<'a> Compiler<'a> {
                     Type::Bool => Instr::PrintBool(self.reg(value, span)),
                     Type::String => Instr::PrintText(self.reg(value, span)),
                     Type::List(_) | Type::Map(_) => {
-                        let types = &mut self.shared.types;
-                        let ty = types.iter().position(|ty| *ty == value.ty).unwrap_or_else(|| {
-                            types.push(value.ty);
-                            types.len() - 1
-                        });
-                        Instr::PrintList(self.reg(value, span), ty as u32)
+                        let ty = self.shown_type(value.ty);
+                        Instr::PrintList(self.reg(value, span), ty)
                     }
                 };
                 self.emit(instr, span);
@@ -586,6 +583,14 @@ impl<'a> Compiler<'a> {
                 self.drop_lists(&[map], before, value, span);
                 Some(value)
             }
+            ExprKind::Call { name, .. } if name == "input" => {
+                let (d, value) = self.target(Type::list(Type::String), into);
+                self.emit(Instr::Input(d), span);
+                Some(value)
+            }
+            ExprKind::Call { name, args } if builtin::is_built_in(name) => {
+                self.about_text(name, args, into)
+            }
             ExprKind::Call { name, args } => {
                 let window = self.taken;
                 for arg in args {
@@ -606,6 +611,58 @@ impl<'a> Compiler<'a> {
                 Some(self.fresh(return_type))
             }
         }
+    }
+
+    /// A call to one of the functions about text.
+    fn about_text(&mut self, name: &str, args: &[Expr], into: Option<Reg>) -> Eval {
+        let before = self.taken;
+        let span = args[0].span;
+        let (first, second) = match args {
+            [first, second] => self.sides(first, second)?,
+            _ => (self.expr(&args[0], None)?, NIL),
+        };
+        if (name, first.ty) == ("str", Type::String) {
+            return Some(self.settle(first, before, into, span));
+        }
+        let a = self.reg(first, span);
+        self.taken = before;
+        let result = match name {
+            "str" | "join" => Type::String,
+            "split" => Type::list(Type::String),
+            "float" => Type::Float,
+            "int" => Type::Int,
+            _ => Type::Bool,
+        };
+        let (d, value) = self.target(result, into);
+        let instr = match (name, first.ty, second.at) {
+            ("str", Type::Int, _) => Instr::TextOfInt(d, a),
+            ("str", Type::Float, _) => Instr::TextOfFloat(d, a),
+            ("str", Type::Bool, _) => Instr::TextOfBool(d, a),
+            ("str", ty, _) => Instr::TextOfList(d, a, self.shown_type(ty)),
+            ("int", Type::Float, _) => Instr::IntOfFloat(d, a),
+            ("int", ..) => Instr::IntOfText(d, a),
+            ("float", Type::Int, _) => Instr::ToFloat(d, a),
+            ("float", ..) => Instr::FloatOfText(d, a),
+            ("is_int", ..) => Instr::IsInt(d, a),
+            ("is_float", ..) => Instr::IsFloat(d, a),
+            ("split", _, At::Reg(b)) => Instr::Split(d, a, b),
+            ("join", _, At::Reg(b)) => Instr::JoinAll(d, a, b),
+            _ => unreachable!("the checker made sure"),
+        };
+        self.emit(instr, span);
+        self.drop_lists(&[first], before, value, span);
+        Some(value)
+    }
+
+    /// Where a type is in the program, for the instructions that turn a list or a
+    /// map into text.
+    fn shown_type(&mut self, ty: Type) -> u32 {
+        let types = &mut self.shared.types;
+        let i = types.iter().position(|other| *other == ty).unwrap_or_else(|| {
+            types.push(ty);
+            types.len() - 1
+        });
+        i as u32
     }
 
     /// `keep`, for a value that may already be where the caller asked.

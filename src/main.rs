@@ -7,6 +7,7 @@
 //!   aura fmt [--check] FILE... format files in place, or only report
 
 mod ast;
+mod builtin;
 mod bytecode;
 mod checker;
 mod compiler;
@@ -144,10 +145,11 @@ fn execute(items: &[Expr]) -> Result<(), verifier::Failure> {
     let program = compiler::compile(items);
     let stdout = io::stdout().lock();
     // Someone watching wants each line at once; a file or a pipe, speed.
+    let input = &mut io::stdin().lock();
     let result = if stdout.is_terminal() {
-        vm::run(&program, &mut io::LineWriter::new(stdout))
+        vm::run(&program, input, &mut io::LineWriter::new(stdout))
     } else {
-        vm::run(&program, &mut io::BufWriter::with_capacity(64 * 1024, stdout))
+        vm::run(&program, input, &mut io::BufWriter::with_capacity(64 * 1024, stdout))
     };
     result.map_err(|stop| match stop {
         vm::Stop::Error(diagnostic) => verifier::Failure::Program(vec![diagnostic]),

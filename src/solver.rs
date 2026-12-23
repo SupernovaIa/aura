@@ -313,7 +313,7 @@ fn float(parts: &[&str]) -> Option<f64> {
 }
 
 /// Z3 writes special characters as `\u{e9}`.
-fn unescape(text: &str) -> String {
+pub fn unescape(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
     while let Some(i) = rest.find("\\u{") {

@@ -44,7 +44,7 @@ pub enum Instr {
     FloorDivFloat(Reg, Reg, Reg),
     NegateFloat(Reg, Reg),
 
-    Join(Reg, Reg, Reg), // of strings
+    Join(Reg, Reg, Reg), // `a + b` with strings
 
     // Lists. An index out of range stops the program. Changing a list that
     // something else also holds changes a copy.
@@ -92,6 +92,21 @@ pub enum Instr {
     PutNumber(Reg, Reg, Reg),
     PutObject(Reg, Reg, Reg),
     Keys(Reg, Reg),
+
+    // Text. Converting stops the program if there is no such number.
+    TextOfInt(Reg, Reg),
+    TextOfFloat(Reg, Reg),
+    TextOfBool(Reg, Reg),
+    TextOfList(Reg, Reg, u32), // and its type, as in `PrintList`
+    IntOfText(Reg, Reg),
+    IntOfFloat(Reg, Reg),
+    FloatOfText(Reg, Reg),
+    IsInt(Reg, Reg),
+    IsFloat(Reg, Reg),
+    Split(Reg, Reg, Reg),
+    JoinAll(Reg, Reg, Reg), // `join`, of a list
+    /// The lines of the input.
+    Input(Reg),
 
     /// Forget an object nobody will use, so it doesn't count as an owner.
     Drop(Reg),
@@ -152,6 +167,6 @@ pub struct Program {
     /// The functions and, last, the code at the top level.
     pub routines: Vec<Routine>,
     pub constants: Vec<Rc<str>>,
-    /// The types of the lists it prints.
+    /// The types of the lists and maps it turns into text.
     pub types: Vec<Type>,
 }

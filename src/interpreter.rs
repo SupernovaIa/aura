@@ -10,6 +10,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use crate::ast::{BinaryOp, Expr, ExprKind, Function, Header, LogicalOp, Type, UnaryOp};
+use crate::builtin;
 use crate::checker::Global;
 use crate::contract;
 use crate::diagnostic::{Code, Diagnostic, Span};
@@ -224,6 +225,8 @@ pub struct Interpreter {
     trusting: bool,
     /// When set, `print` writes here instead of stdout (used by tests).
     captured: Option<String>,
+    /// What `input` reads. The REPL has none: its input is the program.
+    input: Option<String>,
 }
 
 impl Default for Interpreter {
@@ -234,6 +237,7 @@ impl Default for Interpreter {
             depth: 0,
             trusting: false,
             captured: None,
+            input: None,
         }
     }
 }
@@ -248,6 +252,7 @@ impl Interpreter {
     pub fn capturing() -> Self {
         Interpreter {
             captured: Some(String::new()),
+            input: Some(crate::vm_tests::INPUT.to_string()),
             ..Interpreter::default()
         }
     }
@@ -685,6 +690,25 @@ impl Interpreter {
         }
         if let ("keys", [map]) = (name, args) {
             return Ok(self.evaluate(map)?.keys());
+        }
+        if name == "input" {
+            return match &self.input {
+                Some(input) => Ok(builtin::texts(builtin::lines(input))),
+                None => Err(builtin::no_input("in the REPL it is what you type", span)
+                    .with_help("put the program in a file: `aura run prog.aura < data.txt`")
+                    .into()),
+            };
+        }
+        if builtin::is_built_in(name) {
+            let mut values = Vec::new();
+            for arg in args {
+                values.push(self.evaluate(arg)?);
+            }
+            let result = args.first().and_then(|arg| builtin::call(name, &values, arg.span));
+            return match result {
+                Some(result) => Ok(result?),
+                None => Err(internal(span, format!("Wrong arguments for `{}`", name))),
+            };
         }
         let function = match self.functions.get(name) {
             Some(function) => Rc::clone(function),

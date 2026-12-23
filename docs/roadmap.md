@@ -132,7 +132,7 @@ implementation and runs the REPL.
       also on random programs
 - [x] Benchmarks: 5 to 23 times faster
 - [x] Measure what dropping proven checks would give: too little in a VM, so
-      it moves to milestone 10
+      it moves to native code
 
 ## Milestone 9 — Richer data (done)
 
@@ -154,14 +154,14 @@ Maps, designed in D24:
 - [x] Clauses about strings without Z3's theory of strings, which gave up on them
 - [x] Random programs with maps, for the verifier and the VM
 
-## Milestone 10 — Library
+## Milestone 10 — Library (done)
 
 Designed in D26:
 
-- [ ] `str`, `int`, `float`, `is_int`, `is_float`
-- [ ] `split` and `join`
-- [ ] `input`
-- [ ] All of them in contracts, except `input`
+- [x] `str`, `int`, `float`, `is_int`, `is_float`
+- [x] `split` and `join`
+- [x] `input`
+- [x] All of them in contracts, except `input`
 
 ## Milestone 11 — Native code
 
@@ -188,5 +188,7 @@ Things worth considering later, no commitment:
 - Pattern matching
 - A module / import system
 - Recursion with termination proofs
-- Slices, removing items from a list or keys from a map, `len` of a string
+- Slices, removing items from a list or keys from a map
+- Ordering strings, upper and lower case, removing spaces
+- Files, and the arguments of the command
 - Knowing without an invariant that `xs[i] = v` keeps the length of `xs`

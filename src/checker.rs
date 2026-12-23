@@ -7,8 +7,9 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::ast::{BUILT_IN, BinaryOp, Expr, ExprKind, Function, Header, LogicalOp, Type, UnaryOp};
+use crate::ast::{BinaryOp, Expr, ExprKind, Function, Header, LogicalOp, Type, UnaryOp};
 use crate::contract;
+use crate::builtin;
 use crate::diagnostic::{Code, Diagnostic, Span};
 
 /// A type as the checker sees it: the types a program can write, plus two
@@ -173,7 +174,7 @@ impl Checker {
         // Functions first, so they can be called before their declaration.
         for item in items {
             if let ExprKind::Function(function) = &item.kind {
-                if BUILT_IN.contains(&function.name.as_str()) {
+                if builtin::is_built_in(&function.name) {
                     self.error(Diagnostic::new(
                         Code::E213,
                         function.name_span,
@@ -619,7 +620,7 @@ impl Checker {
     }
 
     fn call(&mut self, name: &str, args: &[Expr], span: Span) -> Ty {
-        if BUILT_IN.contains(&name) {
+        if builtin::is_built_in(name) {
             return self.built_in(name, args, span);
         }
         let params = self.functions.get(name).map(Rc::clone);
@@ -674,34 +675,75 @@ impl Checker {
         function.return_type.into()
     }
 
-    /// `len(list)`, `len(map)` and `keys(map)`, the functions Aura brings.
+    /// The functions Aura brings. Some take more than one type.
     fn built_in(&mut self, name: &str, args: &[Expr], span: Span) -> Ty {
-        let types: Vec<Ty> = args.iter().map(|arg| self.expr(arg, true)).collect();
-        let [ty] = types.as_slice() else {
+        let texts = Type::list(Type::String);
+        let (count, result) = match name {
+            "len" | "int" => (1, Ty::Int),
+            "keys" => (1, Ty::Unknown),
+            "str" => (1, Ty::String),
+            "float" => (1, Ty::Float),
+            "is_int" | "is_float" => (1, Ty::Bool),
+            "split" => (2, texts.into()),
+            "join" => (2, Ty::String),
+            _ => (0, texts.into()),
+        };
+        let types: Vec<Ty> = args
+            .iter()
+            .enumerate()
+            .map(|(i, arg)| self.typed(arg, true, (name == "join" && i == 0).then_some(texts)))
+            .collect();
+        if types.len() != count {
+            let s = if count == 1 { "" } else { "s" };
             self.error(Diagnostic::new(
                 Code::E214,
                 span,
-                format!("'{}' takes 1 argument, got {}", name, args.len()),
+                format!("'{}' takes {} argument{}, got {}", name, count, s, args.len()),
             ));
-            return if name == "len" { Ty::Int } else { Ty::Unknown };
-        };
-        match (name, *ty) {
-            ("len", Ty::Map(_)) => Ty::Int,
-            ("len", ty) => {
-                self.item_of(ty, args[0].span, "`len` takes a list or a map");
-                Ty::Int
+            return result;
+        }
+        for (i, (ty, arg)) in types.into_iter().zip(args).enumerate() {
+            if ty.is_open() {
+                continue;
             }
-            (_, Ty::Map((key, _))) => Type::list(*key).into(),
-            (_, ty) if ty.is_open() => Ty::Unknown,
-            (_, ty) => {
-                self.error(Diagnostic::new(
+            match (name, i, ty) {
+                ("len", _, Ty::Map(_)) => {}
+                ("len", _, Ty::String) => self.error(
+                    Diagnostic::new(
+                        Code::E218,
+                        arg.span,
+                        "`len` takes a list or a map, and this is a String",
+                    )
+                    .with_help("for how many characters it has, split it: `len(split(s, \"\"))`"),
+                ),
+                ("len", ..) => {
+                    self.item_of(ty, arg.span, "`len` takes a list or a map");
+                }
+                ("keys", _, Ty::Map((key, _))) => return Type::list(*key).into(),
+                ("keys", ..) => self.error(Diagnostic::new(
                     Code::E218,
-                    args[0].span,
+                    arg.span,
                     format!("`keys` takes a map, and this is {}", ty.a()),
-                ));
-                Ty::Unknown
+                )),
+                ("str", _, Ty::Nil) => self.takes(name, "a value", ty, arg.span),
+                ("str", ..)
+                | ("int", _, Ty::String | Ty::Float)
+                | ("float", _, Ty::String | Ty::Int)
+                | ("is_int" | "is_float" | "split", _, Ty::String)
+                | ("join", 1, Ty::String) => {}
+                ("join", 0, ty) if ty == texts.into() => {}
+                ("join", 0, _) => self.takes(name, "a list of Strings", ty, arg.span),
+                ("int", ..) => self.takes(name, "a String or a Float", ty, arg.span),
+                ("float", ..) => self.takes(name, "a String or an Int", ty, arg.span),
+                _ => self.takes(name, "a String", ty, arg.span),
             }
         }
+        result
+    }
+
+    fn takes(&mut self, name: &str, what: &str, found: Ty, span: Span) {
+        let message = format!("`{}` takes {}, and this is {}", name, what, found.a());
+        self.error(Diagnostic::new(Code::E215, span, message));
     }
 
     /// The type of what `[index]` gives, and whether it is the right index.
@@ -1017,6 +1059,8 @@ impl Checker {
                     && right == Ty::from(*item)
                 {
                     error = error.with_help("to add one item, put it in a list: `xs + [item]`");
+                } else if matches!(op, Add) && (left == Ty::String || right == Ty::String) {
+                    error = error.with_help("to join it to a String, convert it: `str(x)`");
                 }
                 self.error(error);
                 Ty::Unknown

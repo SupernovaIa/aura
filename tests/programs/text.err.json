@@ -1,0 +1,1 @@
+{"diagnostics":[{"code":"E308","severity":"error","stage":"runtime","message":"\"x\" isn't an Int","help":"check it first: `if is_int(s) { ... }`","file":"text.aura","start":{"line":31,"column":48},"end":{"line":31,"column":51}}]}

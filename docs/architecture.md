@@ -142,6 +142,12 @@ list, and an array with the values (D24). `k in m` asks whether the position of
 `k` is inside the list and `k` is there, with no quantifier. The arrays also say
 something about keys that aren't there, which means nothing.
 
+The functions about text (D26) live in `builtin.rs`, which every stage shares. To
+the solver they are functions without a definition, plus a few facts about each
+call (`text_facts`). A test checks those facts against the real functions
+with random strings. If the arguments are written in the program, the verifier
+calls the real function and uses its result.
+
 When the solver gives up on a clause about lists or maps, Aura asks again with
 at most two items in each one, written out one by one. That proves nothing, but
 it often finds a case where the clause fails.

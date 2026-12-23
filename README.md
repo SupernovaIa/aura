@@ -97,6 +97,13 @@ var ages = ["ada": 36]
 ages["alan"] = 41
 print if "bob" in ages { ages["bob"] } else { 0 }  # 0
 print keys(ages)                                   # ["ada", "alan"]
+
+# Text and input: `aura run sum.aura < numbers.txt`
+var sum = 0
+for line in input() {
+  if is_int(line) { sum = sum + int(line) }
+}
+print "The sum is " + str(sum)
 ```
 
 Source files use the `.aura` extension. There are more programs in
@@ -116,14 +123,15 @@ Full documentation lives in [`docs/`](docs/):
 
 ## Status
 
-Milestones 1 to 9 are complete: numbers, strings, booleans, `let` / `var`
+Milestones 1 to 10 are complete: numbers, strings, booleans, `let` / `var`
 bindings, `if` / `else` and `while` as expressions, loop invariants, typed
 functions with recursion, a static type checker that reports
 every type error before running, errors with stable codes and positions
 (also as JSON), `aura check`, `aura fmt`, an Agent Skill, a REPL and file
 execution, and contracts (`requires` / `ensures` / `assert`) proven before the
 program runs, a bytecode compiler and VM, lists with `for`, `forall` and
-`exists`, and maps. Next is native code.
+`exists`, maps, and functions for text, conversions and the standard input.
+Next is native code.
 See the [roadmap](docs/roadmap.md) for details. Run the tests with
 `cargo test`.
 

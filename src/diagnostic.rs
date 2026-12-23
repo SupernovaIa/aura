@@ -96,6 +96,8 @@ pub enum Code {
     E305,
     E306,
     E307,
+    E308,
+    E309,
     // Contracts: the checker, the verifier and the interpreter.
     E401,
     E402,
@@ -153,6 +155,8 @@ impl Code {
         Code::E305,
         Code::E306,
         Code::E307,
+        Code::E308,
+        Code::E309,
         Code::E401,
         Code::E402,
         Code::E403,

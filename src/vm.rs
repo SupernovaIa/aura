@@ -7,10 +7,11 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::rc::Rc;
 
 use crate::ast::Type;
+use crate::builtin;
 use crate::bytecode::{Instr, Program};
 use crate::diagnostic::{Code, Diagnostic};
 use crate::contract::quoted;
@@ -40,6 +41,12 @@ enum Object {
     /// A list of anything else.
     Objects(Rc<Vec<Object>>),
     Map(Rc<Table>),
+}
+
+impl From<&str> for Object {
+    fn from(text: &str) -> Self {
+        Object::Text(Rc::from(text))
+    }
 }
 
 /// A map. Pair number `n` is the `n`th key added and its value; `places` says
@@ -291,14 +298,16 @@ struct Caller {
 }
 
 /// Run a program, writing what it prints to `out`.
-pub fn run(program: &Program, out: &mut dyn Write) -> Result<(), Stop> {
-    let result = execute(program, out);
+pub fn run(program: &Program, input: &mut dyn Read, out: &mut dyn Write) -> Result<(), Stop> {
+    let result = execute(program, input, out);
     // What was printed before an error comes out before it.
     out.flush()?;
     result
 }
 
-fn execute(program: &Program, out: &mut dyn Write) -> Result<(), Stop> {
+fn execute(program: &Program, input: &mut dyn Read, out: &mut dyn Write) -> Result<(), Stop> {
+    // The lines of the input, once the program has asked for them.
+    let mut lines: Option<Object> = None;
     // The registers of every call in progress, one after another.
     let mut all_numbers: Vec<u64> = vec![0; 1024];
     let mut all_objects: Vec<Object> = Vec::new();
@@ -554,6 +563,67 @@ fn execute(program: &Program, out: &mut dyn Write) -> Result<(), Stop> {
                 Instr::Keys(d, a) => {
                     let keys = t[a as usize].map().keys.clone();
                     t[d as usize] = keys;
+                }
+
+                Instr::TextOfInt(d, a) => t[d as usize] = Object::Text(Rc::from(int!(a).to_string())),
+                Instr::TextOfFloat(d, a) => {
+                    t[d as usize] = Object::Text(Rc::from(Value::Float(float!(a)).to_string()));
+                }
+                Instr::TextOfBool(d, a) => {
+                    let text = if n[a as usize] != 0 { "true" } else { "false" };
+                    t[d as usize] = Object::Text(Rc::from(text));
+                }
+                Instr::TextOfList(d, a, ty) => {
+                    let text = t[a as usize].value(program.types[ty as usize]).to_string();
+                    t[d as usize] = Object::Text(Rc::from(text));
+                }
+                Instr::IntOfText(d, a) => match builtin::int_in(t[a as usize].text()) {
+                    Some(number) => n[d as usize] = number as u64,
+                    None => {
+                        let (shown, span) = (quoted(t[a as usize].text()), current.spans[pc - 1]);
+                        return Err(Stop::Error(builtin::not_a_number(&shown, "Int", span)));
+                    }
+                },
+                Instr::IntOfFloat(d, a) => match builtin::truncated(float!(a)) {
+                    Some(number) => n[d as usize] = number as u64,
+                    None => {
+                        let error = builtin::too_big(float!(a), current.spans[pc - 1]);
+                        return Err(Stop::Error(error));
+                    }
+                },
+                Instr::FloatOfText(d, a) => match builtin::float_in(t[a as usize].text()) {
+                    Some(number) => n[d as usize] = number.to_bits(),
+                    None => {
+                        let (shown, span) = (quoted(t[a as usize].text()), current.spans[pc - 1]);
+                        return Err(Stop::Error(builtin::not_a_number(&shown, "Float", span)));
+                    }
+                },
+                Instr::IsInt(d, a) => {
+                    n[d as usize] = u64::from(builtin::int_in(t[a as usize].text()).is_some());
+                }
+                Instr::IsFloat(d, a) => {
+                    n[d as usize] = u64::from(builtin::float_in(t[a as usize].text()).is_some());
+                }
+                Instr::Split(d, a, b) => {
+                    let parts = builtin::split(t[a as usize].text(), t[b as usize].text());
+                    t[d as usize] = Object::Objects(Rc::new(parts));
+                }
+                Instr::JoinAll(d, a, b) => {
+                    let parts: Vec<&str> = t[a as usize].objects().iter().map(|part| &**part.text()).collect();
+                    let text = parts.join(t[b as usize].text());
+                    t[d as usize] = Object::Text(Rc::from(text));
+                }
+                Instr::Input(d) => {
+                    if lines.is_none() {
+                        let mut text = String::new();
+                        if let Err(e) = input.read_to_string(&mut text) {
+                            let reason = e.to_string();
+                            let error = builtin::no_input(&reason, current.spans[pc - 1]);
+                            return Err(Stop::Error(error));
+                        }
+                        lines = Some(Object::Objects(Rc::new(builtin::lines(&text))));
+                    }
+                    t[d as usize] = lines.clone().unwrap_or_default();
                 }
 
                 Instr::Drop(a) => t[a as usize] = Object::Empty,

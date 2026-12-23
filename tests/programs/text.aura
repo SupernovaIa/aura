@@ -1,0 +1,31 @@
+# Adds up the prices of an order that comes in the standard input, with a
+# contract between reading a line and using it
+fn is_order(line: String) -> Bool
+  ensures not result or len(split(line, " ")) == 3 and is_int(split(line, " ")[0])
+{
+  let fields = split(line, " ")
+  len(fields) == 3 and is_int(fields[0]) and is_float(fields[2])
+}
+
+fn amount(line: String) -> Int
+  requires len(split(line, " ")) == 3 and is_int(split(line, " ")[0])
+  ensures result == int(split(line, " ")[0])
+{
+  int(split(line, " ")[0])
+}
+
+var total = 0.0
+var report: [String] = []
+for i, line in input() {
+  if is_order(line) {
+    let fields = split(line, " ")
+    let cost = float(amount(line)) * float(fields[2])
+    total = total + cost
+    report = report + [str(amount(line)) + "x" + fields[1] + "=" + str(cost)]
+  } else {
+    print "line " + str(i + 1) + " isn't an order: " + str([line])
+  }
+}
+print join(report, ", ")
+print "total " + str(total) + ", or " + str(int(total)) + " without cents"
+print int(join(split("1 000", " "), "")) + int("x")

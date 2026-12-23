@@ -508,6 +508,7 @@ error[E203]: Cannot add Int and String
   |
 2 | let x = a + \"a\"
   |         ^^^^^^^
+  = help: to join it to a String, convert it: `str(x)`
 
 error[E207]: Cannot assign to 'a': it was declared with `let`
  --> prog.aura:3:1
@@ -532,7 +533,7 @@ fn errors_as_json() {
     let json = diagnostic::to_json(&diagnostics(source), "dir/prog \"1\".aura");
     let expected = concat!(
         "{\"diagnostics\":[{\"code\":\"E203\",\"severity\":\"error\",\"stage\":\"types\",",
-        "\"message\":\"Cannot add Int and String\",\"help\":null,",
+        "\"message\":\"Cannot add Int and String\",\"help\":\"to join it to a String, convert it: `str(x)`\",",
         "\"file\":\"dir/prog \\\"1\\\".aura\",",
         "\"start\":{\"line\":1,\"column\":9},\"end\":{\"line\":1,\"column\":16}}]}"
     );
@@ -568,7 +569,7 @@ fn every_documented_example_gives_its_code() {
             for section in doc.split("\n## ").skip(1) {
                 let code = section.split_whitespace().next().unwrap().to_string();
                 let Some(example) = section.split("```aura\n").nth(1) else {
-                    assert_eq!(code, "E300", "{} has no example", code);
+                    assert!(["E300", "E309"].contains(&code.as_str()), "{} has no example", code);
                     continue;
                 };
                 let example = example.split("```").next().unwrap();
@@ -587,7 +588,7 @@ fn every_documented_example_gives_its_code() {
         .unwrap()
         .join()
         .unwrap();
-    assert_eq!(checked, Code::ALL.len() - 1);
+    assert_eq!(checked, Code::ALL.len() - 2);
 }
 
 // --- The formatter (D18) ---
@@ -1194,4 +1195,119 @@ fn fmt_maps() {
     let lines: String = pairs.iter().map(|pair| format!("  {},\n", pair)).collect();
     assert_eq!(formatted(&long), format!("let m = [\n{}]\n", lines));
     assert_eq!(formatted("let m = [ # first\n  1: 2, # one\n  3: 4\n]"), "let m = [\n  # first\n  1: 2,  # one\n  3: 4,\n]\n");
+}
+
+// --- Text, conversions and input (D26) ---
+
+#[test]
+fn values_become_text() {
+    assert_eq!(output("print str(3) + str(-2.0) + str(true) + str(\"x\")\nprint str([1.5]) + str([\"a\": [\"b\"]])\nprint str(\"\") == \"\""), "3-2.0truex\n[1.5][\"a\": [\"b\"]]\ntrue\n");
+    // As `print` writes it, whatever it is.
+    for value in ["1e300", "0.1 + 0.2", "-0.0", "9223372036854775807", "[[1], []]", "[1: false]"] {
+        let printed = output(&format!("print {}", value));
+        assert_eq!(output(&format!("print str({})", value)), printed);
+    }
+}
+
+#[test]
+fn text_becomes_numbers() {
+    assert_eq!(output("print int(\"42\")\nprint int(\"-7\")\nprint int(\"007\")\nprint int(\"-9223372036854775808\")"), "42\n-7\n7\n-9223372036854775808\n");
+    assert_eq!(output("print float(\"2.5\")\nprint float(\"-1e3\")\nprint float(\"2E-1\")\nprint float(\"3\")\nprint float(3)"), "2.5\n-1000.0\n0.2\n3.0\n3.0\n");
+    assert_eq!(output("print int(2.9)\nprint int(-2.9)\nprint int(1e18)"), "2\n-2\n1000000000000000000\n");
+    let ints = ["", "-", "+1", " 1", "1 ", "1.0", "1e3", "x", "--1", "9223372036854775808", "٣"];
+    for text in ints {
+        assert_eq!(output(&format!("print is_int(\"{}\")", text)), "false\n", "{}", text);
+        assert_eq!(located(&format!("print int(\"{}\")", text)), (Code::E308, 1, 11), "{}", text);
+    }
+    for text in ["", "-", ".5", "5.", "1e", "1e+", "inf", "NaN", "1e999", "1.2.3", "1_000", " 1.5", "0x10"] {
+        assert_eq!(output(&format!("print is_float(\"{}\")", text)), "false\n", "{}", text);
+        assert_eq!(located(&format!("print float(\"{}\")", text)), (Code::E308, 1, 13), "{}", text);
+    }
+    assert_eq!(output("print is_int(\"12\") and is_float(\"12\") and is_float(\"1.5e+3\")"), "true\n");
+    for value in ["1e300", "9223372036854775808.0", "-1e19", "1e308 * 10.0", "1e308 * 10.0 - 1e308 * 10.0"] {
+        assert_eq!(located(&format!("print int({})", value)), (Code::E308, 1, 11), "{}", value);
+    }
+    assert!(error("print int(\"a\\n\")").contains("\"a\\n\" isn't an Int (help: check it first: `if is_int(s) { ... }`)"));
+    assert!(error("print float(\"a\")").contains("\"a\" isn't a Float (help: check it first: `if is_float(s)"));
+    assert!(error("print int(1e300)").contains("1e300 doesn't fit in an Int"));
+}
+
+#[test]
+fn split_and_join() {
+    assert_eq!(output("print split(\"a,b,,c\", \",\")\nprint split(\"\", \",\")\nprint split(\"héy\", \"\")\nprint split(\"\", \"\")\nprint split(\"a--b\", \"--\")"), "[\"a\", \"b\", \"\", \"c\"]\n[\"\"]\n[\"h\", \"é\", \"y\"]\n[]\n[\"a\", \"b\"]\n");
+    assert_eq!(output("print join([\"a\", \"b\"], \", \")\nprint join([], \",\")\nprint join([\"x\"], \",\")\nprint join(split(\"a b\", \" \"), \"\")"), "a, b\n\nx\nab\n");
+}
+
+#[test]
+fn input_is_the_lines_of_standard_input() {
+    // Without line breaks of either kind.
+    assert_eq!(output("print input()"), "[\"3 x\", \"\", \"-4.5\", \"é\"]\n");
+    assert_eq!(output("fn f() -> Int { len(input()) }\nprint f()\nfor i, line in input() {\n  if i == 2 { print float(line) }\n}"), "4\n-4.5\n");
+    let mut repl = Interpreter::new();
+    let found = crate::run("input()", &mut repl).unwrap_err();
+    assert_eq!(found[0].code, Code::E309);
+}
+
+#[test]
+fn arguments_of_the_text_functions_are_checked() {
+    for (source, code, column) in [
+        ("int(3)", Code::E215, 5),
+        ("int(true)", Code::E215, 5),
+        ("float(2.5)", Code::E215, 7),
+        ("str(nil)", Code::E215, 5),
+        ("is_int(3)", Code::E215, 8),
+        ("is_float(3.0)", Code::E215, 10),
+        ("split(1, \",\")", Code::E215, 7),
+        ("split(\"a\", 1)", Code::E215, 12),
+        ("split(\"a\")", Code::E214, 1),
+        ("join(\"a\", \",\")", Code::E215, 6),
+        ("join([1], \",\")", Code::E220, 7),
+        ("join([\"a\"], 1)", Code::E215, 13),
+        ("input(1)", Code::E214, 1),
+        ("len(\"abc\")", Code::E218, 5),
+        ("str([])", Code::E217, 5),
+    ] {
+        assert_eq!(located(source), (code, 1, column), "{}", source);
+    }
+    for name in ["str", "int", "float", "is_int", "is_float", "split", "join", "input"] {
+        assert_eq!(located(&format!("fn {}() {{}}", name)), (Code::E213, 1, 4));
+        // A variable can have the name, as with any function.
+        output(&format!("let {} = 1\nprint {}", name, name));
+    }
+    assert!(error("print \"a\" + 1").contains("`str(x)`"));
+    assert!(error("print len(\"abc\")").contains("len(split(s, \"\"))"));
+}
+
+#[test]
+fn text_in_contracts_as_they_run() {
+    output("fn f(s: String) -> Int\n  requires is_int(s) and len(split(s, \"\")) < 5\n  ensures result == int(s) + 1 and str(result) != s\n{ int(s) + 1 }\nprint f(\"12\")");
+    assert_eq!(located("fn f(s: String)\n  requires is_int(s)\n{}\nf(\"x\")"), (Code::E403, 4, 1));
+    assert_eq!(located("fn f(s: String)\n  requires int(s) > 0\n{}\nf(\"x\")"), (Code::E308, 2, 16));
+    assert_eq!(located("fn f()\n  requires len(input()) > 0\n{}"), (Code::E401, 2, 16));
+    assert_eq!(located("fn f(n: Int)\n  requires str(n + 1) != \"\"\n{}\nf(9223372036854775807)"), (Code::E405, 2, 16));
+}
+
+/// What the verifier takes for granted about these functions.
+#[test]
+fn text_facts_are_true() {
+    use crate::builtin::{float_in, int_in, split};
+    let mut random = crate::verifier_tests::Random::new(1);
+    for _ in 0..20_000 {
+        let mut text = |most| -> String {
+            (0..random.below(most)).map(|_| random.pick(&["a", "b", " ", "é", "1", "-", ".", "e"])).collect()
+        };
+        let (text, separator) = (text(9), text(3));
+        let parts: Vec<String> = split(&text, &separator);
+        assert_eq!(parts.join(&separator), text);
+        assert!(separator.is_empty() || !parts.is_empty());
+        if int_in(&text).is_some() {
+            assert!(float_in(&text).is_some());
+        }
+        let shift = random.below(64);
+        let n = random.below(u64::MAX) as i64 >> shift;
+        for n in [n, -n] {
+            assert_eq!(int_in(&n.to_string()), Some(n));
+        }
+    }
+    assert_eq!(int_in(&i64::MIN.to_string()), Some(i64::MIN));
 }

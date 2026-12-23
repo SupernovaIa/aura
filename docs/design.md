@@ -762,7 +762,7 @@ to drop them. We measured the most that could give, removing *all* of them:
 up to a quarter less time in a loop of pure `Int` arithmetic, and nothing in
 the other four benchmarks. In a VM, reading each instruction costs more than
 checking it, and starting Z3 to prove it costs more than it saves. It goes to
-native code (milestone 10), where a check is a large part of an addition.
+native code (D25), where a check is a large part of an addition.
 
 **Speed.** On an Apple Silicon Mac, against the tree-walker:
 

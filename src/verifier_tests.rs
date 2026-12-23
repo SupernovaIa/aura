@@ -402,6 +402,49 @@ fn strings_in_proofs() {
 }
 
 #[test]
+fn text_functions_in_proofs() {
+    proves_unless(
+        "\
+fn parse(s: String) -> Int
+  requires is_int(s)
+  ensures result == int(s)
+{
+  int(s)
+}
+",
+        &[("  int(s)\n}", "  int(s) + 1\n}", Code::E404, 3)],
+    );
+    // Asking first is enough.
+    proves("fn p(s: String)\n  requires is_int(s)\n{}\nfn f(s: String)\n{\n  if is_int(s) { p(s) }\n}");
+    rejects("fn p(s: String)\n  requires is_int(s)\n{}\nfn f(s: String)\n{\n  p(s)\n}", Code::E403, 6);
+    rejects("fn p(s: String)\n  requires is_int(s)\n{}\nfn f(s: String)\n{\n  if is_float(s) { p(s) }\n}", Code::E403, 6);
+    // Getting past a conversion means it worked.
+    proves("fn f(s: String)\n{\n  let n = int(s)\n  assert is_int(s) and n == int(s) and n <= 9223372036854775807\n}");
+    proves("fn f(x: Float)\n{\n  let n = int(x)\n  assert x < 1e19 and n == int(x)\n}");
+    // In a clause, it must be proven.
+    rejects("fn f(s: String)\n{\n  assert int(s) == int(s)\n}", Code::E407, 3);
+    rejects("fn f(x: Float)\n{\n  assert int(x) == int(x)\n}", Code::E407, 3);
+    // What is known of them, in the code and inside a clause.
+    proves("fn f(n: Int)\n{\n  let s = str(n)\n  assert is_int(s) and int(s) == n\n}");
+    proves("fn f(n: Int)\n{\n  assert is_int(str(n)) and int(str(n)) == n\n}");
+    proves("fn f(n: Int, m: Int)\n  requires str(n) == str(m)\n{\n  assert n == m\n}");
+    proves("fn f(s: String, x: String)\n{\n  let parts = split(s, x)\n  assert join(parts, x) == s and (x == \"\" or len(parts) > 0)\n}");
+    proves("fn f(s: String)\n{\n  assert join(split(s, \",\"), \",\") == s and len(split(s, \",\")) > 0\n}");
+    rejects("fn f(s: String)\n{\n  assert len(split(s, \"\")) > 0\n}", Code::E407, 3);
+    rejects("fn f(s: String)\n{\n  assert join(split(s, \",\"), \";\") == s\n}", Code::E407, 3);
+    proves("let a = input()\nlet b = input()\nassert a == b and len(a) >= 0");
+    // With values written in the program, the result itself.
+    proves("assert is_int(\"-12\") and int(\"-12\") == -12 and not is_int(\"1.5\") and float(\"1.5\") == 1.5\nassert split(\"a b\", \" \") == [\"a\", \"b\"] and join([\"a\", \"é\\\"\"], \"-\") == \"a-é\\\"\"\nassert str(1.5) == \"1.5\" and str(true) == \"true\" and int(-2.5) == -2 and str(-3) == \"-3\"\nlet s = \"7\"\nassert int(s) + 1 == 8 and str(\"x\") == \"x\"");
+    rejects("assert is_int(\"x\")", Code::E407, 1);
+    // The same text always gives the same, and lists have their own `str`.
+    proves("fn f(xs: [Int], ys: [Int])\n{\n  let a = str(xs)\n  assert a == str(xs)\n}");
+    // It doesn't know what `str` of a list is, and says so.
+    let found = verify("fn f(xs: [Int])\n{\n  assert str(xs) != \"[1]\"\n}");
+    assert_eq!(found[0].code, Code::E407);
+    assert!(found[0].help.as_ref().unwrap().contains("if these values can't happen"));
+}
+
+#[test]
 fn counting_in_a_map() {
     proves_unless(
         "\

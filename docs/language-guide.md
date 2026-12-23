@@ -131,7 +131,36 @@ print greeting  # Hello, world
 ```
 
 `+` requires both operands to be the same kind (two numbers, two strings or two
-lists of one type); mixing them is an error.
+lists of one type); mixing them is an error. `str` turns any value into text:
+
+```aura
+let total = 3
+print "Total: " + str(total)  # Total: 3
+```
+
+`int` and `float` go the other way. A String that isn't a number stops the
+program, so ask first with `is_int` or `is_float`:
+
+```aura
+let answer = "42"
+if is_int(answer) { print int(answer) + 1 }  # 43
+print float("2.5")                           # 2.5
+print int(2.9)                               # 2: without its decimals
+print float(3)                               # 3.0
+```
+
+`split` gives the parts of a String as a [list](#lists), and `join` puts them
+together. With an empty separator, `split` gives the characters:
+
+```aura
+print split("a,b,c", ",")        # ["a", "b", "c"]
+print join(["2026", "12"], "-")  # 2026-12
+print split("aura", "")          # ["a", "u", "r", "a"]
+print len(split("aura", ""))     # 4
+```
+
+To build a long String in a loop, add its parts to a list and `join` them at the
+end: adding to a String copies it each time.
 
 ## Comparisons and booleans
 
@@ -320,6 +349,22 @@ A key is an `Int`, a `String` or a `Bool`; a value, anything but `nil`, also a
 list or another map. Like lists, maps are values: a copy is independent. Two
 maps are equal when they have the same keys with the same values, in any order.
 
+## Input
+
+`input()` gives the lines of the standard input, as a list of `String`s:
+
+```aura
+var sum = 0
+for line in input() {
+  if is_int(line) { sum = sum + int(line) }
+}
+print sum
+```
+
+Run it with `aura run sum.aura < numbers.txt`. It reads all the lines at once, and
+calling it again gives the same ones, so it can't hold a conversation. It doesn't
+work in the REPL.
+
 ## for
 
 `for` goes through a list, or through a range of `Int`s that stops before its
@@ -416,8 +461,9 @@ doesn't prove anything: it checks contracts as it runs.
 - Several clauses of each kind are fine, and all must hold. Every `requires`
   goes before the first `ensures`.
 - A clause is a `Bool` made of values, names, arithmetic, comparisons, `and`,
-  `or`, `not`, lists, maps, `in`, `len` and `keys`, and `forall` and `exists`
-  (below). It can't call other functions or contain `if`, `while` or blocks.
+  `or`, `not`, `in`, lists, maps, `forall` and `exists` (below), and the
+  functions that Aura brings, except `input`. It can't call other functions or
+  contain `if`, `while` or blocks.
   Loop invariants follow the same rule.
 - It sees only the parameters and, in an `ensures`, `result`.
 - Integers in a contract are exact: `a + b <= max` never overflows.
@@ -505,9 +551,25 @@ fn take(stock: [String: Int], item: String) -> [String: Int]
 }
 ```
 
+The functions about text also work in a clause:
+
+```aura
+fn double(s: String) -> Int
+  requires is_int(s)
+  ensures result == int(s) * 2
+{
+  int(s) * 2
+}
+```
+
+The solver knows little about them: that `int(str(n))` is `n`, that joining undoes
+splitting, that `split` gives at least one part, and the result when the arguments
+are written in the program. If it shows values that can't happen, add an
+`if` that asks or a `requires`.
+
 See [what Aura guarantees](guarantees.md), and what it doesn't.
 
 ## What's not here yet
 
-Taking part of a list, removing items or keys and converting to a string are not
-implemented yet. See the [roadmap](roadmap.md).
+Taking part of a list or a string, removing items or keys, ordering strings and
+reading files are not implemented yet. See the [roadmap](roadmap.md).

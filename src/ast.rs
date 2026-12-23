@@ -217,9 +217,6 @@ fn kept<T: PartialEq>(all: &mut Vec<&'static T>, value: T) -> &'static T {
     new
 }
 
-/// The functions Aura brings. They can also be called in a contract.
-pub const BUILT_IN: [&str; 2] = ["len", "keys"];
-
 impl Type {
     /// The type of a list of `item`. Each one is made once and kept until the
     /// program ends, so a `Type` can be copied around like a number.

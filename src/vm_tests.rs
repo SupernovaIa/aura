@@ -10,12 +10,15 @@ use crate::interpreter::Interpreter;
 use crate::verifier_tests::{Random, setting};
 use crate::{compiler, vm};
 
+/// What `input` reads in every program here.
+pub const INPUT: &str = "3 x\r\n\n-4.5\né";
+
 /// What a program prints, and the error that stops it.
 type Outcome = (String, Option<Diagnostic>);
 
 fn in_the_vm(items: &[Expr]) -> Outcome {
     let mut out = Vec::new();
-    let error = match vm::run(&compiler::compile(items), &mut out) {
+    let error = match vm::run(&compiler::compile(items), &mut INPUT.as_bytes(), &mut out) {
         Ok(()) => None,
         Err(vm::Stop::Error(diagnostic)) => Some(diagnostic),
         Err(vm::Stop::Output(e)) => panic!("{}", e),
@@ -165,6 +168,17 @@ print g[0][0]
 }
 
 #[test]
+fn text_and_registers() {
+    prints("print input()\nprint input() == input()", "[\"3 x\", \"\", \"-4.5\", \"é\"]\ntrue\n");
+    prints("var lines = input()\nlines[0] = \"new\"\nprint lines[0] + input()[0]", "new3 x\n");
+    prints("var s = \"a b\"\nvar n = 0\ns = str(split(s, \" \"))\nn = len(split(s, \"\"))\nprint s + str(n)", "[\"a\", \"b\"]10\n");
+    prints("var s = \"a-b\"\nprint split(s, {\n  s = \"b\"\n  \"-\"\n})\nprint s", "[\"a\", \"b\"]\nb\n");
+    prints("var s = \"1\"\nlet t = str(s)\ns = s + str(t)\nprint t + s", "111\n");
+    prints("fn f(s: String) -> Int { int(s) + 1 }\nprint f(\"4\") + f(str(5))", "11\n");
+    prints("fn f() -> Int {\n  let s = str({ return 7 })\n  8\n}\nprint f()", "7\n");
+}
+
+#[test]
 fn maps_and_registers() {
     // A map read before the right side changes its variable.
     prints("var m = [1: 1]\nprint m == {\n  m = [2: 2]\n  m\n}\nprint m", "false\n[2: 2]\n");
@@ -271,7 +285,7 @@ impl Writer {
             2 => &["true", "false"],
             MAP.. => return self.map(ty, 0),
             LIST.. => return self.list(ty, 0),
-            _ => &["\"\"", "\"a\"", "\"é\\n\""],
+            _ => &["\"\"", "\"a\"", "\"é\\n\"", "\"12\"", "\"-3.5\"", "\"a b\""],
         };
         self.random.pick(options).to_string()
     }
@@ -325,6 +339,33 @@ impl Writer {
         Some(match self.random.below(4) {
             0 => format!("{}[{}]", name, key),
             _ => format!("(if {key} in {name} {{ {name}[{key}] }} else {{ {} }})", self.expr(ty, depth)),
+        })
+    }
+
+    /// A call to one of the functions about text that gives this type.
+    fn text(&mut self, ty: usize, d: u32) -> Option<String> {
+        let any = self.random.below(TYPES.len() as u64) as usize;
+        let separator = self.random.pick(&["\"\"", "\" \"", "\"a\"", "\"2\""]);
+        Some(match (ty, self.random.below(3)) {
+            (0, 0) => format!("int({})", self.expr(1, d)),
+            (0, 1) => format!("int(str({}))", self.expr(0, d)),
+            (0, _) => {
+                let text = self.known(3, false)?;
+                format!("(if is_int({text}) {{ int({text}) }} else {{ {} }})", self.expr(0, d))
+            }
+            (1, 0) => format!("float({})", self.expr(0, d)),
+            (1, 1) => format!("float(str({}))", self.expr(1, d)),
+            (1, _) => {
+                let text = self.known(3, false)?;
+                format!("(if is_float({text}) {{ float({text}) }} else {{ {} }})", self.expr(1, d))
+            }
+            (2, 0) => format!("is_int({})", self.expr(3, d)),
+            (2, _) => format!("is_float({})", self.expr(3, d)),
+            (3, 0) => format!("join({}, {})", self.expr(7, d), self.expr(3, d)),
+            (3, _) => format!("str({})", self.known(any, false)?),
+            (7, 0) => "input()".to_string(),
+            (7, _) => format!("split({}, {})", self.expr(3, d), separator),
+            _ => return None,
         })
     }
 
@@ -383,6 +424,10 @@ impl Writer {
                 let args = self.functions[i].0.map(|ty| self.expr(ty, d));
                 format!("f{}({})", i, args.join(", "))
             }
+            6 if self.random.below(2) == 0 => match self.text(ty, d) {
+                Some(call) => call,
+                None => self.expr(ty, d),
+            },
             5 if self.random.below(2) == 0 => match self.value(ty, d) {
                 Some(value) => value,
                 None => self.expr(ty, d),
@@ -666,6 +711,7 @@ fn benchmark() {
         ("grid", include_str!("../benchmarks/grid.aura")),
         ("words", include_str!("../benchmarks/words.aura")),
         ("memo", include_str!("../benchmarks/memo.aura")),
+        ("text", include_str!("../benchmarks/text.aura")),
     ];
     println!("{:<10}{:>14}{:>10}{:>10}", "", "tree-walker", "VM", "faster");
     for (name, source) in programs {

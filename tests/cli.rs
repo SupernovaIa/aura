@@ -1,7 +1,8 @@
 //! The `aura` command line (D18): commands, `--json` and exit codes.
 
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
 
 fn aura(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_aura"))
@@ -58,6 +59,27 @@ fn runtime_errors_exit_1_after_the_output_so_far() {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(text(&out.stdout), "1\n");
     assert!(text(&out.stderr).starts_with("error[E302]: Division by zero"));
+}
+
+#[test]
+fn input_comes_from_standard_input() {
+    let path = program("input.aura", "for line in input() { print int(line) * 2 }\n");
+    let run = |input: &[u8]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_aura"))
+            .args(["run", path.to_str().unwrap()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    assert_eq!(text(&run(b"1\r\n20\n3").stdout), "2\n40\n6\n");
+    assert_eq!(run(b"").status.code(), Some(0));
+    let out = run(b"\xff\n");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).starts_with("error[E309]: Could not read the input"), "{}", text(&out.stderr));
 }
 
 #[test]
