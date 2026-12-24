@@ -1614,6 +1614,59 @@ and the other 6 go through a graph and were accepted once written with a `for`.
 `invariant` can't. *Also rejected:* asking for it in every `check`: a small script would have to prove
 things that nobody needs.
 
+## D38 — Sums in contracts
+
+A clause could not add up a list or count its items. A function that gives the units left of an item could only
+promise something vague:
+
+```
+fn units_in_stock(lots: [Lot], item: String) -> Int
+  ensures result >= 0
+  ensures forall lot in lots: lot.item != item or lot.units <= result
+```
+
+Four programs were written in Python and in Aura, and the same 61 mistakes were planted in both. Python's tests caught
+between 57 and 59, and Aura's contracts, 48. In all four programs, something central was left without a promise for this
+reason, and it explains three of the mistakes that got through.
+
+```
+fn units_in_stock(lots: [Lot], item: String) -> Int
+  ensures result == sum(lot.units for lot in lots if lot.item == item)
+```
+
+**Python's form,** which everyone who reads Aura knows. What comes after `for` is the same as in a `for` or a
+`forall`: `x in xs`, `i, x in xs` or `i in a..b`. The `if` is optional.
+
+**Counting is adding ones:** `sum(1 for tool in tools if tool.lent)`. With a `count` besides there would be two ways to say it.
+
+**Only Ints.** The sum of some Floats depends on the order, so a loop that adds them in another one would break a promise
+that looks true. As in any clause, the Ints have no limits (D19).
+
+**Only in contracts,** as `forall` (`E409`). Ordinary code has loops, where an overflow has a line to point to.
+
+**`sum` is still a free name.** It only means this when a `for` comes inside its parentheses.
+
+**What the solver is told.** It knows nothing of sums, and it can't do induction. For every different sum in the
+program (the same value and condition, about any list), there is a function of what it uses and of its two ends, with
+these facts:
+
+- it is 0 if it goes through nothing, and otherwise the sum up to the item before, plus the last one;
+- it isn't negative, unless some item is, and the same goes for being less than another one;
+- of two sums of the same kind with the same ends, either every item gives the same and so do they, or only one
+  item is different and so is the difference, or there are two different items.
+
+The first is what a loop needs, and the last is what a change needs: `lots[i].units = 0`, a new key of a map, or another item to
+look for. All the facts are true, so they can't prove anything false.
+
+**Counterexamples.** With facts about any list, the solver says "I don't know" instead of finding a case. When it
+does, it is asked again with short lists, where a sum is written out item by item (D36 does something similar with texts).
+
+*Rejected:* a `sum(xs)` of a whole list for ordinary code. It is a loop of three lines, and what agents miss is the promise.
+*Also rejected:* `sum lot in lots: lot.units`, like `forall`: it isn't clear where it ends in the middle of a formula.
+
+*Left out for now:* calling a function inside a sum, as anywhere in a clause, and the highest and lowest of a list, which `forall` and
+`exists` already say.
+
 ## Values (current)
 
 | Type    | Notes                                   |
@@ -1669,5 +1722,5 @@ Design decisions gate implementation. Milestones 2 (control flow, D15),
 collections: lists (D23) and maps (D24). Milestone 10 is the library (D26), and
 native code (D25, D27) is milestone 11. Milestone 12 is finding where a program can stop
 (D28). The second half of milestone 11, x86-64, is designed in D29. Milestone 13, what the
-first programs written by agents missed, is in D30 to D37.
+first programs written by agents missed, is in D30 to D37. Milestone 14, contracts that add up, is in D38.
 See [roadmap.md](roadmap.md).

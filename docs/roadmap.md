@@ -244,6 +244,19 @@ What the third trial missed:
 - [x] The gaps in the skill
 - [x] Loops that never end, which `--stops` accepted (D37). The three agents missed it
 
+## Milestone 14 — Contracts that add up
+
+The same 61 mistakes were planted in four programs in Python and in Aura. Python's tests caught between 57 and 59, and
+Aura's contracts, 48. No mistake got past both.
+
+Sums, designed in D38:
+
+- [ ] `sum(lot.units for lot in lots if lot.item == item)` in contracts, in every stage
+- [ ] Proven through loops, changes, `sort`, `remove`, slices and maps
+- [ ] Counterexamples with short lists
+- [ ] Random programs with sums, for the verifier
+- [ ] The mistakes that got through for lack of them, planted again
+
 ## Known problems
 
 - [ ] In the REPL, deep recursion inside nested blocks and expressions can
@@ -264,7 +277,8 @@ Things worth considering later, no commitment:
 - `words(s)`: the parts between spaces, however many there are
 - Upper and lower case, removing spaces
 - Sorting from largest to smallest
-- "If a then b" in clauses, and counting items in them
+- "If a then b" in clauses
+- Calculations with a name to use in contracts, as `predicate` is for conditions
 - A copy of a struct with some fields changed
 - Faster lists of structs: copying one costs about ten times more than one of `Int`s, because
   each struct is on its own in memory
