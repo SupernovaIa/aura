@@ -1436,6 +1436,74 @@ tenth of the work.
 
 `check --stops` doesn't ask again: it has many more questions, and most of its unknowns are real.
 
+### D35 — Values that may be missing *(2026-12-24)*
+
+`Int?` is an `Int` or nothing, and nothing is `nil`:
+
+```
+fn find(names: [String], name: String) -> Int?
+  ensures result == nil or 0 <= result and result < len(names)
+{
+  for i, other in names {
+    if other == name { return i }
+  }
+  nil
+}
+
+let at = find(names, "ana")
+if at != nil {
+  print names[at]
+}
+```
+
+Without it, the agents of both trials returned `-1` or `[-1]`, or a struct with a `found` field, and
+nothing stopped the caller from using the `-1` as a position. Every language has this need, and
+the two known mistakes are to let any value be missing (Java's `null`) and to ask for a
+ceremony to take the value out.
+
+**`T?` works with any type** that isn't one already: `[Int]?` is a list or nothing, and `[Int?]` is a
+list where any item can be missing. There is no `T??`. A key of a map can't be missing.
+
+**It has to be checked before using it.** `names[at]`, `at + 1` or giving `at` to a function that takes an
+`Int` is an error before running (`E227`) until something says that it isn't `nil`. After that, the name
+is a plain `Int`: there is nothing to unwrap and no second name. What says it:
+
+- `if at != nil { ... }`, and the `else` of `if at == nil`;
+- what comes after `if at == nil { return ... }`, or any branch that never gets to the end;
+- the other side of an `and` or an `or`: `at != nil and at > 3`, `at == nil or at > 3`;
+- the body of `while at != nil`, and what comes after `while at == nil`, if it has no `break`;
+- a `requires`, an `assert` or an `invariant`;
+- giving it a value: after `best = 3`, `best` is an `Int`.
+
+It works for names and for their fields, `answer.steps`. An item of a list or the result of a call
+needs a name first. Changing a `var` forgets what was known of it, and a loop starts by
+forgetting what its body changes.
+
+**An `Int` can go wherever an `Int?` is expected,** and so can `nil`. Not a `[Int]` where a `[Int?]` is.
+The type is never guessed from a `nil`: `var best = nil` can't hold an `Int` later, and
+`if c { 5 } else { nil }` needs a type where it goes. It is `var best: Int? = nil`.
+
+**Operations.** `==` and `!=` compare two `T?`, or a `T?` and a `T`: `nil` is only equal to `nil`. `print`
+shows `nil`; `str` doesn't take it, because a text with a "nil" inside is almost always a mistake.
+Nothing inside a `T?` can be changed in place: copy it into a `var` and assign that.
+
+**The known types come from the checker,** which writes down where a value becomes a `T?` and where
+one is read as a `T`. The interpreter needs neither: its values already know what they are.
+
+**In the solver** a `T?` is a datatype with two constructors, nothing and some value, so `result == nil or
+result < len(names)` means what it says. The checker has already made sure that the value is there when it is
+read.
+
+**When running** it takes no memory of its own. It lives where lists and texts do, which can already be
+empty: that is `nil`. A number sits there as it is.
+
+`m[k]` still stops the program if `k` isn't in the map (D24). Returning `V?` would ask for a check even
+where the program has just asked `k in m`, or the contract says so.
+
+*Rejected:* a type `Option` with `Some(x)` and `None`, which needs `match` to take the value out and
+gives everything two names. *Left out for now:* an operator with a value for when it is missing, `at ?? 0`
+(an `if` does it), and types with several shapes, with `match`, which would be for errors too.
+
 ## Values (current)
 
 | Type    | Notes                                   |
@@ -1448,6 +1516,7 @@ tenth of the work.
 | List    | `[1, 2]`, of type `[Int]`; a value, never shared (D23) |
 | Map     | `["a": 1]`, of type `[String: Int]`; a value too (D24) |
 | Struct  | `Point(x: 1, y: 2)`, of a type that the program declares; a value too (D31) |
+| `T?`    | a value of type `T`, or `nil` (D35) |
 
 **Truthiness:** none since D15. Conditions and `and` / `or` / `not` take a
 `Bool`.
@@ -1490,5 +1559,5 @@ Design decisions gate implementation. Milestones 2 (control flow, D15),
 collections: lists (D23) and maps (D24). Milestone 10 is the library (D26), and
 native code (D25, D27) is milestone 11. Milestone 12 is finding where a program can stop
 (D28). The second half of milestone 11, x86-64, is designed in D29. Milestone 13, what the
-first programs written by agents missed, is in D30 to D34.
+first programs written by agents missed, is in D30 to D35.
 See [roadmap.md](roadmap.md).
