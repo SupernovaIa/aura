@@ -1382,6 +1382,36 @@ structs. When running, `aura run` leaves nothing of it, as with the contracts. T
 same problem, but in ordinary code too), conditions that a struct always meets, and saying which part of
 a predicate fails.
 
+### D33 — Errors that say where to look *(2026-12-24)*
+
+In the second trial, all three agents lost more time on `E408` than on anything else. It always
+asked for an `assert`, and what was missing was usually a fact in an invariant or in the
+`ensures` of a function.
+
+**Origins.** The verifier forgets a value in two places: what a loop changes, and what a call
+gives. Each forgotten value remembers which, and what is worked out from it does too. So an error
+can name the contracts that a clause depends on, first those that say nothing about it:
+
+```
+say it in an `ensures` of 'next' (it has none about its result), or an `invariant` of the loop on line 3
+```
+
+`E408` says this, and so does the hint of the counterexamples that may be impossible (D20). It is
+where a fact may be missing, not a promise that one is. It doesn't look at the conditions on the
+way to the clause.
+
+**Where it gave up.** `E408` also says whether it was when the loop starts, after a turn, in a
+call, or for what the function returns on a line.
+
+**The turn that breaks an invariant.** `E406` shows the values from before that turn: the position, the
+item and the variables that the loop changes, but only those that the clause depends on.
+
+**The same clause twice.** A clause that is already a fact holds, without asking Z3. It could give
+up on it even so: a `forall` in an `assert` and the same one in the `ensures` were two different
+formulas, because positions are named after their place in the source. Now they are compared
+with the positions numbered. Z3 still gets the old names: giving it the new ones changed the order in which it
+tries things, and it gave up on two programs that it used to prove.
+
 ## Values (current)
 
 | Type    | Notes                                   |
@@ -1436,5 +1466,5 @@ Design decisions gate implementation. Milestones 2 (control flow, D15),
 collections: lists (D23) and maps (D24). Milestone 10 is the library (D26), and
 native code (D25, D27) is milestone 11. Milestone 12 is finding where a program can stop
 (D28). The second half of milestone 11, x86-64, is designed in D29. Milestone 13, what the
-first programs written by agents missed, is in D30, D31 and D32.
+first programs written by agents missed, is in D30 to D33.
 See [roadmap.md](roadmap.md).
