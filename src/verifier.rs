@@ -118,6 +118,8 @@ fn smaller(
             };
             let near = claim.code != Code::E301;
             if let Answer::Unknown = answers[i] {
+                // Asked in every way already: this is another question, and a short one.
+                question.effort /= 2;
                 for (name, term) in &claim.collections {
                     // Written one by one, its items need no `forall`, which is
                     // what the solver gets lost in.

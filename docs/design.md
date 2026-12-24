@@ -1412,6 +1412,30 @@ formulas, because positions are named after their place in the source. Now they 
 with the positions numbered. Z3 still gets the old names: giving it the new ones changed the order in which it
 tries things, and it gave up on two programs that it used to prove.
 
+### D34 — Asking in more than one way *(2026-12-24)*
+
+A program of the first trial stopped being proven when milestone 13 added two facts about strings.
+Nothing was wrong with them: in that program they said nothing at all. But the order in which Z3
+tries things changed, and it got lost. Whether a hard question gets an answer depends a lot on
+such details, so the same proof can come and go with changes that have nothing to do with it.
+
+**When Z3 gives up on a contract, Aura asks again in four other ways**, each with a fifth of the
+work: another way to choose the next case, using each `forall` sooner, and two other seeds. They
+run at the same time, and the first one in the list that has an answer decides, so the same
+program still gets the same answer on any machine (D20). A proof is a proof whichever way finds it,
+and so is a counterexample.
+
+Measured with the 40 programs of the trials, the examples and the benchmarks, and with copies
+of them without one `assert` or one invariant (147 that compile): there were 43 `E408` and now there
+are 17, 4 more programs are proven, and nothing was lost. A program that is proven at once takes
+the same; one with an `E408` takes about a second more.
+
+*Rejected:* leaving out the facts that say nothing. It fixes this program, by luck: what gets lost next
+would be another one. More work for the first way: what it finds is often found by another with a
+tenth of the work.
+
+`check --stops` doesn't ask again: it has many more questions, and most of its unknowns are real.
+
 ## Values (current)
 
 | Type    | Notes                                   |
@@ -1466,5 +1490,5 @@ Design decisions gate implementation. Milestones 2 (control flow, D15),
 collections: lists (D23) and maps (D24). Milestone 10 is the library (D26), and
 native code (D25, D27) is milestone 11. Milestone 12 is finding where a program can stop
 (D28). The second half of milestone 11, x86-64, is designed in D29. Milestone 13, what the
-first programs written by agents missed, is in D30 to D33.
+first programs written by agents missed, is in D30 to D34.
 See [roadmap.md](roadmap.md).

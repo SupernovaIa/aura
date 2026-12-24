@@ -221,6 +221,8 @@ What the second trial missed, designed in D33:
       on, and the variables that no invariant talks about
 - [x] A clause already proven settles the same clause written again
 - [x] The values before the turn that breaks an invariant, in `E406`
+- [x] Asking Z3 in other ways when it gives up, so that proofs don't come and go (D34)
+- [ ] Values that can be missing: `Int?`
 
 ## Known problems
 
@@ -236,7 +238,7 @@ Things worth considering later, no commitment:
 - Names for numbers that functions can see, such as a limit used in several contracts
 - Conditions that every value of a struct meets
 - Saying which part of a predicate fails
-- Values that can be missing, types with several shapes, and pattern matching
+- Types with several shapes, and pattern matching
 - A module / import system
 - Recursion with termination proofs
 - `words(s)`: the parts between spaces, however many there are

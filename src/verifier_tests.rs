@@ -2021,3 +2021,41 @@ fn a_clause_that_is_known_holds_wherever_it_is_written() {
     let source = "fn f(xs: [String])\n  requires forall x in xs: x == \" i_1 \"\n{\n  assert forall x in xs: x == \" i_2 \"\n}";
     rejects(source, Code::E407, 4);
 }
+
+/// The solver gives up on two of these when it is asked in only one way (D34).
+#[test]
+fn a_proof_that_needs_another_way_to_look_for_it() {
+    proves(
+        r#"fn insert(names: [String], name: String, totals: [String: Int]) -> [String]
+  requires name in totals
+  requires forall n in names: n in totals
+  requires forall i in 1..len(names): totals[names[i - 1]] >= totals[names[i]]
+  ensures len(result) == len(names) + 1
+  ensures exists n in result: n == name
+  ensures forall m in names: exists n in result: n == m
+  ensures forall n in result: n in totals
+  ensures forall i in 1..len(result): totals[result[i - 1]] >= totals[result[i]]
+{
+  var out: [String] = []
+  var placed = false
+  for i, other in names
+    invariant placed or len(out) == i
+    invariant not placed or len(out) == i + 1
+    invariant not placed or i > 0
+    invariant forall n in out: n in totals
+    invariant not placed or exists n in out: n == name
+    invariant forall j in 0..i: out[j] == names[j] or placed and out[j + 1] == names[j]
+    invariant i == 0 or out[len(out) - 1] == names[i - 1]
+    invariant placed or i == 0 or totals[names[i - 1]] >= totals[name]
+    invariant forall j in 1..len(out): totals[out[j - 1]] >= totals[out[j]]
+  {
+    if not placed and totals[other] < totals[name] {
+      out = out + [name]
+      placed = true
+    }
+    out = out + [other]
+  }
+  if placed { out } else { out + [name] }
+}"#,
+    );
+}

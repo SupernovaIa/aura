@@ -672,7 +672,7 @@ Fix the code before it, or the `assert`. Here it fails when `x` is 0 or less.
 
 ## E408 — The solver gave up
 
-Z3 could neither prove the clause nor find a case where it fails. With
+Z3 could neither prove the clause nor find a case where it fails, in any of the ways that Aura asks. With
 `aura check --stops`, the same about an operation that can stop the program. It usually
 means multiplying variables together, or a `forall` or an `exists` that needs a
 step in between.

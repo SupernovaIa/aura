@@ -5,12 +5,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Write};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// How much work Z3 may put into one question. It counts steps, not time,
 /// so the same program gets the same answer on any machine.
 pub const EFFORT: u32 = 10_000_000;
 /// A safety net in milliseconds, for the few steps Z3 doesn't count.
 const TIMEOUT: u32 = 20_000;
+/// Other ways to look for the same answer (D34): how it chooses the next case to try, how
+/// soon it uses a `forall`, and what it does when there is nothing to choose by. When the
+/// usual one gets lost, another one often gets there with much less work.
+const WAYS: [&str; 4] = ["smt.case_split=0", "smt.qi.eager_threshold=20", "smt.random_seed=2", "smt.random_seed=3"];
 
 /// Is `goal` true whenever the declarations and facts in `script` hold?
 pub struct Question {
@@ -246,20 +252,74 @@ fn in_order(places: &[&mut String], known: Vec<(String, String)>) -> Option<BTre
     Some(names)
 }
 
+/// How many `z3` can run at once.
+fn most() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)
+}
+
+/// Ask every question, and those about a contract that get no answer in other ways too.
+fn ask_together(questions: &[&Question]) -> Result<Vec<Answer>, String> {
+    let mut answers = ask_once(questions)?;
+    let lost: Vec<usize> = (0..questions.len())
+        .filter(|&i| matches!(answers[i], Answer::Unknown) && questions[i].effort == EFFORT)
+        .collect();
+    let again: Vec<&Question> = lost.iter().map(|&i| questions[i]).collect();
+    for (i, answer) in lost.into_iter().zip(ask_in_other_ways(&again)?) {
+        answers[i] = answer;
+    }
+    Ok(answers)
+}
+
+/// The answer of the first of `WAYS` that has one. They run at the same time, but the order
+/// decides, so the answer is always the same.
+fn ask_in_other_ways(questions: &[&Question]) -> Result<Vec<Answer>, String> {
+    let found: Vec<Mutex<Option<(usize, Answer)>>> = questions.iter().map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    let work = || -> Result<(), String> {
+        loop {
+            let task = next.fetch_add(1, Ordering::Relaxed);
+            if task >= questions.len() * WAYS.len() {
+                return Ok(());
+            }
+            let (way, i) = (task / questions.len(), task % questions.len());
+            let better = |found: &Option<(usize, Answer)>| found.as_ref().is_some_and(|(other, _)| *other < way);
+            if better(&found[i].lock().expect("nobody panics with it")) {
+                continue;
+            }
+            let answer = ask_z3(&questions[i..=i], Some(WAYS[way]))?.pop();
+            let mut found = found[i].lock().expect("nobody panics with it");
+            if let Some(answer @ (Answer::Proven | Answer::Refuted(_))) = answer
+                && !better(&found)
+            {
+                *found = Some((way, answer));
+            }
+        }
+    };
+    let count = most().min(questions.len() * WAYS.len());
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..count).map(|_| scope.spawn(work)).collect();
+        workers
+            .into_iter()
+            .try_for_each(|worker| worker.join().unwrap_or_else(|_| Err("Could not talk to z3".to_string())))
+    })?;
+    let answers = found.into_iter().map(|found| found.into_inner().expect("nobody panics with it"));
+    Ok(answers.map(|found| found.map_or(Answer::Unknown, |(_, answer)| answer)).collect())
+}
+
 /// Several `z3` at once when there is much to ask. Each question starts from
 /// nothing, so how they are shared out changes no answer.
-fn ask_together(questions: &[&Question]) -> Result<Vec<Answer>, String> {
-    let most = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+fn ask_once(questions: &[&Question]) -> Result<Vec<Answer>, String> {
+    let most = most();
     let count = (questions.len() / 4).clamp(1, most);
     if count == 1 {
-        return ask_z3(questions);
+        return ask_z3(questions, None);
     }
     // In turns: the hard ones are often next to each other.
     let shares: Vec<Vec<&Question>> = (0..count)
         .map(|first| questions.iter().skip(first).step_by(count).copied().collect())
         .collect();
     let answers: Result<Vec<_>, String> = std::thread::scope(|scope| {
-        let workers: Vec<_> = shares.iter().map(|share| scope.spawn(|| ask_z3(share))).collect();
+        let workers: Vec<_> = shares.iter().map(|share| scope.spawn(|| ask_z3(share, None))).collect();
         workers
             .into_iter()
             .map(|worker| worker.join().unwrap_or_else(|_| Err("Could not talk to z3".to_string())))
@@ -269,7 +329,8 @@ fn ask_together(questions: &[&Question]) -> Result<Vec<Answer>, String> {
     Ok((0..questions.len()).filter_map(|i| answers[i % count].next()).collect())
 }
 
-fn ask_z3(questions: &[&Question]) -> Result<Vec<Answer>, String> {
+/// Ask one `z3`, maybe in one of `WAYS`, with less work for each question.
+fn ask_z3(questions: &[&Question], way: Option<&str>) -> Result<Vec<Answer>, String> {
     if questions.is_empty() {
         return Ok(Vec::new());
     }
@@ -278,14 +339,15 @@ fn ask_z3(questions: &[&Question]) -> Result<Vec<Answer>, String> {
         // Each one starts from nothing, so answers don't depend on the rest.
         script.push_str(&format!(
             "(reset)\n(echo \"@question\")\n(set-option :rlimit {})\n(set-option :timeout {})\n{}(assert (not {}))\n(check-sat)\n",
-            question.effort, TIMEOUT, question.script, question.goal
+            if way.is_some() { question.effort / 5 } else { question.effort },
+            TIMEOUT, question.script, question.goal
         ));
         if !question.values.is_empty() {
             let terms: Vec<&str> = question.values.iter().map(|(term, _)| term.as_str()).collect();
             script.push_str(&format!("(get-value ({}))\n", terms.join(" ")));
         }
     }
-    let output = run(script)?;
+    let output = run(script, way)?;
     let sections: Vec<&str> = output.split("@question").skip(1).collect();
     if sections.len() != questions.len() {
         return Err(format!("Z3 stopped halfway: {}", output.trim()));
@@ -297,9 +359,10 @@ fn ask_z3(questions: &[&Question]) -> Result<Vec<Answer>, String> {
         .collect()
 }
 
-fn run(script: String) -> Result<String, String> {
+fn run(script: String, way: Option<&str>) -> Result<String, String> {
     let mut child = Command::new("z3")
         .arg("-in")
+        .args(way)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -452,4 +515,48 @@ pub fn unescape(text: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn question(script: &str, goal: &str) -> Question {
+        Question {
+            script: script.to_string(),
+            goal: goal.to_string(),
+            effort: EFFORT,
+            values: vec![("x".to_string(), false)],
+        }
+    }
+
+    #[test]
+    fn every_way_works_and_the_order_of_the_answers_is_kept() {
+        let x = "(declare-const x Int)\n";
+        let cubes = "(declare-const x Int)(declare-const y Int)(declare-const z Int)(assert (and (> x 1) (> y 1) (> z 1)))\n";
+        let questions = [
+            question(x, "(= x 7)"),
+            question(cubes, "(not (= (+ (* x x x) (* y y y)) (* z z z)))"),
+            question(x, "(= x x)"),
+            question(&format!("{}(assert (= x 3))\n", x), "(= x 4)"),
+        ];
+        let questions: Vec<&Question> = questions.iter().collect();
+        for way in WAYS {
+            let answers = ask_z3(&questions[2..], Some(way)).unwrap();
+            assert!(matches!(&answers[..], [Answer::Proven, Answer::Refuted(x)] if x == &["3"]), "{}", way);
+        }
+        let first = |answers: &[Answer]| match &answers[0] {
+            Answer::Refuted(values) => values.clone(),
+            _ => panic!("it can be false"),
+        };
+        let expected = first(&ask_z3(&questions[..1], Some(WAYS[0])).unwrap());
+        for _ in 0..3 {
+            let answers = ask_in_other_ways(&questions).unwrap();
+            assert!(
+                matches!(&answers[..], [Answer::Refuted(_), Answer::Unknown, Answer::Proven, Answer::Refuted(x)] if x == &["3"])
+            );
+            assert_eq!(first(&answers), expected);
+        }
+        assert!(ask_in_other_ways(&[]).unwrap().is_empty());
+    }
 }
