@@ -183,7 +183,7 @@ Designed in D28:
 - [x] Several questions to Z3 at once
 - [x] Random programs, compared with running them on every small input
 
-## Milestone 13 — What the first programs missed (in progress)
+## Milestone 13 — What the first programs missed (done)
 
 Three agents that didn't know Aura wrote nine programs with only its skill. All of them
 worked, and this is what they had to work around.
@@ -222,7 +222,13 @@ What the second trial missed, designed in D33:
 - [x] A clause already proven settles the same clause written again
 - [x] The values before the turn that breaks an invariant, in `E406`
 - [x] Asking Z3 in other ways when it gives up, so that proofs don't come and go (D34)
-- [ ] Values that can be missing: `Int?`
+
+Values that may be missing, designed in D35:
+
+- [x] `Int?`: a value or `nil`, which can't be used until it is checked, in every stage and in
+      contracts
+- [x] Random programs with them, for the verifier and the VM, and others that use them without
+      care, to look for a `nil` that the checker lets through
 
 ## Known problems
 

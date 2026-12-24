@@ -126,7 +126,8 @@ Give each one its own name.
 ## E111 — Unknown type
 
 The types are `Int`, `Float`, `Bool`, `String` and `Nil`, lists of them, like
-`[Int]`, maps, like `[String: Int]`, and the structs that the program declares.
+`[Int]`, maps, like `[String: Int]`, and the structs that the program declares. A `?` after
+one says that it can be `nil` (D35): `Int?`. Two add nothing, nor does `Nil?`.
 
 ```aura
 fn f(x: Number) { }
@@ -177,7 +178,8 @@ print 1 == "1"
 ```
 
 Compare values of the same type. Comparing different types would always be
-`false`, so it is reported as a mistake.
+`false`, so it is reported as a mistake. The same goes for `x == nil` when `x` is an `Int`: only
+something of type `Int?` can be `nil`.
 
 ## E205 — Expected a Bool
 
@@ -232,7 +234,8 @@ var count = 0
 count = "none"
 ```
 
-Assign a value of the same type, or use a new variable.
+Assign a value of the same type, or use a new variable. One that starts with `nil` needs its type:
+`var best: Int? = nil`.
 
 ## E210 — `if` branches with different types
 
@@ -244,7 +247,8 @@ let size = if true { 1 } else { "big" }
 ```
 
 Make both branches give the same type. `return`, `break` and `continue` fit
-any type, so `if c { return 1 } else { 2 }` is fine.
+any type, so `if c { return 1 } else { 2 }` is fine. If one of them is `nil`, the type has to be
+written where the value goes: `let x: Int? = if c { 1 } else { nil }`.
 
 ## E211 — Using the value of an `if` without `else`
 
@@ -311,7 +315,8 @@ fn answer() -> Int { "42" }
 ```
 
 Return the declared type, or change the signature. If a function without a
-return type gives a value, add `-> Type` to its signature.
+return type gives a value, add `-> Type` to its signature. One that returns an `Int?` has to
+end with something too: `nil`, when there is nothing to return.
 
 ## E217 — Empty list or map without a type
 
@@ -354,9 +359,9 @@ Use an `Int`. `//` between two `Int`s gives one, and `/` never does.
 
 ## E220 — Item of the wrong type
 
-Every item of a list has the same type, and so does every value of a map. None
-is `nil`, and neither is the field of a struct. There is no promotion: an `Int` doesn't fit in a
-list of `Float`s.
+Every item of a list has the same type, and so does every value of a map. There is no promotion:
+an `Int` doesn't fit in a list of `Float`s. An item can be `nil` only if the type of the list says so:
+`let xs: [Int?] = [1, nil]`.
 
 ```aura
 let xs = [1.5, 2]
@@ -443,6 +448,35 @@ struct Tree {
 
 Keep them all in one list, and in each one the positions of the others:
 `children: [Int]`.
+
+## E227 — Something that can be `nil`
+
+An `Int?` is an `Int` or `nil`, so it can't be used as an `Int` until the program has checked that it
+is there (D35).
+
+```aura
+fn find(names: [String], name: String) -> Int? {
+  for i, other in names {
+    if other == name { return i }
+  }
+  nil
+}
+
+let names = ["ada", "alan"]
+print names[find(names, "alan")]
+```
+
+Give it a name and check it. Inside, it is an `Int`:
+
+```
+let at = find(names, "alan")
+if at != nil { print names[at] }
+```
+
+`if at == nil { return ... }` works too, for all that comes after, and so does a
+`requires at != nil`. If you did check it, look at what changed it since: an assignment, or a loop
+that changes it on another turn. A list or a struct that can be `nil` can't be changed in place either:
+copy it into a `var` once it is checked, change the copy and assign it back.
 
 ## E300 — Internal type error
 

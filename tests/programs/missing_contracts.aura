@@ -1,0 +1,32 @@
+# Promises about values that may be missing, some of them broken (D35)
+struct Range {
+  from: Int?
+  to: Int?
+}
+
+fn first_over(xs: [Int], limit: Int) -> Int?
+  ensures result == nil or result > limit
+  ensures result != nil or forall x in xs: x <= limit
+{
+  for i, x in xs {
+    if x > limit { return x }
+  }
+  nil
+}
+
+fn width(r: Range) -> Int?
+  requires r.from == nil or r.to == nil or r.from <= r.to
+  ensures result == nil or result > 0
+{
+  if r.from == nil or r.to == nil { return nil }
+  r.to - r.from
+}
+
+fn half(x: Int?) -> Int
+  requires x != nil
+{
+  x // 2
+}
+
+let over = first_over([1, 5], 3)
+print half(over)

@@ -8,11 +8,12 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::ast::{
-    BinaryOp, Expr, ExprKind, FieldName, Function, Header, LogicalOp, Param, Predicate, Step, Struct, Type, UnaryOp,
+    BinaryOp, Change, Expr, ExprKind, FieldName, Function, Header, LogicalOp, Param, Predicate, Step, Struct, Type, UnaryOp,
 };
 use crate::contract;
 use crate::builtin;
 use crate::diagnostic::{Code, Diagnostic, Span};
+use crate::verifier::changes;
 
 /// A type as the checker sees it: the types a program can write, plus two
 /// that only exist inside the checker.
@@ -26,6 +27,7 @@ enum Ty {
     List(&'static Type),
     Map(&'static (Type, Type)),
     Struct(&'static Struct),
+    Maybe(&'static Type),
     /// `return`, `break` and `continue`: nothing comes out of them, so they
     /// fit wherever a value is expected (D17).
     Never,
@@ -45,6 +47,7 @@ impl From<Type> for Ty {
             Type::List(item) => Ty::List(item),
             Type::Map(pair) => Ty::Map(pair),
             Type::Struct(ty) => Ty::Struct(ty),
+            Type::Maybe(ty) => Ty::Maybe(ty),
         }
     }
 }
@@ -61,6 +64,7 @@ impl Ty {
             Ty::List(item) => Some(Type::List(item)),
             Ty::Map(pair) => Some(Type::Map(pair)),
             Ty::Struct(ty) => Some(Type::Struct(ty)),
+            Ty::Maybe(ty) => Some(Type::Maybe(ty)),
             Ty::Never | Ty::Unknown => None,
         }
     }
@@ -69,6 +73,7 @@ impl Ty {
         let name = match self {
             Ty::List(item) => return Type::List(item).name(),
             Ty::Map(pair) => return Type::Map(pair).name(),
+            Ty::Maybe(ty) => return Type::Maybe(ty).name(),
             Ty::Struct(ty) => &ty.name,
             Ty::Int => "Int",
             Ty::Float => "Float",
@@ -84,8 +89,8 @@ impl Ty {
     /// The name with an article, for messages: "an Int", "a String".
     fn a(self) -> String {
         match self {
-            Ty::List(_) => format!("a list {}", self.name()),
-            Ty::Map(_) => format!("a map {}", self.name()),
+            Ty::List(_) | Ty::Maybe(Type::List(_)) => format!("a list {}", self.name()),
+            Ty::Map(_) | Ty::Maybe(Type::Map(_)) => format!("a map {}", self.name()),
             _ => {
                 let name = self.name();
                 let article = if name.starts_with(['A', 'E', 'I', 'O', 'U']) { "an" } else { "a" };
@@ -122,6 +127,16 @@ enum Kind {
 struct Binding {
     ty: Ty,
     kind: Kind,
+    /// Its number. Another name spelled the same has another one.
+    id: usize,
+}
+
+/// A variable, or a field somewhere inside it: `answer.steps`.
+type Place = (usize, Vec<String>);
+
+/// Whether what happens to `changed` also happens to `place`.
+fn is_inside(place: &Place, changed: &Place) -> bool {
+    place.0 == changed.0 && place.1.starts_with(&changed.1)
 }
 
 /// A global binding that already exists, from earlier REPL inputs.
@@ -138,15 +153,8 @@ pub fn check(
     globals: Vec<Global>,
     functions: Vec<Rc<Function>>,
 ) -> Result<(), Vec<Diagnostic>> {
-    let global_scope = globals
-        .into_iter()
-        .map(|global| {
-            let kind = if global.mutable { Kind::Var } else { Kind::Let };
-            (global.name, Binding { ty: global.ty.into(), kind })
-        })
-        .collect();
     let mut checker = Checker {
-        scopes: vec![global_scope],
+        scopes: vec![HashMap::new()],
         functions: functions
             .into_iter()
             .map(|function| (function.name.clone(), function))
@@ -156,8 +164,16 @@ pub fn check(
         current: None,
         sees: OUTSIDE,
         in_clause: false,
+        bindings: 0,
+        sure: Vec::new(),
+        changed: Vec::new(),
+        breaks: false,
         errors: Vec::new(),
     };
+    for Global { name, ty, mutable } in globals {
+        let kind = if mutable { Kind::Var } else { Kind::Let };
+        checker.bind(name, ty.into(), kind);
+    }
     checker.program(items);
     if checker.errors.is_empty() {
         Ok(())
@@ -182,6 +198,14 @@ struct Checker {
     sees: &'static str,
     /// Whether a clause is being checked, where `forall` can be used.
     in_clause: bool,
+    /// How many names there have been.
+    bindings: usize,
+    /// What can be `nil`, by its type, and isn't here (D35).
+    sure: Vec<Place>,
+    /// Everything assigned so far, in order.
+    changed: Vec<Place>,
+    /// Whether the loop being checked has a `break`.
+    breaks: bool,
     errors: Vec<Diagnostic>,
 }
 
@@ -258,29 +282,46 @@ impl Checker {
                 "say it about every item with a `forall`, or about each one and the next",
             ));
         }
-        let outer_scopes = std::mem::replace(&mut self.scopes, vec![frame(predicate.params())]);
+        let outer_scopes = self.enter(predicate.params());
         self.sees = "a predicate sees only its parameters";
         self.clause(predicate.clause(), "A predicate");
         self.sees = OUTSIDE;
-        self.scopes = outer_scopes;
+        (self.scopes, self.sure) = outer_scopes;
+    }
+
+    /// Start a function or a predicate, which sees only its parameters. Gives what
+    /// there was, to put it back.
+    fn enter(&mut self, params: &[Param]) -> (Vec<HashMap<String, Binding>>, Vec<Place>) {
+        let outer = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
+        for param in params {
+            self.bind(param.name.clone(), param.ty.into(), Kind::Param);
+        }
+        (outer, std::mem::take(&mut self.sure))
+    }
+
+    /// A new name in the innermost scope.
+    fn bind(&mut self, name: String, ty: Ty, kind: Kind) {
+        let binding = Binding { ty, kind, id: self.bindings };
+        self.bindings += 1;
+        self.scopes.last_mut().expect("there is always a scope").insert(name, binding);
     }
 
     fn function(&mut self, function: &Rc<Function>) {
         // A function sees only its parameters and the other functions (D16).
-        let outer_scopes = std::mem::replace(&mut self.scopes, vec![frame(&function.params)]);
+        let outer_scopes = self.enter(&function.params);
         let outer_function = self.current.replace(Rc::clone(function));
 
         self.contract(function);
 
         let expected = Ty::from(function.return_type);
         let body = self.typed(&function.body, expected != Ty::Nil, Some(function.return_type));
-        if !body.fits(expected) {
+        if !self.fits(body, expected, &function.body) {
             let error = Self::wrong_result(function, body, function.body.value_span());
             self.error(error);
         }
 
         self.current = outer_function;
-        self.scopes = outer_scopes;
+        (self.scopes, self.sure) = outer_scopes;
     }
 
     /// The clauses of a function's contract, which see its parameters and,
@@ -288,7 +329,7 @@ impl Checker {
     fn contract(&mut self, function: &Function) {
         self.sees = "a contract sees only the parameters and, in an `ensures`, `result`";
         for clause in &function.requires {
-            self.clause(clause, "A `requires`");
+            self.fact(clause, "A `requires`");
         }
         if !function.ensures.is_empty() {
             if let Some(param) = function.params.iter().find(|p| p.name == "result") {
@@ -304,15 +345,14 @@ impl Checker {
                     .with_help("in an `ensures`, `result` is what the function returns"),
                 );
             } else {
-                let result = Binding {
-                    ty: function.return_type.into(),
-                    kind: Kind::Let,
-                };
-                self.scopes
-                    .push(HashMap::from([("result".to_string(), result)]));
+                self.scopes.push(HashMap::new());
+                self.bind("result".to_string(), function.return_type.into(), Kind::Let);
+                let before = self.sure.clone();
                 for clause in &function.ensures {
-                    self.clause(clause, "An `ensures`");
+                    self.fact(clause, "An `ensures`");
                 }
+                // The body can't count on what it has to do.
+                self.sure = before;
                 self.scopes.pop();
             }
         }
@@ -332,6 +372,228 @@ impl Checker {
         } else {
             self.errors.extend(violations);
         }
+    }
+
+    /// A clause that holds from here on.
+    fn fact(&mut self, clause: &Expr, what: &str) {
+        self.clause(clause, what);
+        let sure = self.says(clause, true);
+        self.sure.extend(sure);
+    }
+
+    // --- What isn't `nil` (D35) ---
+
+    /// The variable or field that an expression is, if it is only that.
+    fn place_of(&self, expr: &Expr) -> Option<Place> {
+        match &expr.bare().kind {
+            ExprKind::Variable(name) => Some((self.lookup(name)?.id, Vec::new())),
+            ExprKind::Field { value, field } => {
+                let (id, mut fields) = self.place_of(value)?;
+                fields.push(field.name.clone());
+                Some((id, fields))
+            }
+            _ => None,
+        }
+    }
+
+    /// The type of a variable or a field where it is read: without its `?` if
+    /// it isn't `nil` here.
+    fn read(&self, expr: &Expr, ty: Ty) -> Ty {
+        let Ty::Maybe(sure) = ty else { return ty };
+        if !self.place_of(expr).is_some_and(|place| self.sure.contains(&place)) {
+            return ty;
+        }
+        expr.change.set(Change::Sure(*sure));
+        (*sure).into()
+    }
+
+    /// What surely isn't `nil` when this condition, already checked, is `truth`.
+    fn says(&self, condition: &Expr, truth: bool) -> Vec<Place> {
+        match &condition.kind {
+            ExprKind::Grouping(inner) => self.says(inner, truth),
+            ExprKind::Unary { op: UnaryOp::Not, right } => self.says(right, !truth),
+            ExprKind::Logical { left, op, right } => {
+                let mut left = self.says(left, truth);
+                let right = self.says(right, truth);
+                if truth == (*op == LogicalOp::And) {
+                    left.extend(right);
+                } else {
+                    left.retain(|place| right.contains(place));
+                }
+                left
+            }
+            ExprKind::Binary { left, op, right } => {
+                let other = match (left.is_nil(), right.is_nil()) {
+                    (true, false) => right,
+                    (false, true) => left,
+                    _ => return Vec::new(),
+                };
+                match op {
+                    BinaryOp::Equal if !truth => self.place_of(other).into_iter().collect(),
+                    BinaryOp::NotEqual if truth => self.place_of(other).into_iter().collect(),
+                    _ => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The same, without what has been assigned since `changed` had this length:
+    /// a condition can have a block inside.
+    fn says_since(&self, condition: &Expr, truth: bool, since: usize) -> Vec<Place> {
+        let mut places = self.says(condition, truth);
+        places.retain(|place| !self.changed[since..].iter().any(|changed| is_inside(place, changed)));
+        places
+    }
+
+    /// Something is assigned, or may be: what was known of it is gone.
+    fn forget(&mut self, changed: Place) {
+        self.sure.retain(|place| !is_inside(place, &changed));
+        self.changed.push(changed);
+    }
+
+    /// Forget what a loop changes on any of its turns.
+    fn forget_changes(&mut self, parts: &[&Expr]) {
+        let mut found = Vec::new();
+        parts.iter().for_each(|part| changes(part, &mut found));
+        for (name, fields) in found {
+            if let Some(binding) = self.lookup(name) {
+                self.forget((binding.id, fields.iter().map(|field| field.name.clone()).collect()));
+            }
+        }
+    }
+
+    /// `value` goes to `place`. It has to be asked with what is known before.
+    fn is_sure(&self, value: &Expr) -> bool {
+        let value = value.bare();
+        match value.change.get() {
+            Change::Maybe(_) => !gives_nil(value),
+            Change::Sure(_) => true,
+            Change::Same => self.place_of(value).is_some_and(|place| self.sure.contains(&place)),
+        }
+    }
+
+    /// An assignment to a place whose type is `ty`.
+    fn assign(&mut self, place: Place, ty: Ty, value: &Expr) {
+        let sure = matches!(ty, Ty::Maybe(_)) && self.is_sure(value);
+        self.forget(place.clone());
+        if sure {
+            self.sure.push(place);
+        }
+    }
+
+    /// Something that can be `nil` is where it can't.
+    fn may_be_nil(&mut self, expr: &Expr, needed: Type) {
+        let mut value = expr.bare();
+        while let ExprKind::Block(items) = &value.kind
+            && let Some(last) = items.last()
+        {
+            value = last.bare();
+        }
+        let needed = Ty::from(needed).a();
+        let (message, help) = match self.place_of(value) {
+            Some(_) => {
+                let name = contract::text(value);
+                (
+                    format!("'{}' can be `nil`, and here it has to be {}", name, needed),
+                    format!("check it first: `if {} != nil {{ ... }}`", name),
+                )
+            }
+            None => (
+                format!("This can be `nil`, and here it has to be {}", needed),
+                "give it a name and check it: `let x = ...`, and then `if x != nil { ... }`".to_string(),
+            ),
+        };
+        self.error(Diagnostic::new(Code::E227, value.span, message).with_help(help));
+    }
+
+    /// The type of an expression whose value can't be `nil` where it is.
+    fn sure(&mut self, expr: &Expr) -> Ty {
+        let ty = self.expr(expr, true);
+        self.without_nil(ty, expr)
+    }
+
+    fn without_nil(&mut self, ty: Ty, expr: &Expr) -> Ty {
+        match ty {
+            Ty::Maybe(sure) => {
+                self.may_be_nil(expr, *sure);
+                (*sure).into()
+            }
+            ty => ty,
+        }
+    }
+
+    /// Whether a value fits where it goes. If all that is wrong is that it can
+    /// be `nil`, that is already reported.
+    fn fits(&mut self, found: Ty, expected: Ty, expr: &Expr) -> bool {
+        if let Ty::Maybe(sure) = found
+            && expected == Ty::from(*sure)
+        {
+            self.may_be_nil(expr, *sure);
+            return true;
+        }
+        found.fits(expected)
+    }
+
+    /// Both sides of a binary operation.
+    fn sides(&mut self, left: &Expr, op: BinaryOp, right: &Expr, wanted: Option<Type>) -> (Ty, Ty) {
+        // `[] + xs`, `xs == []`, `x == nil`: each side can tell the other's type.
+        let swap = is_blank(left) && !is_blank(right);
+        let (first, second) = if swap { (right, left) } else { (left, right) };
+        let mut ty = self.typed(first, true, wanted);
+        let equality = matches!(op, BinaryOp::Equal | BinaryOp::NotEqual);
+        let other = if equality {
+            let mut other = self.typed(second, true, ty.written());
+            // Compared with `nil`, it is as it was declared, even where it was checked.
+            let declared = |ty: &mut Ty, expr: &Expr| {
+                if let Change::Sure(sure) = expr.bare().change.get() {
+                    expr.bare().change.set(Change::Same);
+                    *ty = Type::maybe(sure).into();
+                }
+            };
+            if other == Ty::Nil {
+                declared(&mut ty, first);
+            } else if ty == Ty::Nil {
+                declared(&mut other, second);
+            }
+            // A side that is always there, or never, next to one that can be missing.
+            let lift = |ty: &mut Ty, expr: &Expr, other: Ty| {
+                if let Ty::Maybe(sure) = other
+                    && (*ty == Ty::Nil || *ty == Ty::from(*sure))
+                {
+                    become_maybe(expr, Type::Maybe(sure));
+                    *ty = other;
+                }
+            };
+            lift(&mut ty, first, other);
+            lift(&mut other, second, ty);
+            other
+        } else {
+            ty = self.without_nil(ty, first);
+            let other = self.typed(second, true, ty.written());
+            self.without_nil(other, second)
+        };
+        if swap { (other, ty) } else { (ty, other) }
+    }
+
+    /// One of the ways an `if` can go, when `says` is what isn't `nil` there.
+    /// Gives what isn't `nil` at its end too.
+    fn way(&mut self, branch: &Expr, used: bool, wanted: Option<Type>, says: Vec<Place>) -> (Ty, Vec<Place>) {
+        let before = self.sure.clone();
+        self.sure.extend(says);
+        let ty = self.as_it_comes(branch, used, wanted);
+        (ty, std::mem::replace(&mut self.sure, before))
+    }
+
+    /// The body of a loop, whose condition and invariants say this. After it, all that
+    /// is sure is `before`, unless the only way out is through its condition.
+    fn turn(&mut self, body: &Expr, before: Vec<Place>, says: Vec<Place>, at_the_end: Vec<Place>) {
+        let after: Vec<Place> = self.sure.iter().cloned().chain(at_the_end).collect();
+        self.sure.extend(says);
+        let outer = std::mem::replace(&mut self.breaks, false);
+        self.expr(body, false);
+        let breaks = std::mem::replace(&mut self.breaks, outer);
+        self.sure = if breaks { before } else { after };
     }
 
     fn wrong_result(function: &Function, found: Ty, span: Span) -> Diagnostic {
@@ -357,6 +619,10 @@ impl Checker {
                     found.a()
                 ),
             )
+            .with_optional_help(match (function.return_type, found) {
+                (Type::Maybe(_), Ty::Nil) => Some("end it with `nil`, for when there is nothing to return"),
+                _ => None,
+            })
         }
     }
 
@@ -366,10 +632,33 @@ impl Checker {
         self.typed(expr, used, None)
     }
 
-    /// `expr`, when the place it goes in already has a type. Only an empty
-    /// list needs to know: everything else has a type of its own.
+    /// `expr`, when the place it goes in already has a type. Only an empty list
+    /// and `nil` need to know: everything else has a type of its own. Where a `T?` is
+    /// wanted, a `T` becomes one.
     fn typed(&mut self, expr: &Expr, used: bool, wanted: Option<Type>) -> Ty {
+        let ty = self.as_it_comes(expr, used, wanted);
+        match wanted {
+            Some(wanted @ Type::Maybe(sure))
+                if ty == Ty::from(*sure) || ty == Ty::Nil && gives_nil(expr) =>
+            {
+                become_maybe(expr, wanted);
+                wanted.into()
+            }
+            _ => ty,
+        }
+    }
+
+    /// The same, but a `T` is still a `T` where a `T?` is wanted: it's what tells that
+    /// a block or an `if` is never `nil`.
+    fn as_it_comes(&mut self, expr: &Expr, used: bool, wanted: Option<Type>) -> Ty {
+        expr.change.set(Change::Same);
+        self.own_type(expr, used, wanted)
+    }
+
+    fn own_type(&mut self, expr: &Expr, used: bool, wanted: Option<Type>) -> Ty {
         let span = expr.span;
+        // What a `T` inside a `T?` would want.
+        let inside = wanted.map(Type::sure);
         match &expr.kind {
             ExprKind::Int(_) => Ty::Int,
             ExprKind::Float(_) => Ty::Float,
@@ -377,7 +666,7 @@ impl Checker {
             ExprKind::Bool(_) => Ty::Bool,
             ExprKind::Nil => Ty::Nil,
             ExprKind::Variable(name) => match self.lookup(name) {
-                Some(binding) => binding.ty,
+                Some(binding) => self.read(expr, binding.ty),
                 None => {
                     let error = if self.functions.contains_key(name) {
                         Diagnostic::new(
@@ -395,7 +684,7 @@ impl Checker {
             },
             ExprKind::Grouping(inner) => self.typed(inner, used, wanted),
             ExprKind::Unary { op, right } => {
-                let right_ty = self.expr(right, true);
+                let right_ty = self.sure(right);
                 if right_ty.is_open() {
                     return right_ty;
                 }
@@ -416,14 +705,7 @@ impl Checker {
                 }
             }
             ExprKind::Binary { left, op, right } => {
-                // `[] + xs`, `xs == []`: each side can tell the other's type.
-                let (left, right) = if is_bare(left) && !is_bare(right) {
-                    let right = self.typed(right, true, wanted);
-                    (self.typed(left, true, right.written()), right)
-                } else {
-                    let left = self.typed(left, true, wanted);
-                    (left, self.typed(right, true, left.written()))
-                };
+                let (left, right) = self.sides(left, *op, right, inside);
                 self.binary(left, *op, right, span)
             }
             ExprKind::Logical { left, op, right } => {
@@ -431,10 +713,16 @@ impl Checker {
                     LogicalOp::And => "Each side of `and`",
                     LogicalOp::Or => "Each side of `or`",
                 };
-                let left_ty = self.expr(left, true);
+                let since = self.changed.len();
+                let left_ty = self.sure(left);
                 self.expect_bool(left_ty, left.span, what);
-                let right_ty = self.expr(right, true);
+                // The right side only runs if the left one doesn't decide.
+                let says = self.says_since(left, *op == LogicalOp::And, since);
+                let before = self.sure.clone();
+                self.sure.extend(says);
+                let right_ty = self.sure(right);
                 self.expect_bool(right_ty, right.span, what);
+                self.sure.retain(|place| before.contains(place));
                 Ty::Bool
             }
             ExprKind::Print(value) => {
@@ -442,7 +730,7 @@ impl Checker {
                 Ty::Nil
             }
             ExprKind::Assert(clause) => {
-                self.clause(clause, "An `assert`");
+                self.fact(clause, "An `assert`");
                 Ty::Nil
             }
             ExprKind::Declare {
@@ -450,6 +738,7 @@ impl Checker {
                 mutable,
                 annotation,
                 value,
+                ty: written,
             } => {
                 let mut ty = match self.typed(value, true, *annotation) {
                     // The rest of the block never runs; don't pin a type.
@@ -458,7 +747,7 @@ impl Checker {
                 };
                 if let Some(annotation) = annotation {
                     let annotation = Ty::from(*annotation);
-                    if !ty.fits(annotation) {
+                    if !self.fits(ty, annotation, value) {
                         self.error(Diagnostic::new(
                             Code::E209,
                             value.value_span(),
@@ -472,8 +761,10 @@ impl Checker {
                     }
                     ty = annotation;
                 }
-                let scope = self.scopes.last_mut().expect("there is always a scope");
-                if scope.contains_key(name) {
+                if let Some(ty) = ty.written() {
+                    let _ = written.set(ty);
+                }
+                if self.scopes.last().is_some_and(|scope| scope.contains_key(name)) {
                     self.error(Diagnostic::new(
                         Code::E206,
                         span,
@@ -481,7 +772,9 @@ impl Checker {
                     ));
                 } else {
                     let kind = if *mutable { Kind::Var } else { Kind::Let };
-                    scope.insert(name.clone(), Binding { ty, kind });
+                    let place = (self.bindings, Vec::new());
+                    self.assign(place, ty, value);
+                    self.bind(name.clone(), ty, kind);
                 }
                 Ty::Nil
             }
@@ -489,54 +782,64 @@ impl Checker {
                 let variable = self.lookup(name);
                 let value_ty = self.typed(value, true, variable.and_then(|v| v.ty.written()));
                 let error = match variable {
-                    Some(Binding { ty, kind: Kind::Var }) if !value_ty.fits(ty) => Some(Diagnostic::new(
-                        Code::E209,
-                        value.span,
-                        format!(
-                            "Cannot assign {} to '{}', which holds {}",
-                            value_ty.a(),
-                            name,
-                            ty.a()
-                        ),
-                    )),
+                    Some(Binding { ty, kind: Kind::Var, .. }) if !self.fits(value_ty, ty, value) => Some(
+                        Diagnostic::new(
+                            Code::E209,
+                            value.span,
+                            format!(
+                                "Cannot assign {} to '{}', which holds {}",
+                                value_ty.a(),
+                                name,
+                                ty.a()
+                            ),
+                        )
+                        .with_optional_help((ty == Ty::Nil).then(|| {
+                            format!("say what it can hold: `var {}: {}? = nil`", name, value_ty.name())
+                        })),
+                    ),
                     variable => self.immutable(name, variable, span),
                 };
                 if let Some(error) = error {
                     self.error(error);
                 }
+                if let Some(Binding { ty, id, .. }) = variable {
+                    self.assign((id, Vec::new()), ty, value);
+                }
                 Ty::Nil
             }
             ExprKind::AssignItem { name, path, value } => self.assign_item(name, path, value, span),
             ExprKind::Field { value, field } => {
-                let ty = self.expr(value, true);
-                self.field(ty, field)
+                let ty = self.sure(value);
+                let ty = self.field(ty, field);
+                self.read(expr, ty)
             }
             ExprKind::New { ty, fields } => self.new_struct(ty, fields, span),
             ExprKind::SortBy { list, field } => {
-                let ty = self.expr(list, true);
+                let ty = self.sure(list);
                 self.sort_by(ty, field, list.span);
                 ty
             }
             ExprKind::List { items, item } => {
-                let ty = self.list(items, wanted, span);
+                let ty = self.list(items, inside, span);
                 if let Ty::List(ty) = ty {
                     let _ = item.set(*ty);
                 }
                 ty
             }
             ExprKind::Map { pairs, types } => {
-                let ty = self.map(pairs, wanted, span);
+                let ty = self.map(pairs, inside, span);
                 if let Ty::Map(pair) = ty {
                     let _ = types.set(*pair);
                 }
                 ty
             }
             ExprKind::Index { list, index } => {
-                let list_ty = self.expr(list, true);
+                let list_ty = self.sure(list);
                 self.place(list_ty, index, list.span)
             }
             ExprKind::Slice { list, start, end } => {
-                let list_ty = self.typed(list, true, wanted);
+                let list_ty = self.typed(list, true, inside);
+                let list_ty = self.without_nil(list_ty, list);
                 self.expect_int(start, "Where a slice starts");
                 self.expect_int(end, "Where a slice ends");
                 match list_ty {
@@ -557,7 +860,7 @@ impl Checker {
                 let keyword = if *all { "forall" } else { "exists" };
                 self.only_in_clauses(&format!("`{}`", keyword), span, "use a `for` loop");
                 self.header(header, span);
-                let ty = self.expr(body, true);
+                let ty = self.sure(body);
                 self.expect_bool(ty, body.span, "What a `forall` or `exists` says");
                 self.scopes.pop();
                 Ty::Bool
@@ -568,17 +871,19 @@ impl Checker {
                 body,
             } => {
                 self.header(header, span);
+                self.forget_changes(&[body]);
+                let before = self.sure.clone();
                 // An invariant is about the position, not about one item.
                 let item = header
                     .item_name()
                     .and_then(|name| self.scopes.last_mut()?.remove_entry(name));
                 for invariant in invariants {
-                    self.clause(invariant, "A loop invariant");
+                    self.fact(invariant, "A loop invariant");
                 }
                 if let (Some((name, binding)), Some(scope)) = (item, self.scopes.last_mut()) {
                     scope.insert(name, binding);
                 }
-                self.expr(body, false);
+                self.turn(body, before, Vec::new(), Vec::new());
                 self.scopes.pop();
                 Ty::Nil
             }
@@ -593,22 +898,44 @@ impl Checker {
                 then_branch,
                 else_branch,
             } => {
-                let condition_ty = self.expr(condition, true);
+                let since = self.changed.len();
+                let condition_ty = self.sure(condition);
                 self.expect_bool(condition_ty, condition.span, "An `if` condition");
+                let yes = self.says_since(condition, true, since);
+                let no = self.says_since(condition, false, since);
                 match else_branch {
                     Some(else_branch) => {
                         // An empty list in one takes its type from the other.
-                        let (then_ty, else_ty) = if is_bare(then_branch) {
-                            let ty = self.typed(else_branch, used, wanted);
-                            (self.typed(then_branch, used, wanted.or(ty.written())), ty)
+                        let ((mut then_ty, then_sure), (mut else_ty, else_sure)) = if is_bare(then_branch) {
+                            let way = self.way(else_branch, used, wanted, no);
+                            (self.way(then_branch, used, wanted.or(way.0.written()), yes), way)
                         } else {
-                            let ty = self.typed(then_branch, used, wanted);
-                            (ty, self.typed(else_branch, used, wanted.or(ty.written())))
+                            let way = self.way(then_branch, used, wanted, yes);
+                            let wanted = wanted.or(way.0.written());
+                            (way, self.way(else_branch, used, wanted, no))
                         };
+                        self.sure = after(then_ty, then_sure, else_ty, else_sure);
+                        // Only if one of them can be `nil`: without it, the whole can't.
+                        let maybe = match (then_ty, else_ty, wanted) {
+                            (Ty::Maybe(_), ..) => then_ty.written(),
+                            (_, Ty::Maybe(_), _) => else_ty.written(),
+                            (Ty::Nil, ..) | (_, Ty::Nil, _) if then_ty != else_ty => wanted,
+                            _ => None,
+                        };
+                        if let Some(maybe @ Type::Maybe(sure)) = maybe {
+                            for (ty, branch) in [(&mut then_ty, then_branch), (&mut else_ty, else_branch)] {
+                                if *ty == Ty::from(*sure) || *ty == Ty::Nil && gives_nil(branch) {
+                                    become_maybe(branch, maybe);
+                                    *ty = maybe.into();
+                                }
+                            }
+                        }
                         self.join(then_ty, else_ty, else_branch.value_span())
                     }
                     None => {
-                        self.expr(then_branch, false);
+                        let (then_ty, then_sure) = self.way(then_branch, false, None, yes);
+                        let else_sure = self.sure.iter().cloned().chain(no).collect();
+                        self.sure = after(then_ty, then_sure, Ty::Nil, else_sure);
                         if used {
                             self.error(
                                 Diagnostic::new(
@@ -629,15 +956,29 @@ impl Checker {
                 invariants,
                 body,
             } => {
-                let condition_ty = self.expr(condition, true);
+                self.forget_changes(&[condition, body]);
+                let before = self.sure.clone();
+                let since = self.changed.len();
+                let condition_ty = self.sure(condition);
                 self.expect_bool(condition_ty, condition.span, "A `while` condition");
+                let yes = self.says_since(condition, true, since);
+                let no = self.says_since(condition, false, since);
+                // The invariants are looked at before the condition.
+                let after = std::mem::replace(&mut self.sure, before.clone());
+                let mut always = Vec::new();
                 for invariant in invariants {
-                    self.clause(invariant, "A loop invariant");
+                    self.fact(invariant, "A loop invariant");
+                    always.extend(self.says_since(invariant, true, since));
                 }
-                self.expr(body, false);
+                self.sure = after.into_iter().chain(always).collect();
+                self.turn(body, before, yes, no);
                 Ty::Nil
             }
-            ExprKind::Break | ExprKind::Continue => Ty::Never,
+            ExprKind::Break => {
+                self.breaks = true;
+                Ty::Never
+            }
+            ExprKind::Continue => Ty::Never,
             // Checked by `program`; the parser keeps them at the top level.
             ExprKind::Function(_) | ExprKind::Struct(_) | ExprKind::Predicate(_) => Ty::Nil,
             ExprKind::Holds { predicate, args } => {
@@ -656,7 +997,7 @@ impl Checker {
                 };
                 if let Some(function) = self.current.clone() {
                     let expected = Ty::from(function.return_type);
-                    if !found.fits(expected) {
+                    if !value.as_ref().map_or(found.fits(expected), |value| self.fits(found, expected, value)) {
                         let error = match value {
                             None => Diagnostic::new(
                                 Code::E216,
@@ -685,7 +1026,7 @@ impl Checker {
         let mut jumps = false;
         for (i, item) in items.iter().enumerate() {
             let is_last = i + 1 == items.len();
-            ty = self.typed(item, used && is_last, if is_last { wanted } else { None });
+            ty = self.as_it_comes(item, used && is_last, if is_last { wanted } else { None });
             jumps |= ty == Ty::Never;
         }
         if jumps { Ty::Never } else { ty }
@@ -728,7 +1069,7 @@ impl Checker {
             return self.error(Diagnostic::new(Code::E214, span, message));
         }
         for ((param, found), arg) in params.iter().zip(types).zip(args) {
-            if !found.fits(param.ty.into()) {
+            if !self.fits(found, param.ty.into(), arg) {
                 self.error(Diagnostic::new(
                     Code::E215,
                     arg.span,
@@ -769,7 +1110,10 @@ impl Checker {
         let types: Vec<Ty> = args
             .iter()
             .enumerate()
-            .map(|(i, arg)| self.typed(arg, true, (name == "join" && i == 0).then_some(texts)))
+            .map(|(i, arg)| {
+                let ty = self.typed(arg, true, (name == "join" && i == 0).then_some(texts));
+                self.without_nil(ty, arg)
+            })
             .collect();
         if types.len() != count {
             let s = if count == 1 { "" } else { "s" };
@@ -914,7 +1258,7 @@ impl Checker {
                 let message = format!("Field '{}' is given twice", field.name);
                 self.error(Diagnostic::new(Code::E225, field.span, message));
             }
-            if !found.fits(wanted) {
+            if !self.fits(found, wanted, value) {
                 let message = format!(
                     "Field '{}' of '{}' must be {}, found {}",
                     field.name,
@@ -966,7 +1310,7 @@ impl Checker {
     fn place(&mut self, ty: Ty, index: &Expr, span: Span) -> Ty {
         match ty {
             Ty::Map((key, value)) => {
-                let found = self.expr(index, true);
+                let found = self.sure(index);
                 self.expect_key(found, *key, index.span);
                 (*value).into()
             }
@@ -1010,7 +1354,7 @@ impl Checker {
         }
         let mut open = false;
         for (key, value) in pairs {
-            let found = self.expr(key, true);
+            let found = self.sure(key);
             match found.written() {
                 None => open = true,
                 Some(ty) if !ty.is_key() => {
@@ -1030,10 +1374,13 @@ impl Checker {
             match found.written() {
                 None => open = true,
                 Some(Type::Nil) => {
-                    self.error(Diagnostic::new(Code::E220, value.span, "A map can't hold `nil`"));
+                    let name = |ty: Option<Type>, other: &str| ty.map_or(other.to_string(), |ty| ty.name());
+                    let (keys, values) = (name(key_ty, "String"), name(value_ty, "Int"));
+                    let help = format!("write its type where it goes, with a `?`: `[{keys}: {values}?]`");
+                    self.error(Diagnostic::new(Code::E220, value.span, "This map can't hold `nil`").with_help(help));
                     open = true;
                 }
-                Some(ty) if ty != *value_ty.get_or_insert(ty) => {
+                Some(ty) if !self.fits(found, (*value_ty.get_or_insert(ty)).into(), value) => {
                     let expected = value_ty.unwrap_or(ty).name();
                     self.error(Diagnostic::new(
                         Code::E220,
@@ -1067,7 +1414,7 @@ impl Checker {
     }
 
     fn expect_int(&mut self, expr: &Expr, what: &str) {
-        let ty = self.expr(expr, true);
+        let ty = self.sure(expr);
         if !ty.fits(Ty::Int) {
             self.error(Diagnostic::new(
                 Code::E219,
@@ -1103,13 +1450,11 @@ impl Checker {
                 continue;
             };
             if ty == Type::Nil {
-                self.error(Diagnostic::new(
-                    Code::E220,
-                    item.span,
-                    "A list can't hold `nil`",
-                ));
+                let sure = item_ty.map_or("Int".to_string(), |ty| ty.name());
+                let help = format!("write its type where it goes, with a `?`: `[{sure}?]`");
+                self.error(Diagnostic::new(Code::E220, item.span, "This list can't hold `nil`").with_help(help));
                 open = true;
-            } else if ty != *item_ty.get_or_insert(ty) {
+            } else if !self.fits(found, (*item_ty.get_or_insert(ty)).into(), item) {
                 let expected = Ty::from(item_ty.unwrap_or(ty));
                 self.error(Diagnostic::new(
                     Code::E220,
@@ -1134,7 +1479,7 @@ impl Checker {
                 Ty::Unknown
             }
             None => {
-                let list = self.expr(&header.over, true);
+                let list = self.sure(&header.over);
                 let help = match list {
                     Ty::Map(_) => "go through its keys: `for k in keys(m)`",
                     _ => "to count, use a range: `for i in 0..n`",
@@ -1157,19 +1502,32 @@ impl Checker {
                 format!("'{}' is used for both the position and the item", header.first),
             ));
         }
-        let mut scope = HashMap::new();
+        self.scopes.push(HashMap::new());
         for (name, ty) in [(header.item_name(), item), (header.index_name(), Ty::Int)] {
             if let Some(name) = name {
-                scope.insert(name.to_string(), Binding { ty, kind: Kind::Each });
+                self.bind(name.to_string(), ty, Kind::Each);
             }
         }
-        self.scopes.push(scope);
     }
 
     fn assign_item(&mut self, name: &str, path: &[Step], value: &Expr, span: Span) -> Ty {
         let variable = self.lookup(name);
         let mut ty = variable.map_or(Ty::Unknown, |variable| variable.ty);
+        // The fields before the first index.
+        let mut fields = Vec::new();
+        let mut in_item = false;
         for step in path {
+            if let Ty::Maybe(sure) = ty {
+                let message = "What is inside something that can be `nil` can't be changed in place";
+                self.error(Diagnostic::new(Code::E227, span, message).with_help(
+                    "when it isn't `nil`, copy it into a `var`, change the copy and assign it back",
+                ));
+                ty = (*sure).into();
+            }
+            match step {
+                Step::Field(field) if !in_item => fields.push(field.name.clone()),
+                _ => in_item = true,
+            }
             ty = match step {
                 Step::Index(index) => self.place(ty, index, span),
                 Step::Field(field) => self.field(ty, field),
@@ -1178,12 +1536,16 @@ impl Checker {
         let found = self.typed(value, true, ty.written());
         if let Some(error) = self.immutable(name, variable, span) {
             self.error(error);
-        } else if !found.fits(ty) {
+        } else if !self.fits(found, ty, value) {
             self.error(Diagnostic::new(
                 Code::E209,
                 value.value_span(),
                 format!("Cannot put {} in '{}' here: it must be {}", found.a(), name, ty.a()),
             ));
+        }
+        if let Some(variable) = variable {
+            // An item isn't a place of its own: nothing is known about it.
+            self.assign((variable.id, fields), if in_item { Ty::Unknown } else { ty }, value);
         }
         Ty::Nil
     }
@@ -1213,7 +1575,12 @@ impl Checker {
             (Ty::Unknown, _) | (_, Ty::Unknown) => Ty::Unknown,
             _ if a == b => a,
             _ => {
-                self.error(Diagnostic::new(
+                let maybe = match (a, b) {
+                    (Ty::Nil, ty) | (ty, Ty::Nil) => ty.written().map(Type::maybe),
+                    (Ty::Maybe(_), _) => a.written(),
+                    _ => b.written(),
+                };
+                let error = Diagnostic::new(
                     Code::E210,
                     else_span,
                     format!(
@@ -1221,7 +1588,13 @@ impl Checker {
                         a.name(),
                         b.name()
                     ),
-                ));
+                );
+                self.error(error.with_optional_help(match maybe {
+                    Some(ty @ Type::Maybe(sure)) if [a, b].iter().all(|side| {
+                        [Ty::Nil, ty.into(), (*sure).into()].contains(side)
+                    }) => Some(format!("write the type where it goes: `let x: {} = if ...`", ty.name())),
+                    _ => None,
+                }));
                 Ty::Unknown
             }
         }
@@ -1301,6 +1674,15 @@ impl Checker {
                     Greater => ">",
                     _ => ">=",
                 };
+                if matches!(op, Equal | NotEqual) && (left == Ty::Nil || right == Ty::Nil) {
+                    let other = if left == Ty::Nil { right } else { left };
+                    let message = format!("This is {}, which is never `nil`", other.a());
+                    self.error(
+                        Diagnostic::new(Code::E204, span, message)
+                            .with_help(format!("only something of type `{}?` can be", other.name())),
+                    );
+                    return Ty::Unknown;
+                }
                 let help = if matches!(op, Equal | NotEqual) {
                     "values of different types are never equal"
                 } else {
@@ -1363,10 +1745,24 @@ impl Checker {
     }
 }
 
-/// The names that the parameters give.
-fn frame(params: &[Param]) -> HashMap<String, Binding> {
-    let binding = |param: &Param| Binding { ty: param.ty.into(), kind: Kind::Param };
-    params.iter().map(|param| (param.name.clone(), binding(param))).collect()
+/// Write down that the value of an expression is read as this `T?`.
+fn become_maybe(expr: &Expr, ty: Type) {
+    expr.change.set(match expr.change.get() {
+        // It already was one before it was read as a `T`.
+        Change::Sure(_) => Change::Same,
+        _ => Change::Maybe(ty),
+    });
+}
+
+/// What isn't `nil` after an `if`: what isn't at the end of the ways that get there.
+fn after(a: Ty, mut sure_a: Vec<Place>, b: Ty, sure_b: Vec<Place>) -> Vec<Place> {
+    if a == Ty::Never {
+        return sure_b;
+    }
+    if b != Ty::Never {
+        sure_a.retain(|place| sure_b.contains(place));
+    }
+    sure_a
 }
 
 /// Whether an expression is an empty list or map, or holds only those: nothing
@@ -1381,10 +1777,36 @@ fn is_bare(expr: &Expr) -> bool {
     }
 }
 
+/// Whether an expression gives a `nil` that is written in it, and not the one of
+/// something without a value.
+fn gives_nil(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Nil => true,
+        ExprKind::Grouping(inner) => gives_nil(inner),
+        ExprKind::Block(items) => items.last().is_some_and(gives_nil),
+        ExprKind::If { then_branch, else_branch: Some(else_branch), .. } => gives_nil(then_branch) && gives_nil(else_branch),
+        _ => false,
+    }
+}
+
+/// Whether nothing in an expression tells its type, and it does nothing either: it
+/// can be checked after what goes behind it, whatever that changes.
+fn is_blank(expr: &Expr) -> bool {
+    let is_literal = |key: &Expr| matches!(key.kind, ExprKind::Int(_) | ExprKind::Str(_));
+    match &expr.kind {
+        ExprKind::Nil => true,
+        ExprKind::Grouping(inner) => is_blank(inner),
+        ExprKind::List { items, .. } => items.iter().all(is_blank),
+        ExprKind::Map { pairs, .. } => pairs.iter().all(|(key, value)| is_literal(key) && is_blank(value)),
+        ExprKind::Block(items) => matches!(&items[..], [only] if is_blank(only)),
+        _ => false,
+    }
+}
+
 /// Whether values of type `ty` have a `wanted` somewhere inside.
 fn holds(ty: Type, wanted: &'static Struct, seen: &mut Vec<&'static Struct>) -> bool {
     match ty {
-        Type::List(item) => holds(*item, wanted, seen),
+        Type::List(item) | Type::Maybe(item) => holds(*item, wanted, seen),
         Type::Map((_, value)) => holds(*value, wanted, seen),
         Type::Struct(ty) if ty == wanted => true,
         Type::Struct(ty) => {

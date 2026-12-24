@@ -1,0 +1,28 @@
+# Mistakes with values that may be missing (D35)
+fn find(xs: [Int], x: Int) -> Int? {
+  for i, y in xs {
+    if x == y { return i }
+  }
+  nil
+}
+
+struct Answer {
+  steps: Int?
+}
+
+let xs = [5, 7]
+print xs[find(xs, 7)]
+let at = find(xs, 7)
+print at + 1
+if at == nil { print xs[at] } else { print xs[at] }
+
+var answer = Answer(steps: 2)
+print answer.steps + 1
+answer.steps = at
+print answer.steps + 1
+
+var best = nil
+best = 3
+for i in 0..2 {
+  let n: Int = if i == 0 { at } else { 1 }
+}

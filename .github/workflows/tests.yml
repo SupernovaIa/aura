@@ -25,7 +25,7 @@ jobs:
       - run: cargo clippy --release --all-targets -- -D warnings
       - run: cargo test --release
       # New random programs each time, in the VM and as machine code.
-      - run: cargo test --release random_programs_run_the_same -- --nocapture
+      - run: cargo test --release -- random_programs_run_the_same nothing_is_nil --nocapture
         env:
           AURA_FUZZ: 5000
           AURA_SEED: ${{ github.run_number }}

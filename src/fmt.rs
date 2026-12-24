@@ -476,6 +476,7 @@ impl Formatter {
                 mutable,
                 annotation,
                 value,
+                ..
             } => self.prefixed(&declaration(name, *mutable, *annotation), value, level, col),
             ExprKind::Index { list, index } => {
                 let list = self.expr(list, level, col);
@@ -622,6 +623,7 @@ impl Formatter {
                 mutable,
                 annotation,
                 value,
+                ..
             } => format!("{}{}", declaration(name, *mutable, *annotation), self.flat(value)?),
             ExprKind::Index { list, index } => format!("{}[{}]", self.flat(list)?, self.flat(index)?),
             ExprKind::Slice { list, start, end } => {

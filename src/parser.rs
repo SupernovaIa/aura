@@ -145,6 +145,7 @@ impl Parser {
                     mutable,
                     annotation,
                     value: Box::new(value),
+                    ty: OnceCell::new(),
                 };
                 Ok(self.node(kind, start))
             }
@@ -504,7 +505,26 @@ impl Parser {
         Ok(clauses)
     }
 
+    /// A type, maybe followed by `?` (D35).
     fn type_name(&mut self) -> Parsed<Type> {
+        let start = self.start();
+        let ty = self.sure_type()?;
+        if !self.check(&Token::Question) {
+            return Ok(ty);
+        }
+        self.advance();
+        let mut why = "`nil` is the only value of Nil";
+        if self.check(&Token::Question) {
+            self.advance();
+            why = "one `?` is enough: there is only one `nil`";
+        } else if ty != Type::Nil {
+            return Ok(Type::maybe(ty));
+        }
+        let span = Span { start, end: self.prev_end };
+        Err(Diagnostic::new(Code::E111, span, "This `?` adds nothing").with_help(why))
+    }
+
+    fn sure_type(&mut self) -> Parsed<Type> {
         if self.check(&Token::LBracket) {
             self.advance();
             let (item, span) = self.type_inside("A list or a map")?;
@@ -525,7 +545,7 @@ impl Parser {
         let (name, span) = self.ident("Expected a type")?;
         Type::from_name(&name).or(self.struct_called(&name).map(Type::Struct)).ok_or_else(|| {
             Diagnostic::new(Code::E111, span, format!("Unknown type '{}'", name))
-                .with_help("the types are Int, Float, Bool, String and Nil, lists like [Int], maps like [String: Int] and the structs of the program")
+                .with_help("the types are Int, Float, Bool, String and Nil, lists like [Int], maps like [String: Int] and the structs of the program; `Int?` is an Int or `nil`")
         })
     }
 
@@ -839,7 +859,7 @@ impl Parser {
                 let mut args = self.arguments(&name)?;
                 // The name of a field, and never of a variable: see D31.
                 let kind = match (name.as_str(), args.as_slice()) {
-                    ("sort", [_, Expr { kind: ExprKind::Variable(field), span }]) => {
+                    ("sort", [_, Expr { kind: ExprKind::Variable(field), span, .. }]) => {
                         let field = FieldName { name: field.clone(), span: *span };
                         ExprKind::SortBy { list: Box::new(args.swap_remove(0)), field }
                     }
@@ -1081,6 +1101,11 @@ impl Parser {
             (Token::Ident(_), _, "class" | "record" | "type") => {
                 "a type with fields is declared with `struct`".to_string()
             }
+            (Token::Question, _, "" | "?") => "a `?` goes only after a type, as in `Int?`".to_string(),
+            (Token::Question, _, name) => format!(
+                "a `?` goes only after a type, as in `Int?`. To use a value only if it is there, write \
+                 `if {name} != nil {{ ... }}`"
+            ),
             _ => "put each item on its own line".to_string(),
         }
     }

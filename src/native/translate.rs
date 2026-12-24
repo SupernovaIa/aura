@@ -118,10 +118,10 @@ fn calls(instr: Instr) -> Calls {
         | AddFloat(..) | SubFloat(..) | MulFloat(..) | DivFloat(..) | FloorDivFloat(..)
         | NegateFloat(..) | Equal(..) | NotEqual(..) | Less(..) | LessEqual(..)
         | EqualFloat(..) | LessFloat(..) | LessEqualFloat(..) | Not(..) | Return(..)
-        | ReturnObject(..) | ReturnNil | GetFieldNumber(..) => Calls::Never,
+        | ReturnObject(..) | ReturnNil | GetFieldNumber(..) | Unboxed(..) | IsNil(..) => Calls::Never,
         Len(..) | GetNumber(..) | SetNumber(..) | PushNumber(..) | MoveObject(..) | Drop(..)
         | GetObject(..) | TakeObject(..) | SetObject(..) | PushObject(..) | GetFieldObject(..)
-        | TakeField(..) | SetFieldNumber(..) | SetFieldObject(..) => Calls::Rarely,
+        | TakeField(..) | SetFieldNumber(..) | SetFieldObject(..) | Boxed(..) => Calls::Rarely,
         _ if instr.target().is_some() => Calls::Never,
         _ => Calls::Always,
     }
@@ -641,6 +641,35 @@ impl Translator<'_> {
                 self.asm.clear(OBJECTS, a * OBJECT_SIZE);
                 self.asm.land(back);
             }
+            Instr::Boxed(d, a) => {
+                let (rare, back) = self.detour(Rare::Apply, pc);
+                let to = d * OBJECT_SIZE;
+                self.release(OBJECTS, to, rare);
+                self.asm.number(A, i64::from(Object::NUMBER));
+                self.asm.str(A, OBJECTS, to);
+                if let Home::Float(from) = self.plan.homes[a as usize] {
+                    self.asm.str_float(from, OBJECTS, to + 8);
+                } else {
+                    let from = self.int(a, A);
+                    self.asm.str(from, OBJECTS, to + 8);
+                }
+                self.asm.land(back);
+            }
+            Instr::Unboxed(d, a) => {
+                let number = a * OBJECT_SIZE + 8;
+                if let Home::Float(to) = self.plan.homes[d as usize] {
+                    self.asm.ldr_float(to, OBJECTS, number);
+                } else {
+                    let to = self.int_for(d);
+                    self.asm.ldr(to, OBJECTS, number);
+                    self.put_int(d, to);
+                }
+            }
+            Instr::IsNil(d, a) => {
+                self.asm.ldr(A, OBJECTS, a * OBJECT_SIZE);
+                self.asm.cmp_const(A, 0);
+                self.set(d, If::Equal);
+            }
             Instr::GetObject(d, a, b) => {
                 let (rare, back) = self.detour(Rare::Apply, pc);
                 self.list(a);
@@ -865,27 +894,34 @@ impl Translator<'_> {
     /// One owner less for what is there. If it was the last one, Rust frees
     /// it. This goes before any change, because then Rust starts again.
     fn release(&mut self, base: R, offset: u32, last: Label) {
-        let empty = self.asm.label();
+        let alone = self.asm.label();
         self.asm.ldr(A, base, offset);
-        self.asm.cbz(A, empty);
+        self.skip_alone(alone);
         self.asm.ldr(B, base, offset + 8);
         self.asm.ldr(C, B, self.layout.owners);
         self.asm.subs_one(C, C);
         self.asm.b_if(If::Equal, last);
         self.asm.str(C, B, self.layout.owners);
-        self.asm.land(empty);
+        self.asm.land(alone);
+    }
+
+    /// Go there if the object whose kind is in `A` has no pointer: it is empty or
+    /// a number.
+    fn skip_alone(&mut self, to: Label) {
+        self.asm.cmp_const(A, Object::NUMBER as i32);
+        self.asm.b_if(If::LessEqual, to);
     }
 
     /// Copy an object, which gets one more owner.
     fn share(&mut self, from: (R, u32), to: (R, u32)) {
-        let empty = self.asm.label();
+        let alone = self.asm.label();
         self.asm.ldr(A, from.0, from.1);
-        self.asm.cbz(A, empty);
+        self.skip_alone(alone);
         self.asm.ldr(B, from.0, from.1 + 8);
         self.asm.ldr(C, B, self.layout.owners);
         self.asm.add_bytes(C, C, 1);
         self.asm.str(C, B, self.layout.owners);
-        self.asm.land(empty);
+        self.asm.land(alone);
         self.copy_object(from, to);
     }
 

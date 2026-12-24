@@ -470,6 +470,11 @@ impl<'a> Runtime<'a> {
             }
 
             Instr::Drop(a) => t[a as usize] = Object::Empty,
+            Instr::Boxed(d, a) => t[d as usize] = Object::Number(n[a as usize]),
+            Instr::Unboxed(d, a) => n[d as usize] = t[a as usize].number(),
+            Instr::IsNil(d, a) => {
+                n[d as usize] = u64::from(matches!(t[a as usize], Object::Empty));
+            }
 
             Instr::Equal(d, a, b) => {
                 n[d as usize] = u64::from(n[a as usize] == n[b as usize]);

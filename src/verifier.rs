@@ -25,7 +25,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::ast::{
-    BinaryOp, Expr, ExprKind, FieldName, Function, Header, LogicalOp, Predicate, Step, Struct, Type, UnaryOp,
+    BinaryOp, Change, Expr, ExprKind, FieldName, Function, Header, LogicalOp, Predicate, Step, Struct, Type, UnaryOp,
 };
 use crate::builtin;
 use crate::contract;
@@ -332,7 +332,8 @@ struct Term {
     ty: Type,
     /// The items of a list written as one (`[a, b]`), which make it simpler
     /// to work with than a list of which only the size is known. Of a struct,
-    /// its fields, when they are known one by one.
+    /// its fields, when they are known one by one. Of a `T?`, its value, or nothing
+    /// if it is `nil`, when it is known which.
     items: Option<Vec<String>>,
 }
 
@@ -381,6 +382,10 @@ impl Term {
                 let values: Option<Vec<Value>> = fields(self).iter().map(Term::value).collect();
                 Some(Value::Struct(of, Rc::new(values?)))
             }
+            Type::Maybe(ty) => match self.items.as_deref()? {
+                [value] => Term::new(value.as_str(), *ty).value(),
+                _ => Some(Value::Nil),
+            },
             _ => None,
         }
     }
@@ -394,7 +399,12 @@ impl Term {
             Value::Str(s) => string(s),
             Value::Bool(b) => Term::new(b.to_string(), Type::Bool),
             Value::List(ty, items) => {
-                list(items.iter().map(|item| Term::known(item).smt).collect(), *ty)
+                let item = |item: &Value| match ty {
+                    Type::Maybe(_) if *item == Value::Nil => as_maybe(&Term::nil(), *ty),
+                    Type::Maybe(_) => as_maybe(&Term::known(item), *ty),
+                    _ => Term::known(item),
+                };
+                list(items.iter().map(|one| item(one).smt).collect(), *ty)
             }
             _ => unreachable!("no function about text gives this"),
         }
@@ -415,6 +425,7 @@ fn sort(ty: Type) -> String {
         Type::List(item) => return format!("(Seq_ {})", sort(*item)),
         Type::Map((key, value)) => return format!("(Map_ {} {})", sort(*key), sort(*value)),
         Type::Struct(of) => return format!("s_{}", of.name),
+        Type::Maybe(ty) => return format!("(Opt_ {})", sort(*ty)),
         Type::Int => "Int",
         Type::Float => "(_ FloatingPoint 11 53)",
         Type::Bool | Type::Nil => "Bool",
@@ -500,6 +511,62 @@ fn filler(ty: Type) -> String {
             ty,
         ),
         Type::Struct(of) => new(of, of.fields().iter().map(|field| filler(field.ty)).collect()).smt,
+        Type::Maybe(_) => as_maybe(&Term::nil(), ty).smt,
+    }
+}
+
+// --- Values that may be missing (D35) ---
+
+/// What a script needs before it can talk about them.
+const MAYBES: &str = "(declare-datatypes ((Opt_ 1)) ((par (T) ((none_) (some_ (val_ T))))))\n";
+
+/// A `T`, or `nil`, as this `T?`.
+fn as_maybe(value: &Term, ty: Type) -> Term {
+    let (smt, items) = match value.ty {
+        Type::Nil => (format!("(as none_ {})", sort(ty)), Vec::new()),
+        _ => (format!("((as some_ {}) {})", sort(ty), value.smt), vec![value.smt.clone()]),
+    };
+    Term { smt, ty, items: Some(items) }
+}
+
+/// The value in a `T?` that isn't `nil`.
+fn as_sure(value: &Term) -> Term {
+    match value.items.as_deref() {
+        Some([known]) => Term::new(known.as_str(), value.ty.sure()),
+        _ => Term::new(format!("(val_ {})", value.smt), value.ty.sure()),
+    }
+}
+
+fn is_nil(value: &Term) -> String {
+    match &value.items {
+        Some(known) => known.is_empty().to_string(),
+        None => format!("(= {} (as none_ {}))", value.smt, sort(value.ty)),
+    }
+}
+
+/// The value of an expression as the place where it is reads it.
+fn changed_by(expr: &Expr, value: Term) -> Term {
+    match expr.change.get() {
+        Change::Same => value,
+        Change::Maybe(ty) => as_maybe(&value, ty),
+        Change::Sure(_) => as_sure(&value),
+    }
+}
+
+/// `left == right`, of two `T?`.
+fn equal_maybes(left: &Term, right: &Term) -> String {
+    let known = |term: &Term| term.items.as_ref().map(|items| !items.is_empty());
+    let values = || equal(&as_sure(left), &as_sure(right));
+    match (known(left), known(right)) {
+        (Some(false), _) => is_nil(right),
+        (_, Some(false)) => is_nil(left),
+        (Some(true), Some(true)) => values(),
+        _ if is_plain(left.ty) => format!("(= {} {})", left.smt, right.smt),
+        (Some(true), None) => and(&not(&is_nil(right)), &values()),
+        (None, Some(true)) => and(&not(&is_nil(left)), &values()),
+        (None, None) => {
+            format!("(ite {} {} {})", is_nil(left), is_nil(right), and(&not(&is_nil(right)), &values()))
+        }
     }
 }
 
@@ -546,7 +613,7 @@ fn place_of(ty: Type, field: &FieldName) -> usize {
 fn declare_structs(structs: &[&'static Struct], mentions: impl Fn(&str) -> bool) -> String {
     fn declare(ty: Type, done: &mut Vec<&'static Struct>, found: &mut String) {
         match ty {
-            Type::List(item) => declare(*item, done, found),
+            Type::List(item) | Type::Maybe(item) => declare(*item, done, found),
             Type::Map((_, value)) => declare(*value, done, found),
             Type::Struct(of) if !done.contains(&of) => {
                 done.push(of);
@@ -683,6 +750,7 @@ fn equal(left: &Term, right: &Term) -> String {
         Type::Float => return format!("(fp.eq {} {})", l, r),
         Type::List(inner) => *inner,
         Type::Map((_, value)) => return same_pairs(l, r, *value),
+        Type::Maybe(_) => return equal_maybes(left, right),
         Type::Struct(_) if !is_plain(left.ty) => {
             let pairs = fields(left).into_iter().zip(fields(right));
             return pairs.fold("true".to_string(), |all, (a, b)| and(&all, &equal(&a, &b)));
@@ -711,6 +779,7 @@ fn equal(left: &Term, right: &Term) -> String {
 fn is_plain(ty: Type) -> bool {
     match ty {
         Type::Struct(of) => of.fields().iter().all(|field| is_plain(field.ty)),
+        Type::Maybe(ty) => is_plain(*ty),
         Type::Float | Type::List(_) | Type::Map(_) => false,
         _ => true,
     }
@@ -763,6 +832,11 @@ fn limits(value: &str, ty: Type) -> Option<String> {
         Type::Int => Some(in_range(value)),
         // It isn't before the empty one, when the order matters (D30).
         Type::String => Some(format!("(text_ {})", value)),
+        Type::Maybe(_) => {
+            let value = Term::new(value, ty);
+            let sure = as_sure(&value);
+            limits(&sure.smt, sure.ty).map(|limits| format!("(or {} {})", is_nil(&value), limits))
+        }
         Type::Struct(_) => fields(&Term::new(value, ty))
             .iter()
             .filter_map(|field| limits(&field.smt, field.ty))
@@ -851,6 +925,12 @@ fn written(smt: &str, ty: Type, most: usize) -> String {
             let fields = fields(&Term::new(smt, ty));
             new(of, fields.iter().map(|field| inside(&field.smt, field.ty)).collect()).smt
         }
+        Type::Maybe(_) => {
+            let value = Term::new(smt, ty);
+            let sure = as_sure(&value);
+            let known = as_maybe(&Term::new(inside(&sure.smt, sure.ty), sure.ty), ty);
+            format!("(ite {} {} {})", is_nil(&value), filler(ty), known.smt)
+        }
         _ => smt.to_string(),
     }
 }
@@ -874,6 +954,13 @@ fn parts(smt: &str, ty: Type, most: usize) -> Vec<(String, Type)> {
             let fields = fields(&Term::new(smt, ty));
             return fields.iter().flat_map(|field| parts(&field.smt, field.ty, most)).collect();
         }
+        Type::Maybe(_) => {
+            let value = Term::new(smt, ty);
+            let sure = as_sure(&value);
+            let mut found = vec![(is_nil(&value), Type::Bool)];
+            found.extend(parts(&sure.smt, sure.ty, most));
+            return found;
+        }
         _ => return vec![(smt.to_string(), ty)],
     };
     let mut found = vec![(size(smt), Type::Int)];
@@ -885,7 +972,7 @@ fn parts(smt: &str, ty: Type, most: usize) -> Vec<(String, Type)> {
 
 fn has_maps(ty: Type) -> bool {
     match ty {
-        Type::List(inner) => has_maps(*inner),
+        Type::List(inner) | Type::Maybe(inner) => has_maps(*inner),
         Type::Struct(of) => of.fields().iter().any(|field| has_maps(field.ty)),
         ty => matches!(ty, Type::Map(_)),
     }
@@ -919,6 +1006,12 @@ fn small(smt: &str, ty: Type, most: usize, near: bool) -> Vec<String> {
             let fields = fields(&Term::new(smt, ty));
             fields.iter().flat_map(|field| small(&field.smt, field.ty, most, near)).collect()
         }
+        Type::Maybe(_) => {
+            let value = Term::new(smt, ty);
+            let sure = as_sure(&value);
+            let limits = small(&sure.smt, sure.ty, most, near);
+            limits.iter().map(|limit| format!("(or {} {})", is_nil(&value), limit)).collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -932,6 +1025,12 @@ fn shown(ty: Type, most: usize, values: &mut impl Iterator<Item = String>) -> St
             .map(|field| format!("{}: {}", field.name, shown(field.ty, most, values)))
             .collect();
         return format!("{}({})", of.name, fields.join(", "));
+    }
+    if let Type::Maybe(ty) = ty {
+        let nil = values.next().is_some_and(|value| value == "true");
+        // Its value takes its place among the others even if there is none.
+        let value = shown(*ty, most, values);
+        return if nil { "nil".to_string() } else { value };
     }
     let mut next = || values.next().unwrap_or_else(|| "?".to_string());
     if !ty.is_collection() {
@@ -1699,6 +1798,24 @@ fn inside(header: &Header, over: &Term, index: &Term, name: &str) -> Option<Term
 /// error, and its value. It holds when both are true, exactly when the
 /// runtime check would pass. Integers have no limits here (D19).
 fn formula(expr: &Expr, names: &dyn Fn(&str) -> Term) -> (String, Term) {
+    let (works, value) = own_formula(expr, names);
+    (works, changed_by(expr, value))
+}
+
+/// Whether what a clause puts inside a list, a map or a struct fits there: an Int
+/// without limits may not.
+fn fits(value: &Term) -> String {
+    let int = match value.ty {
+        Type::Maybe(Type::Int) if value.items.as_ref().is_some_and(|items| items.len() == 1) => as_sure(value),
+        _ => value.clone(),
+    };
+    match (int.ty, int.number()) {
+        (Type::Int, None) => in_range(&int.smt),
+        _ => "true".to_string(),
+    }
+}
+
+fn own_formula(expr: &Expr, names: &dyn Fn(&str) -> Term) -> (String, Term) {
     let fine = || "true".to_string();
     match &expr.kind {
         ExprKind::Int(n) => (fine(), Term::new(n.to_string(), Type::Int)),
@@ -1742,11 +1859,7 @@ fn formula(expr: &Expr, names: &dyn Fn(&str) -> Term) -> (String, Term) {
             let mut values = Vec::new();
             for item in items {
                 let (item_works, value) = formula(item, names);
-                works = and(&works, &item_works);
-                // An Int without limits doesn't fit in a list.
-                if value.ty == Type::Int && value.number().is_none() {
-                    works = and(&works, &in_range(&value.smt));
-                }
+                works = and(&and(&works, &item_works), &fits(&value));
                 values.push(value.smt);
             }
             let ty = *item.get().expect("the checker knows its type");
@@ -1761,10 +1874,7 @@ fn formula(expr: &Expr, names: &dyn Fn(&str) -> Term) -> (String, Term) {
             let mut values = vec![String::new(); fields.len()];
             for (name, value) in fields {
                 let (value_works, value) = formula(value, names);
-                works = and(&works, &value_works);
-                if value.ty == Type::Int && value.number().is_none() {
-                    works = and(&works, &in_range(&value.smt));
-                }
+                works = and(&and(&works, &value_works), &fits(&value));
                 values[place_of(Type::Struct(ty), name)] = value.smt;
             }
             (works, new(ty, values))
@@ -1794,10 +1904,7 @@ fn formula(expr: &Expr, names: &dyn Fn(&str) -> Term) -> (String, Term) {
             let mut works = fine();
             let mut stored = |part: &Expr| {
                 let (part_works, value) = formula(part, names);
-                works = and(&works, &part_works);
-                if value.ty == Type::Int && value.number().is_none() {
-                    works = and(&works, &in_range(&value.smt));
-                }
+                works = and(&and(&works, &part_works), &fits(&value));
                 value.smt
             };
             let terms = written.iter().map(|(key, value)| (stored(key), stored(value))).collect();
@@ -2098,6 +2205,9 @@ impl<'a> Verifier<'a> {
             script.insert_str(0, if maps { MAPS } else { "" });
             script.insert_str(0, LISTS);
         }
+        if script.contains("Opt_") || asked.contains("Opt_") {
+            script.insert_str(0, MAYBES);
+        }
         // With plain numbers there is nothing to doubt: `divide(7, 0)`.
         let fixed = params.is_empty() && shown
                 .iter()
@@ -2377,12 +2487,23 @@ impl<'a> Verifier<'a> {
     }
 
     fn expr(&mut self, expr: &'a Expr) -> Eval {
+        let value = self.own_value(expr)?;
+        let changed = changed_by(expr, value);
+        Some(match expr.change.get() {
+            // The checker has made sure that it is there.
+            Change::Sure(_) => self.checked("true".to_string(), changed),
+            _ => changed,
+        })
+    }
+
+    /// The value as the expression gives it, before any change (D35).
+    fn own_value(&mut self, expr: &'a Expr) -> Eval {
         match &expr.kind {
             ExprKind::Int(_)
             | ExprKind::Float(_)
             | ExprKind::Str(_)
             | ExprKind::Bool(_)
-            | ExprKind::Nil => Some(formula(expr, &|_| Term::nil()).1),
+            | ExprKind::Nil => Some(own_formula(expr, &|_| Term::nil()).1),
             ExprKind::Variable(name) => Some(self.lookup(name)),
             ExprKind::Grouping(inner) => self.expr(inner),
             ExprKind::Unary { op, right } => {
@@ -2716,7 +2837,7 @@ impl<'a> Verifier<'a> {
         }
         if value.ty.is_collection() && value.items.is_none() {
             let value = self.named(value);
-            if !matches!(value.ty, Type::Struct(_)) {
+            if !matches!(value.ty, Type::Struct(_) | Type::Maybe(_)) {
                 self.assume(format!("(<= 0 {} {})", count(&value.smt, value.ty), i64::MAX));
             }
             return value;
@@ -2992,7 +3113,7 @@ pub fn assignments(expr: &Expr, found: &mut Vec<String>) {
 
 /// What an expression assigns anywhere inside it, once each: a name, and the
 /// fields that lead to what changes. `e.items[i] = 0` changes `e.items`.
-fn changes<'a>(expr: &'a Expr, found: &mut Vec<(&'a str, Vec<&'a FieldName>)>) {
+pub fn changes<'a>(expr: &'a Expr, found: &mut Vec<(&'a str, Vec<&'a FieldName>)>) {
     let mut add = |name: &'a str, path: Vec<&'a FieldName>| {
         let same = |other: &[&FieldName]| {
             other.len() == path.len() && other.iter().zip(&path).all(|(a, b)| a.name == b.name)

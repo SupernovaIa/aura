@@ -90,6 +90,7 @@ pub enum Code {
     E224,
     E225,
     E226,
+    E227,
     // Runtime: the interpreter.
     E300,
     E301,
@@ -154,6 +155,7 @@ impl Code {
         Code::E224,
         Code::E225,
         Code::E226,
+        Code::E227,
         Code::E300,
         Code::E301,
         Code::E302,
@@ -213,6 +215,13 @@ impl Diagnostic {
     pub fn with_help(mut self, help: impl Into<String>) -> Self {
         self.help = Some(help.into());
         self
+    }
+
+    pub fn with_optional_help(self, help: Option<impl Into<String>>) -> Self {
+        match help {
+            Some(help) => self.with_help(help),
+            None => self,
+        }
     }
 }
 

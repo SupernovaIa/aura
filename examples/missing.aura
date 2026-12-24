@@ -1,0 +1,64 @@
+# D35 — `Int?`: a value that may be missing
+
+# Where `name` is, or `nil` if it isn't there
+fn find(names: [String], name: String) -> Int?
+  ensures result == nil or 0 <= result and result < len(names) and names[result] == name
+  ensures result != nil or forall other in names: other != name
+{
+  for i, other in names
+    invariant forall k in 0..i: names[k] != name
+  {
+    if other == name { return i }
+  }
+  nil
+}
+
+# Once checked, it is a plain Int
+let names = ["ada", "alan", "grace"]
+let at = find(names, "alan")
+if at != nil { print names[at] + " comes after " + names[at - 1] }
+print find(names, "bob")  # nil
+
+# Leaving early is a check too, for all that comes after
+fn place(names: [String], name: String) -> String {
+  let at = find(names, name)
+  if at == nil { return name + " isn't there" }
+  name + " is number " + str(at + 1)
+}
+
+print place(names, "grace")
+print place(names, "bob")
+
+# Nothing at the start, and something later. An empty list has no largest item
+fn largest(xs: [Int]) -> Int?
+  ensures (result == nil) == (len(xs) == 0)
+  ensures result == nil or forall x in xs: x <= result
+{
+  var best: Int? = nil
+  for i, x in xs
+    invariant (best == nil) == (i == 0)
+    invariant best == nil or forall k in 0..i: xs[k] <= best
+  {
+    if best == nil or x > best { best = x }
+  }
+  best
+}
+
+print largest([3, 9, 2])  # 9
+print largest([])         # nil
+
+# In the field of a struct, and in a list
+struct Trip {
+  city: String
+  days: Int?
+}
+
+var trips = [Trip(city: "Lugo", days: 3), Trip(city: "Oporto", days: nil)]
+var days = 0
+var open = 0
+for trip in trips {
+  if trip.days != nil { days = days + trip.days } else { open = open + 1 }
+}
+print str(days) + " days, and " + str(open) + " to decide"
+trips[1].days = 5
+print trips

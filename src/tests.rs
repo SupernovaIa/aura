@@ -395,7 +395,7 @@ fn return_values_are_checked_before_running() {
 #[test]
 fn comparing_different_types_is_an_error() {
     assert!(error("print 1 == \"a\"").contains("Cannot compare Int and String with `==`"));
-    assert!(error("print nil != false").contains("Cannot compare Nil and Bool with `!=`"));
+    assert!(error("print nil != false").contains("This is a Bool, which is never `nil`"));
     assert!(error("print \"a\" < 1").contains("only two numbers or two Strings can be ordered"));
     assert!(error("print [1] < [2]").contains("Cannot compare [Int] and [Int] with `<`"));
     assert_eq!(output("print 1 == 1.0\nprint nil == nil\nprint \"a\" != \"b\""), "true\ntrue\ntrue\n");
@@ -1705,4 +1705,142 @@ fn fmt_predicates() {
         crate::fmt::shape(&crate::Parser::new(tokens).parse().unwrap())
     };
     assert_ne!(shape("predicate p(x: Int) { x < 1 }"), shape("predicate p(x: Int) { x < 2 }"));
+}
+
+// --- Values that may be missing (D35) ---
+
+#[test]
+fn values_that_may_be_missing() {
+    let find = "fn find(names: [String], name: String) -> Int? {\n  for i, other in names { if other == name { return i } }\n  nil\n}\n";
+    let run = |source: &str| output(&format!("{}{}", find, source));
+    assert_eq!(run("let at = find([\"a\", \"b\"], \"b\")\nif at != nil { print at + 1 }\nprint at"), "2\n1\n");
+    assert_eq!(run("print find([], \"b\")\nprint find([\"b\"], \"b\") == 0"), "nil\ntrue\n");
+    assert_eq!(output("var x: Int? = 3\nprint x + 1\nx = nil\nprint x\nx = 4\nprint x * 2"), "4\nnil\n8\n");
+    assert_eq!(output("let xs: [Int?] = [1, nil]\nfor x in xs { print if x == nil { 0 } else { x + 1 } }"), "2\n0\n");
+    assert_eq!(output("var m: [String: Int?] = [:]\nm[\"a\"] = nil\nprint \"a\" in m\nprint m"), "true\n[\"a\": nil]\n");
+    // Two of them are compared as they are.
+    assert_eq!(output("let a: Int? = 3\nlet b: Int? = nil\nprint a == b\nprint a != 3\nprint nil == b"), "false\nfalse\ntrue\n");
+    assert_eq!(output("let s: String? = \"nil\"\nprint s == nil\nprint s"), "false\nnil\n");
+    // Without a `nil`, a block or an `if` gives something, wherever it goes.
+    assert_eq!(output("fn f(x: Int?) -> Int {\n  var y = x\n  y = if y != nil { y } else { 5 }\n  y\n}\nprint [f(nil), f(1)]"), "[5, 1]\n");
+}
+
+#[test]
+fn what_is_sure_and_what_is_not() {
+    // Each one has `a: Int?`, `s: S` with an `o: Int?`, and `n: Int`.
+    let start = "struct S {\n  o: Int?\n  k: Int\n}\nfn f(p: Int?, q: S, n: Int) -> Int {\n  var a = p\n  var s = q\n";
+    let sure = [
+        "if a != nil { return a + 1 }",
+        "if nil != a and a > 1 { return a + 1 }",
+        "if a == nil or a > 1 { return 1 }\n  return a + 1",
+        "if a == nil { return 1 }\n  return a + 1",
+        "if a == nil { a = 1 }\n  return a + 1",
+        "if not (a == nil) { return a + 1 }",
+        "if s.o != nil { s.k = 2 \n return s.o + a_is(a) }",
+        "if a == nil { return 1 } else { print n }\n  return a + 1",
+        "if a != nil { a = a + 1 } else { a = 2 }\n  return a + 1",
+        "while a == nil { a = 1 }\n  return a + 1",
+        "for i in 0..n {\n    if a == nil { continue }\n    print a + 1\n  }",
+        "for i in 0..n {\n    if a == nil { break }\n    print a + 1\n  }",
+        "a = n\n  return a + 1",
+        "s = S(o: 1, k: 2)\n  s.o = a\n  if s.o != nil { return s.o + 1 }",
+        "assert a != nil\n  return a + 1",
+        "if a == nil and s.o == nil { return 1 }\n  if a != nil { return a + 1 }",
+        "a = if a == nil { n } else { a }\n  return a + 1",
+        "a = {\n    let b = n\n    b\n  }\n  return a + 1",
+        "if a != nil { for i in 0..n { print a + 1 } }",
+        "let b = a\n  if b != nil {\n    a = nil\n    return b + 1\n  }",
+    ];
+    let source = |body: &str| format!("{start}  {}\n  n\n}}\n", body.replace("a_is(a)", "1"));
+    for body in sure {
+        output(&source(body));
+    }
+    let unsure = [
+        "return a + 1",
+        "if a == nil { return a + 1 }",
+        "if a != nil { print 1 }\n  return a + 1",
+        "if a != nil or n > 1 { return a + 1 }",
+        "if a != nil and s.o != nil { print 1 } else { return a + 1 }",
+        "if a != nil {\n    a = p\n    return a + 1\n  }",
+        "if a == nil { print 1 }\n  return a + 1",
+        "if s.o != nil {\n    s = q\n    return s.o + 1\n  }",
+        "if s.o != nil { return a + 1 }",
+        "if a != nil { for i in 0..n {\n    print a + 1\n    a = nil\n  } }",
+        "if a != nil { while a < 9 { a = nil } }",
+        "while a == nil {\n    if n > 1 { break }\n    a = 1\n  }\n  return a + 1",
+        "for i in 0..n { if a == nil { return 1 } }\n  return a + 1",
+        "a = if n > 1 { nil } else { n }\n  return a + 1",
+        "a = {\n    print 1\n    p\n  }\n  return a + 1",
+        "if a != nil and {\n    a = nil\n    true\n  } { return a + 1 }",
+        "if a != nil { return a + {\n    a = nil\n    1\n  } + a }",
+        "if a != nil { print {\n    a = nil\n    let e: [Int] = []\n    e\n  } == [a + 1] }",
+    ];
+    for body in unsure {
+        let found = diagnostics(&source(body));
+        assert_eq!(found.len(), 1, "{}: {}", body, describe(&found));
+        assert_eq!(found[0].code, Code::E227, "{}: {}", body, describe(&found));
+    }
+    // Even if the other side is what tells the type of this one, it goes first.
+    let first = source("if a != nil { print {\n    a = nil\n    []\n  } == [a + 1] }");
+    assert!(diagnostics(&first).iter().any(|error| error.code == Code::E227));
+    // What a function promises isn't something that it already has.
+    let promise = "fn f(x: Int?) -> Int\n  ensures x != nil and result > x\n{\n  x + 1\n}";
+    assert_eq!(located(promise), (Code::E227, 4, 3));
+    output("fn f(x: Int?) -> Int\n  requires x != nil and x > 1\n  ensures result > x\n{\n  x + 1\n}");
+}
+
+#[test]
+fn mistakes_with_missing_values() {
+    let f = "fn f(x: Int?) -> Int? { x }\n";
+    for (source, code, line, column) in [
+        ("print f(1) + 1", Code::E227, 2, 7),
+        ("print [1, 2][f(1)]", Code::E227, 2, 14),
+        ("let y: Int = f(1)", Code::E227, 2, 14),
+        ("fn g(x: Int) { }\ng(f(1))", Code::E227, 3, 3),
+        ("fn g(x: Int?) -> Int { x }", Code::E227, 2, 24),
+        ("let xs: [Int]? = if f(1) == 1 { [1] } else { nil }\nprint xs[0]", Code::E227, 3, 7),
+        ("let xs: [Int]? = if f(1) == 1 { [1] } else { nil }\nfor x in xs { }", Code::E227, 3, 10),
+        ("struct S {\n  n: Int\n}\nvar s: S? = S(n: 1)\ns.n = 3", Code::E227, 6, 1),
+        ("let x = 3\nprint x == nil", Code::E204, 3, 7),
+        ("var x = nil\nx = 3", Code::E209, 3, 5),
+        ("let x: Int? = \"a\"", Code::E209, 2, 15),
+        ("let xs: [Int?] = [1]\nlet ys: [Int] = xs", Code::E209, 3, 17),
+        ("let x = if f(1) == nil { 1 } else { nil }", Code::E210, 2, 37),
+        ("let xs = [1, nil]", Code::E220, 2, 14),
+        ("fn g(x: Int) -> Int? {\n  if x > 1 { return 1 }\n}", Code::E211, 3, 3),
+        ("fn g(xs: [Int]) -> Int? {\n  for x in xs { return x }\n}", Code::E216, 3, 3),
+        ("let m: [Int?: Int] = [:]", Code::E223, 2, 9),
+        ("struct S {\n  s: S?\n}", Code::E226, 3, 3),
+        ("let x: Int?? = 1", Code::E111, 2, 8),
+        ("let x: Nil? = nil", Code::E111, 2, 8),
+        ("let x: ? = nil", Code::E105, 2, 8),
+    ] {
+        let source = format!("{}{}", f, source);
+        assert_eq!(located(&source), (code, line, column), "{}", source);
+    }
+    assert!(error("print [[1], nil]").contains("`[[Int]?]`"));
+    assert!(error("print [1: \"a\", 2: nil]").contains("`[Int: String?]`"));
+    assert!(error("let x: Int? = 1\nprint x ?? 0").contains("write `if x != nil { ... }`"));
+    let help = error("var x = nil\nx = 3");
+    assert!(help.contains("`var x: Int? = nil`"), "{}", help);
+}
+
+#[test]
+fn missing_values_in_the_repl() {
+    let mut interpreter = Interpreter::capturing();
+    let mut run = |source: &str| crate::run(source, &mut interpreter).err().map(|errors| errors[0].code);
+    assert_eq!(run("var x: Int? = 3"), None);
+    // Each input starts again: only what it says itself is sure.
+    assert_eq!(run("print x + 1"), Some(Code::E227));
+    assert_eq!(run("x = nil"), None);
+    assert_eq!(run("if x == nil { x = 4 }\nprint x + 1"), None);
+    assert_eq!(run("x = \"a\""), Some(Code::E209));
+    assert_eq!(interpreter.output(), "5\n");
+}
+
+#[test]
+fn fmt_missing_values() {
+    let source = "struct S{o:Int ?}\nfn f( x:[Int ?] ?,m:[String:[Int]?])->Bool?{nil}\n";
+    let expected = "struct S {\n  o: Int?\n}\n\nfn f(x: [Int?]?, m: [String: [Int]?]) -> Bool? {\n  nil\n}\n";
+    assert_eq!(formatted(source), expected);
 }

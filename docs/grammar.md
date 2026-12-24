@@ -54,12 +54,14 @@ struct      = "struct" IDENT NEWLINE* "{" NEWLINE* param
               ( ( NEWLINE | "," ) NEWLINE* param )* ","? NEWLINE* "}" ;
 predicate   = "predicate" IDENT "(" NEWLINE* params? ")" NEWLINE*
               "{" NEWLINE* expression NEWLINE* "}" ;
-TYPE        = "Int" | "Float" | "Bool" | "String" | "Nil" | "[" TYPE "]"
-            | "[" TYPE ":" TYPE "]" | IDENT ;       -- the name of a struct
+TYPE        = ( "Int" | "Float" | "Bool" | "String" | "Nil" | "[" TYPE "]"
+            | "[" TYPE ":" TYPE "]" | IDENT ) "?"? ;  -- IDENT: the name of a struct
 ```
 
 Contract clauses, predicates, invariants and asserts are parsed as any expression; the checker then
 limits what they contain (D19).
+
+`T?` is a `T` or `nil` (D35). `Nil?` is an error.
 
 Functions, structs and predicates are registered before the program runs, so they can be used before
 the declaration.

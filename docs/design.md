@@ -1473,7 +1473,9 @@ is a plain `Int`: there is nothing to unwrap and no second name. What says it:
 - the other side of an `and` or an `or`: `at != nil and at > 3`, `at == nil or at > 3`;
 - the body of `while at != nil`, and what comes after `while at == nil`, if it has no `break`;
 - a `requires`, an `assert` or an `invariant`;
-- giving it a value: after `best = 3`, `best` is an `Int`.
+- giving it a value: after `best = 3`, or an `if` with a value on both sides, `best` is an `Int`.
+
+An `ensures` says nothing inside its own function, which still has to make it true.
 
 It works for names and for their fields, `answer.steps`. An item of a list or the result of a call
 needs a name first. Changing a `var` forgets what was known of it, and a loop starts by

@@ -3,7 +3,7 @@
 //! A register machine. Each call has its own registers, in two files: one of
 //! 64-bit numbers (`Int`, `Float` as its bits, `Bool` as 0 or 1) and one of
 //! objects (strings, lists, maps and structs, which live elsewhere and are
-//! shared until one of their owners changes them). The compiler knows every
+//! shared until one of their owners changes them, and anything that may be `nil`). The compiler knows every
 //! type, so registers carry no tag and each instruction works on one type. `nil` takes no register at all.
 //!
 //! In the comments, `d` is where the result goes, `a` and `b` are operands,
@@ -134,8 +134,16 @@ pub enum Instr {
     /// The lines of the input.
     Input(Reg),
 
-    /// Forget an object nobody will use, so it doesn't count as an owner.
+    /// Forget an object nobody will use, so it doesn't count as an owner. It is
+    /// also how a `T?` becomes `nil`.
     Drop(Reg),
+
+    // Values that may be missing (D35). One that is an object needs nothing.
+    /// The number `a` as a `T?`.
+    Boxed(Reg, Reg),
+    /// The number in the `T?` `a`, which isn't `nil`.
+    Unboxed(Reg, Reg),
+    IsNil(Reg, Reg),
 
     // Comparisons, giving a Bool. `a > b` is `b < a`. The first two also
     // compare Bools. Ordering a NaN stops the program.
@@ -230,6 +238,8 @@ impl Instr {
             | LessEqualText(d, ..) => {
                 (Some((d, I)), [None, None])
             }
+            IsNil(d, _) => (Some((d, I)), [None, None]),
+            Unboxed(d, _) => (Some((d, Any)), [None, None]),
             FloatOfText(d, _) => (Some((d, F)), [None, None]),
             GetFieldNumber(d, ..) => (Some((d, Any)), [None, None]),
             IntOfFloat(d, a) => (Some((d, I)), [Some((a, F)), None]),
@@ -243,7 +253,7 @@ impl Instr {
             | PrintInt(a) | PrintBool(a) => (None, [Some((a, I)), None]),
             Slice(_, _, a) => (None, [Some((a, I)), Some((a + 1, I))]),
             TextOfFloat(_, a) | PrintFloat(a) => (None, [Some((a, F)), None]),
-            PushNumber(_, a) | SetFieldNumber(_, _, a) | Return(a) => (None, [Some((a, Any)), None]),
+            PushNumber(_, a) | SetFieldNumber(_, _, a) | Boxed(_, a) | Return(a) => (None, [Some((a, Any)), None]),
 
             JumpIf(a, _) | JumpIfNot(a, _) | JumpIfEqualConst(a, ..) | JumpIfNotEqualConst(a, ..)
             | JumpIfLessConst(a, ..) | JumpIfLessEqualConst(a, ..) | JumpIfGreaterConst(a, ..)

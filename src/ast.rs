@@ -6,7 +6,7 @@
 //!
 //! Every node records the span of source it came from (D18).
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 
 use crate::diagnostic::Span;
@@ -15,11 +15,39 @@ use crate::diagnostic::Span;
 pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,
+    /// What the checker has found out about its value and `nil`.
+    pub change: Cell<Change>,
+}
+
+/// How the value of an expression is read in the place where it is (D35). The
+/// interpreter doesn't need it: its values already know what they are.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum Change {
+    /// As it is.
+    #[default]
+    Same,
+    /// A `T`, or the word `nil`, that goes where this `T?` is expected.
+    Maybe(Type),
+    /// A `T?` that isn't `nil` here, read as this `T`.
+    Sure(Type),
 }
 
 impl Expr {
     pub fn new(kind: ExprKind, span: Span) -> Self {
-        Expr { kind, span }
+        Expr { kind, span, change: Cell::default() }
+    }
+
+    /// The same without the parentheses around it.
+    pub fn bare(&self) -> &Expr {
+        match &self.kind {
+            ExprKind::Grouping(inner) => inner.bare(),
+            _ => self,
+        }
+    }
+
+    /// Whether it is the word `nil`.
+    pub fn is_nil(&self) -> bool {
+        matches!(self.bare().kind, ExprKind::Nil)
     }
 
     /// Where the value of this expression comes from: for a block, its last
@@ -69,6 +97,8 @@ pub enum ExprKind {
         mutable: bool,
         annotation: Option<Type>,
         value: Box<Expr>,
+        /// Its type, which the checker writes down.
+        ty: OnceCell<Type>,
     },
     /// `name = <expr>`, for a binding declared with `var`.
     Assign {
@@ -347,6 +377,8 @@ pub enum Type {
     /// `[String: Int]`: a map, with the types of its keys and its values.
     Map(&'static (Type, Type)),
     Struct(&'static Struct),
+    /// `Int?`: a value of that type, or `nil` (D35). See `Type::maybe`.
+    Maybe(&'static Type),
 }
 
 /// The one copy of `value` that is kept until the program ends.
@@ -360,16 +392,37 @@ fn kept<T: PartialEq>(all: &mut Vec<&'static T>, value: T) -> &'static T {
 }
 
 impl Type {
-    /// The type of a list of `item`. Each one is made once and kept until the
-    /// program ends, so a `Type` can be copied around like a number.
+    /// The type of a list of `item`.
     pub fn list(item: Type) -> Type {
-        thread_local! {
-            static ITEMS: RefCell<Vec<&'static Type>> = const { RefCell::new(Vec::new()) };
-        }
-        Type::List(ITEMS.with_borrow_mut(|items| kept(items, item)))
+        Type::List(item.kept())
     }
 
-    /// The type of a map, made once like the one of a list.
+    /// `ty?`, or the same type if it is already one.
+    pub fn maybe(ty: Type) -> Type {
+        match ty {
+            Type::Maybe(_) => ty,
+            _ => Type::Maybe(ty.kept()),
+        }
+    }
+
+    /// Each type inside another is made once and kept until the program ends, so
+    /// a `Type` can be copied around like a number.
+    fn kept(self) -> &'static Type {
+        thread_local! {
+            static TYPES: RefCell<Vec<&'static Type>> = const { RefCell::new(Vec::new()) };
+        }
+        TYPES.with_borrow_mut(|types| kept(types, self))
+    }
+
+    /// Without the `?`, if it has one.
+    pub fn sure(self) -> Type {
+        match self {
+            Type::Maybe(ty) => *ty,
+            ty => ty,
+        }
+    }
+
+    /// The type of a map, made once too.
     pub fn map(key: Type, value: Type) -> Type {
         thread_local! {
             static PAIRS: RefCell<Vec<&'static (Type, Type)>> = const { RefCell::new(Vec::new()) };
@@ -383,9 +436,9 @@ impl Type {
         matches!(self, Type::Int | Type::String | Type::Bool)
     }
 
-    /// Whether there are other values inside.
+    /// Whether there are, or can be, other values inside.
     pub fn is_collection(&self) -> bool {
-        matches!(self, Type::List(_) | Type::Map(_) | Type::Struct(_))
+        matches!(self.sure(), Type::List(_) | Type::Map(_) | Type::Struct(_))
     }
 
     /// Whether a list of them can be sorted.
@@ -408,6 +461,7 @@ impl Type {
         let name = match self {
             Type::List(item) => return format!("[{}]", item.name()),
             Type::Map((key, value)) => return format!("[{}: {}]", key.name(), value.name()),
+            Type::Maybe(ty) => return format!("{}?", ty.name()),
             Type::Struct(ty) => &ty.name,
             Type::Int => "Int",
             Type::Float => "Float",

@@ -1,6 +1,6 @@
 ---
 name: aura
-description: Write, check, run and format programs in Aura, a small statically typed language with Python/Ruby-flavored syntax (`.aura` files). Use when creating or editing `.aura` files, running the `aura` command, or fixing Aura errors (codes E101 to E409).
+description: Write, check, run and format programs in Aura, a small statically typed language with Python/Ruby-flavored syntax (`.aura` files). Use when creating or editing `.aura` files, running the `aura` command, or fixing Aura errors (codes E101 to E410).
 ---
 
 # Writing Aura
@@ -102,6 +102,20 @@ var expenses = [bread, Expense(name: "milk", amount: 1)]
 expenses[0].amount = 5                            # `bread` doesn't change
 for e in sort(expenses, amount) { print e.name }  # in order of one field
 
+# `Int?` is an Int or `nil`. Check it, and inside it is a plain Int
+fn find(xs: [Int], x: Int) -> Int?
+  ensures result == nil or 0 <= result and result < len(xs) and xs[result] == x
+{
+  for i, y in xs {
+    if x == y { return i }
+  }
+  nil
+}
+
+let at = find([5, 7], 7)
+if at != nil { print at + 1 }
+var longest: String? = nil  # what starts with `nil` needs its type
+
 # Text: `str` of anything; `int` and `float` of a String, asking first
 print "total: " + str(count)
 let n = if is_int("42") { int("42") } else { 0 }
@@ -155,6 +169,15 @@ The rules that matter:
   something else says it: as the result of a function, or next to the other branch of an `if`.
 - Conditions and `and`, `or`, `not` take a `Bool`. `0`, `""` and `nil` are
   not false.
+- Any type can have a `?`: `Int?`, `[Int]?`, `[Int?]`. Return an `Int?` when there may be nothing to
+  give, never a `-1` or an empty text. It can't be used as an `Int` until it is checked:
+  `if at != nil { ... }`, or `if at == nil { return ... }` and all that comes after, or the other side
+  of an `and` or an `or`. A `requires at != nil` or an `assert` works too. There is nothing to unwrap.
+- Only names and their fields can be checked (`at`, `answer.steps`): first give a name to the result of
+  a call or to an item of a list. Assigning to it, there or later in the same loop, asks for another check.
+- A value for when it is missing: `let n = if at == nil { 0 } else { at }`.
+- `m[k]` gives a plain value and stops if `k` isn't there. A list or a struct with a `?` can't be changed in
+  place: check it, copy it into a `var`, change that and assign it back.
 - `==` and `!=` take two values of the same type, or two numbers.
   `< <= > >=` take two numbers or two strings, ordered by Unicode number (`"Z" < "a"`).
 - `+` adds numbers, or joins two strings or two lists. Nothing converts automatically:
@@ -244,6 +267,8 @@ fn first_half(xs: [Int]) -> [Int]
   done", and its bounds are already known. The item isn't available: write
   `xs[k]` with `forall k in 0..i`. When the loop builds or changes a list, also
   state its length: `invariant len(out) == i`, `invariant len(xs) == n`.
+- About a `T?`, say both cases: `ensures result == nil or result < len(xs)` and, if `nil` means
+  something, that too: `ensures result != nil or forall y in xs: y != x`.
 - An index inside a clause must be in range, and a key must be in its map, for
   the clause to hold: `requires k in m` before `m[k]`, or
   `not (k in m) or m[k] > 0`.
@@ -332,6 +357,10 @@ that aren't true just to silence it.
 | `fn` inside a block or another function | declare it at the top level | E109 |
 | `elif` | `else if` | E106 |
 | `var xs = []` | `var xs: [Int] = []` | E217 |
+| `var best = nil` | `var best: Int? = nil` | E209 |
+| `xs[find(xs, 7)]` when `find` gives an `Int?` | `let at = find(xs, 7)`, and then `if at != nil { ... }` | E227 |
+| `at!`, `at?.x`, `at ?? 0` | `if at != nil { ... }`, `if at == nil { 0 } else { at }` | E102, E106 |
+| `[1, nil]` with no type | `let xs: [Int?] = [1, nil]` | E220 |
 | `for i in n` | `for i in 0..n` | E218 |
 | `for k in m` | `for k in keys(m)` | E218 |
 | `x in xs` with a list | a `for`, or `exists y in xs: y == x` in a contract | E218 |

@@ -145,7 +145,10 @@ impl Value {
     }
 
     fn has_type(&self, ty: Type) -> bool {
-        self.ty() == ty
+        match (self, ty) {
+            (Value::Nil, Type::Maybe(_)) => true,
+            _ => self.ty() == ty.sure(),
+        }
     }
 }
 
@@ -226,6 +229,7 @@ pub fn too_many_calls(name: &str, span: Span) -> Diagnostic {
 
 struct Binding {
     value: Value,
+    ty: Type,
     mutable: bool,
 }
 
@@ -296,7 +300,7 @@ impl Interpreter {
             .iter()
             .map(|(name, binding)| Global {
                 name: name.clone(),
-                ty: binding.value.ty(),
+                ty: binding.ty,
                 mutable: binding.mutable,
             })
             .collect()
@@ -423,9 +427,11 @@ impl Interpreter {
                 name,
                 mutable,
                 value,
+                ty,
                 ..
             } => {
                 let value = self.evaluate(value)?;
+                let ty = ty.get().copied().unwrap_or(Type::Nil);
                 let scope = self.scopes.last_mut().expect("there is always a scope");
                 if scope.contains_key(name) {
                     return Err(internal(span, format!("'{}' is already declared in this block", name)));
@@ -434,6 +440,7 @@ impl Interpreter {
                     name.clone(),
                     Binding {
                         value,
+                        ty,
                         mutable: *mutable,
                     },
                 );
@@ -449,12 +456,12 @@ impl Interpreter {
                 }
                 // A binding keeps its type (D11). The checker enforces it
                 // first; this is the reference interpreter's own check.
-                if binding.value.type_name() != value.type_name() {
+                if !value.has_type(binding.ty) {
                     let message = format!(
                         "Cannot assign a {} to '{}', which holds a {}",
                         value.type_name(),
                         name,
-                        binding.value.type_name()
+                        binding.ty.name()
                     );
                     return Err(internal(span, message));
                 }
@@ -621,9 +628,9 @@ impl Interpreter {
         }
     }
 
-    fn items(&mut self, list: &Expr) -> Result<Rc<Vec<Value>>, Signal> {
+    fn items(&mut self, list: &Expr) -> Result<(Type, Rc<Vec<Value>>), Signal> {
         match self.evaluate(list)? {
-            Value::List(_, items) => Ok(items),
+            Value::List(item, items) => Ok((item, items)),
             other => Err(internal(list.span, format!("Expected a list, found {}", other.type_name()))),
         }
     }
@@ -646,11 +653,11 @@ impl Interpreter {
             });
         }
         let value = self.evaluate(value)?;
-        let Some(Binding { value: place, mutable: true }) = self.lookup_mut(name) else {
+        let Some(Binding { value: place, mutable: true, ty }) = self.lookup_mut(name) else {
             return Err(internal(span, format!("Cannot assign to '{}'", name)));
         };
         let mut place = place;
-        let mut ty = place.ty();
+        let mut ty = *ty;
         let count = positions.len();
         for (n, (index, index_span)) in positions.into_iter().enumerate() {
             place = match (place, index) {
@@ -690,16 +697,17 @@ impl Interpreter {
     }
 
     fn for_each(&mut self, header: &Header, invariants: &[Expr], body: &Expr) -> Eval {
-        let (list, start, end) = match &header.end {
-            Some(end) => (None, self.int(&header.over)?, self.int(end)?),
+        let (list, item, start, end) = match &header.end {
+            Some(end) => (None, Type::Int, self.int(&header.over)?, self.int(end)?),
             None => {
-                let list = self.items(&header.over)?;
+                let (item, list) = self.items(&header.over)?;
                 let end = list.len() as i64;
-                (Some(list), 0, end)
+                (Some(list), item, 0, end)
             }
         };
-        let constant = |value: Value| Binding {
+        let constant = |value: Value, ty: Type| Binding {
             value,
+            ty,
             mutable: false,
         };
         let mut i = start;
@@ -707,7 +715,7 @@ impl Interpreter {
             // The names of this turn. An invariant sees only the position.
             let mut scope = HashMap::new();
             if let Some(name) = header.index_name() {
-                scope.insert(name.to_string(), constant(Value::Int(i)));
+                scope.insert(name.to_string(), constant(Value::Int(i), Type::Int));
             }
             self.scopes.push(scope);
             let mut result = Ok(Value::Nil);
@@ -729,7 +737,7 @@ impl Interpreter {
                 if let (Some(name), Some(list), Some(scope)) =
                     (header.item_name(), &list, self.scopes.last_mut())
                 {
-                    scope.insert(name.to_string(), constant(list[i as usize].clone()));
+                    scope.insert(name.to_string(), constant(list[i as usize].clone(), item));
                 }
                 result = self.evaluate(body);
             }
@@ -811,6 +819,7 @@ impl Interpreter {
                 param.name.clone(),
                 Binding {
                     value,
+                    ty: param.ty,
                     mutable: false,
                 },
             );
@@ -868,6 +877,7 @@ impl Interpreter {
         if !function.ensures.is_empty() {
             let binding = Binding {
                 value: value.clone(),
+                ty: function.return_type,
                 mutable: false,
             };
             self.scopes

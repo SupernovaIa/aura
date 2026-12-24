@@ -57,6 +57,7 @@ pub enum Token {
     Comma, // ,
     Dot,   // .
     DotDot, // ..
+    Question, // ?
 
     // Grouping
     LParen,
@@ -147,6 +148,7 @@ impl Token {
             Token::RBracket => "]",
             Token::Dot => ".",
             Token::DotDot => "..",
+            Token::Question => "?",
         };
         format!("`{}`", symbol)
     }

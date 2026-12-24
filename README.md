@@ -116,6 +116,19 @@ var expenses = [Expense(name: "bread", amount: 3), Expense(name: "milk", amount:
 expenses[0].amount = 4
 print sort(expenses, amount)[0].name  # milk
 
+# `Int?` is an Int or `nil`. It can't be used until you check that it is there
+fn find(xs: [Expense], name: String) -> Int?
+  ensures result == nil or 0 <= result and result < len(xs) and xs[result].name == name
+{
+  for i, x in xs {
+    if x.name == name { return i }
+  }
+  nil
+}
+
+let at = find(expenses, "milk")
+if at != nil { print expenses[at].amount }  # 1
+
 # Text and input: `aura run sum.aura < numbers.txt`
 var sum = 0
 for line in input() {
@@ -141,7 +154,7 @@ Full documentation lives in [`docs/`](docs/):
 
 ## Status
 
-Milestones 1 to 12 are complete: numbers, strings, booleans, `let` / `var`
+Milestones 1 to 13 are complete: numbers, strings, booleans, `let` / `var`
 bindings, `if` / `else` and `while` as expressions, loop invariants, typed
 functions with recursion, a static type checker that reports
 every type error before running, errors with stable codes and positions
@@ -152,7 +165,7 @@ program runs, a bytecode compiler and VM, lists with `for`, `forall` and
 Milestone 11 is native code, for Apple Silicon and x86-64. With milestone 12,
 `aura check --stops` finds where a program can stop with an error. Milestone 13 adds
 what the first programs written by agents missed: structs, predicates, remainders,
-sorting, slices and removing.
+sorting, slices, removing and values that may be missing.
 See the [roadmap](docs/roadmap.md) for details. Run the tests with
 `cargo test`.
 

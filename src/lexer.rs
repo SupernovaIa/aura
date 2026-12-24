@@ -82,6 +82,7 @@ impl Lexer {
                     self.single(Token::DotDot)
                 }
                 '.' => self.single(Token::Dot),
+                '?' => self.single(Token::Question),
                 '*' => self.single(Token::Star),
                 '%' => self.single(Token::Percent),
                 '/' => self.pair('/', Token::SlashSlash, Token::Slash),

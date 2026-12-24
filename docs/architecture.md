@@ -76,6 +76,18 @@ Predicates (D32) are found in the same way, so `ordered(xs)` already points to i
 the tree. The verifier and the evaluator of clauses go into it from there, with the arguments
 as the only names. The compiler never sees one.
 
+### What can be `nil` is decided by the checker
+
+It keeps a list of the variables and fields that aren't `nil` at each point (D35): a condition adds to
+it, an assignment takes from it, and after an `if` only what both sides agree on stays. A loop starts
+without what it changes on any turn. The result goes in the tree, in `Expr::change`: here a `T`
+becomes a `T?`, or here a `T?` is read as a `T`. The verifier and the compiler obey it and check
+nothing again, so a mistake there would read a number where there is none. A test writes
+programs that use what may be `nil` without any care, and runs the ones the checker takes.
+
+A block or an `if` keeps its own type as long as it can (`as_it_comes`): it becomes a `T?` as a whole, and that is how
+the checker knows that `if x != nil { x } else { 0 }` is never `nil`.
+
 ### Newlines are significant
 
 The lexer emits a `Newline` token to separate items (runs of blank lines
@@ -170,6 +182,9 @@ the whole struct. That is also how a loop forgets a field and not the rest: `cha
 path of each assignment, and only what is at its end becomes unknown. The two sides of an `if` meet
 field by field for the same reason.
 
+A `T?` is a datatype too, with `none_` and `some_` (D35). When it is known which of the two it is, the
+value is kept apart, like the fields of a struct.
+
 The functions about text (D26) live in `builtin.rs`, which every stage shares. To
 the solver they are functions without a definition, plus a few facts about each
 call (`text_facts`). A test checks those facts against the real functions
@@ -235,9 +250,14 @@ For the same reason, `grid[i][j] = v` takes the row out, changes it and puts it
 back. `xs = xs + [v]` has its own instruction.
 
 A struct is a list of objects, one for each field, and a field with a number is an
-`Object::Number`, which is never anywhere else. The compiler knows every field's position, so
+`Object::Number`. The compiler knows every field's position, so
 reading one checks nothing. `xs[i].name = v` takes the struct out of the list, as `grid[i][j] = v` does with the row.
 Comparing needs the type, to know which numbers are Floats.
+
+A `T?` lives in a register for objects, whatever `T` is (D35): `Object::Empty` is `nil`, a number is an
+`Object::Number`, and the rest are as they were. So only numbers need an instruction to go in and out, and none
+of them takes memory. The kinds without a pointer come first, so that sharing or dropping
+an object still takes one comparison.
 
 A map is two lists, its keys and its values, plus a hash table with the position
 of each key, so `keys(m)` copies nothing. Reading `m[k]` takes two

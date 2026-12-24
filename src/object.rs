@@ -18,16 +18,17 @@ use crate::interpreter::Value;
 #[repr(C, u64)]
 pub enum Object {
     #[default]
+    /// Also `nil`, where it can be.
     Empty,
+    /// An Int, Float or Bool among objects: a field of a struct, or a `T?` that isn't
+    /// `nil` (D35). The native code knows that these first two have no pointer.
+    Number(u64),
     Text(Rc<str>),
     /// A list of Int, Float or Bool.
     Numbers(Rc<Vec<u64>>),
     /// A list of anything else, or the fields of a struct.
     Objects(Rc<Vec<Object>>),
     Map(Rc<Table>),
-    /// A field of a struct that is an Int, Float or Bool. It is never in a
-    /// register, nor in a list: only here does a number sit among objects.
-    Number(u64),
 }
 
 impl From<&str> for Object {
@@ -188,9 +189,11 @@ fn same(a: u64, b: u64, floats: bool) -> bool {
 }
 
 impl Object {
-    /// How a map says that it is one, in memory.
+    /// How a map and a number say what they are, in memory.
     #[cfg_attr(not(native), allow(dead_code))]
-    pub const MAP: u32 = 4;
+    pub const MAP: u32 = 5;
+    #[cfg_attr(not(native), allow(dead_code))]
+    pub const NUMBER: u32 = 1;
 
     pub fn text(&self) -> &Rc<str> {
         match self {
@@ -242,11 +245,11 @@ impl Object {
         }
     }
 
-    /// The number in a field of a struct.
+    /// The number that it is.
     pub fn number(&self) -> u64 {
         match self {
             Object::Number(number) => *number,
-            _ => unreachable!("the compiler knows this field is a number"),
+            _ => unreachable!("the compiler knows this is a number"),
         }
     }
 
@@ -260,6 +263,14 @@ impl Object {
 
     /// Whether two values of this type are equal.
     pub fn equals(&self, other: &Object, ty: Type) -> bool {
+        if let Type::Maybe(ty) = ty {
+            return match (self, other) {
+                (Object::Empty, _) | (_, Object::Empty) => {
+                    matches!((self, other), (Object::Empty, Object::Empty))
+                }
+                _ => self.equals(other, *ty),
+            };
+        }
         match (self, ty) {
             (Object::Numbers(items), Type::List(Type::Float)) => {
                 let other = other.numbers();
@@ -290,6 +301,8 @@ impl Object {
             _ => Value::Int(n as i64),
         };
         let item = match ty {
+            Type::Maybe(_) if matches!(self, Object::Empty) => return Value::Nil,
+            Type::Maybe(ty) => return self.value(*ty),
             Type::List(item) => item,
             Type::Struct(of) => {
                 let fields = self.objects().iter().zip(of.fields());

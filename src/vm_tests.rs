@@ -431,11 +431,93 @@ print s
     prints_compiled(source, "S(a: [2, 3, 4], b: [2, 3])\n");
 }
 
+#[test]
+fn values_that_may_be_missing() {
+    // Of every type, in a variable, a field, a list, a map, a parameter and a result.
+    let source = "\
+struct All {
+  i: Int?
+  f: Float?
+  b: Bool?
+  t: String?
+  xs: [Int]?
+  m: [String: Int?]
+}
+fn same(a: All?) -> All? { a }
+fn first(xs: [Int?], n: Int, x: Float?) -> Int? { if n < len(xs) { xs[n] } else { nil } }
+let none = All(i: nil, f: nil, b: nil, t: nil, xs: nil, m: [:])
+var all = All(i: -3, f: 2.5, b: false, t: \"nil\", xs: [], m: [\"a\": nil, \"b\": 1])
+print [none, all]
+print same(nil)
+print same(all) == all
+print all.i == none.i
+print none.i == none.i
+print all.f == 2.5
+print all.b == false
+print none.b == false
+print all.t == \"nil\"
+print all == none
+print first([4, nil], 0, 1.5)
+print first([4, nil], 1, nil)
+print first([4, nil], 2, nil)
+print [all.i, nil] == [-3, nil]
+print all.m == [\"b\": 1, \"a\": nil]
+print all.m == [\"b\": 1, \"a\": 0]
+let nan: Float? = 1e308 * 10.0 - 1e308 * 10.0
+print nan == nan
+all.xs = nil
+all.m[\"a\"] = 7
+all.i = if all.i != nil { all.i * 2 } else { 0 }
+print all
+let shown: [Int?] = [all.i, nil]
+print str(shown)
+";
+    let expected = "\
+[All(i: nil, f: nil, b: nil, t: nil, xs: nil, m: [:]), All(i: -3, f: 2.5, b: false, t: \"nil\", xs: [], m: [\"a\": nil, \"b\": 1])]
+nil
+true
+false
+true
+true
+true
+false
+true
+false
+4
+nil
+nil
+true
+true
+false
+false
+All(i: -6, f: 2.5, b: false, t: \"nil\", xs: nil, m: [\"a\": 7, \"b\": 1])
+[-6, nil]
+";
+    prints(source, expected);
+    // A copy on each turn would take forever.
+    let source = "\
+struct S {
+  xs: [Int]?
+}
+var xs: [Int]? = []
+var s = S(xs: [])
+var last: Int? = nil
+for i in 0..200000 {
+  if xs != nil { xs = xs + [i] }
+  if s.xs != nil { s.xs = s.xs + [i] }
+  last = if last == nil { i } else { last + 1 }
+}
+if xs != nil and s.xs != nil { print len(xs) + len(s.xs) }
+print last
+";
+    prints_compiled(source, "400000\n199999\n");
+}
+
 // --- Random programs ---
 
-/// A list's type comes `LIST` after the one of its items. Then come the maps and,
-/// last, the structs and a list of one of them.
-const TYPES: [&str; 18] = [
+/// A list's type comes `LIST` after the one of its items. Then come the maps, the
+/// structs and a list of one of them and, last, what can be `nil` or holds it.
+const TYPES: [&str; 26] = [
     "Int",
     "Float",
     "Bool",
@@ -454,6 +536,14 @@ const TYPES: [&str; 18] = [
     "S",
     "T",
     "[S]",
+    "Int?",
+    "Float?",
+    "Bool?",
+    "String?",
+    "[Int]?",
+    "S?",
+    "[Int?]",
+    "[String: Int?]",
 ];
 const LIST: usize = 4;
 const MAP: usize = 9;
@@ -461,10 +551,15 @@ const MAP: usize = 9;
 const PAIRS: [(usize, usize); 6] = [(0, 0), (3, 0), (2, 3), (3, 4), (0, 9), (3, STRUCT)];
 const STRUCT: usize = 15;
 const STRUCTS: usize = 17;
+const MAYBE: usize = 18;
+/// The type of each one without its `?`.
+const SURE: [usize; 6] = [0, 1, 2, 3, 4, STRUCT];
+const LIST_OF_MAYBES: usize = 24;
+const MAP_OF_MAYBES: usize = 25;
 /// The fields of each struct.
 const FIELDS: [&[(&str, usize)]; 2] = [
-    &[("n", 0), ("x", 1), ("t", 3), ("xs", 4), ("b", 2)],
-    &[("s", 15), ("b", 2), ("m", 9), ("ss", 17), ("n", 0)],
+    &[("n", 0), ("x", 1), ("t", 3), ("xs", 4), ("b", 2), ("o", MAYBE), ("os", MAYBE + 4)],
+    &[("s", 15), ("b", 2), ("m", 9), ("ss", 17), ("n", 0), ("o", MAYBE + 1), ("s2", MAYBE + 5)],
 ];
 
 /// Writes programs that use every type, with blocks, assignments and jumps
@@ -503,6 +598,7 @@ impl Writer {
             0 => &["0", "1", "2", "-1", "7", "-3", "5000000000", "9223372036854775807"],
             1 => &["0.0", "0.5", "-2.0", "3.25", "1e300"],
             2 => &["true", "false"],
+            MAYBE.. => return self.maybe(ty, 0),
             STRUCT.. => return self.made(ty, 0),
             MAP.. => return self.map(ty, 0),
             LIST.. => return self.list(ty, 0),
@@ -527,6 +623,94 @@ impl Writer {
             true => "[:]".to_string(),
             false => format!("[{}]", pairs.join(", ")),
         }
+    }
+
+    /// What can be `nil`, or a list or a map of that.
+    fn maybe(&mut self, ty: usize, depth: u32) -> String {
+        let count = self.random.below(4);
+        if ty == LIST_OF_MAYBES {
+            let items: Vec<String> = (0..count).map(|_| self.expr(MAYBE, depth)).collect();
+            return format!("[{}]", items.join(", "));
+        }
+        if ty == MAP_OF_MAYBES {
+            // Its keys are those of `[String: Int]`.
+            let pairs: Vec<String> =
+                (0..count).map(|_| format!("{}: {}", self.key(MAP + 1, 0), self.expr(MAYBE, depth))).collect();
+            return if pairs.is_empty() { "[:]".to_string() } else { format!("[{}]", pairs.join(", ")) };
+        }
+        match count {
+            0 => "nil".to_string(),
+            _ => self.expr(SURE[ty - MAYBE], depth),
+        }
+    }
+
+    /// A value of this type that comes from something that could be `nil`.
+    fn checked(&mut self, ty: usize, depth: u32) -> Option<String> {
+        let at = SURE.iter().position(|sure| *sure == ty)?;
+        let name = match self.random.below(4) {
+            0 if ty == 0 => format!("{}.o", self.known(STRUCT, false)?),
+            0 if ty == 4 => format!("{}.os", self.known(STRUCT, false)?),
+            0 if ty == STRUCT => format!("{}.s2", self.known(STRUCT + 1, false)?),
+            _ => self.known(MAYBE + at, false)?,
+        };
+        let other = self.expr(ty, depth);
+        Some(match self.random.below(4) {
+            0 => format!("(if {name} == nil {{ {other} }} else {{ {name} }})"),
+            1 if ty == 0 => format!("(if {name} != nil and {name} > 1 {{ {name} - 1 }} else {{ {other} }})"),
+            2 if ty == 4 => format!("(if nil == {name} or len({name}) == 0 {{ {other} }} else {{ {name} + [{name}[0]] }})"),
+            _ => format!("(if {name} != nil {{ {name} }} else {{ {other} }})"),
+        })
+    }
+
+    /// Something of a type with `?`.
+    fn uncertain(&mut self, ty: usize, depth: u32) -> Option<String> {
+        Some(match (ty, self.random.below(6)) {
+            (MAYBE, 0) => format!("{}[{}]", self.known(LIST_OF_MAYBES, false)?, self.index(depth)),
+            (MAYBE, 1) => {
+                let (map, key) = (self.known(MAP_OF_MAYBES, false)?, self.key(MAP + 1, 0));
+                format!("(if {key} in {map} {{ {map}[{key}] }} else {{ nil }})")
+            }
+            (LIST_OF_MAYBES, 0 | 1) => format!("{} + {}", self.known(ty, false)?, self.maybe(ty, depth)),
+            (LIST_OF_MAYBES, 2) => format!("remove({}, {})", self.known(ty, false)?, self.index(depth)),
+            (LIST_OF_MAYBES, 3) => format!("{}[{}..1]", self.known(ty, false)?, self.index(depth)),
+            (MAP_OF_MAYBES, 0) => {
+                let (map, key) = (self.known(ty, false)?, self.key(MAP + 1, 0));
+                format!("(if {key} in {map} {{ remove({map}, {key}) }} else {{ {map} }})")
+            }
+            _ => self.maybe(ty, depth),
+        })
+    }
+
+    /// A change of something with `?`, or something that checks it first.
+    fn change_maybe(&mut self, depth: u32) -> Option<String> {
+        Some(match self.random.below(6) {
+            0 => format!("{}[{}] = {}", self.known(LIST_OF_MAYBES, true)?, self.index(depth), self.expr(MAYBE, depth)),
+            1 => {
+                let name = self.known(LIST_OF_MAYBES, true)?;
+                format!("{name} = {name} + [{}]", self.expr(MAYBE, depth))
+            }
+            2 => {
+                format!("{}[{}] = {}", self.known(MAP_OF_MAYBES, true)?, self.key(MAP + 1, 0), self.expr(MAYBE, depth))
+            }
+            3 => {
+                // Adding to a list that could be `nil`, where it is.
+                let name = match self.random.below(2) {
+                    0 => format!("{}.os", self.known(STRUCT, true)?),
+                    _ => self.known(MAYBE + 4, true)?,
+                };
+                format!("if {name} != nil {{ {name} = {name} + {} }} else {{ {name} = [1] }}", self.list(4, 0))
+            }
+            _ => {
+                // Inside, it is one more name that never changes.
+                let at = self.random.below(SURE.len() as u64) as usize;
+                let name = self.known(MAYBE + at, false)?;
+                let i = self.names.iter().position(|(other, ..)| *other == name)?;
+                let was = std::mem::replace(&mut self.names[i], (name.clone(), SURE[at], false));
+                let block = self.block(depth);
+                self.names[i] = was;
+                format!("if {name} != nil {block}")
+            }
+        })
     }
 
     /// A struct, with its fields in any order, or a list of them.
@@ -570,7 +754,7 @@ impl Writer {
             1 => self.known(STRUCT, true)?,
             _ => {
                 let name = self.known(STRUCT + 1, true)?;
-                let (field, ty) = FIELDS[1][self.random.below(5) as usize];
+                let (field, ty) = FIELDS[1][self.random.below(7) as usize];
                 match (field, self.random.below(4)) {
                     ("s", 1..) => format!("{}.s", name),
                     ("ss", 0) => return Some(format!("{name}.ss = {name}.ss + {}", self.made(STRUCTS, 0))),
@@ -582,7 +766,7 @@ impl Writer {
                 }
             }
         };
-        let (field, ty) = FIELDS[0][self.random.below(5) as usize];
+        let (field, ty) = FIELDS[0][self.random.below(7) as usize];
         place = format!("{}.{}", place, field);
         Some(match (field, self.random.below(4)) {
             ("n", 0) => format!("{place} = {place} - {}", self.expr(0, 0)),
@@ -646,6 +830,7 @@ impl Writer {
             (2, 0) => format!("is_int({})", self.expr(3, d)),
             (2, _) => format!("is_float({})", self.expr(3, d)),
             (3, 0) => format!("join({}, {})", self.expr(7, d), self.expr(3, d)),
+            (3, _) if (MAYBE..LIST_OF_MAYBES).contains(&any) => return None,
             (3, _) => format!("str({})", self.known(any, false)?),
             (7, 0) => "input()".to_string(),
             (7, _) => format!("split({}, {})", self.expr(3, d), separator),
@@ -696,6 +881,11 @@ impl Writer {
             && let Some(field) = self.field(ty, d)
         {
             return field;
+        }
+        if self.random.below(10) == 0
+            && let Some(value) = self.checked(ty, d)
+        {
+            return value;
         }
         match self.random.below(12) {
             0 | 1 => {
@@ -782,6 +972,10 @@ impl Writer {
                         format!("({} {} {})", self.expr(a, d), op, self.expr(b, d))
                     }
                 },
+                MAYBE.. => match self.uncertain(ty, d) {
+                    Some(value) => value,
+                    None => self.maybe(ty, d),
+                },
                 STRUCTS => match (self.random.below(6), self.known(ty, false)) {
                     (0 | 1, Some(name)) => {
                         format!("sort({}, {})", name, self.random.pick(&["n", "n", "x", "t"]))
@@ -860,7 +1054,10 @@ impl Writer {
                     Some(change) => change,
                     None => self.print(ty, depth),
                 },
-                5 => self.print(ty, depth),
+                5 => match self.change_maybe(depth.saturating_sub(1)) {
+                    Some(change) => change,
+                    None => self.print(ty, depth),
+                },
                 6 | 8 if self.random.below(2) == 0 => match self.change_map(depth) {
                     Some(change) => change,
                     None => self.print(ty, depth),
@@ -932,8 +1129,9 @@ impl Writer {
 
     fn for_each(&mut self, depth: u32) -> String {
         let scope = self.names.len();
-        let (list, item) = match self.random.below(6) {
+        let (list, item) = match self.random.below(7) {
             5 => (STRUCTS, STRUCT),
+            6 => (LIST_OF_MAYBES, MAYBE),
             item => (LIST + item as usize, item as usize),
         };
         let name = self.known(list, false);
@@ -1033,6 +1231,198 @@ fn random_programs_run_the_same() {
     }
     println!("{} ran to the end, {} stopped with an error", whole, stopped);
     assert!(whole > 0 && stopped > 0);
+}
+
+/// Programs that use things that could be `nil` wherever they like. The checker
+/// takes only some, and in those it has to be right: nothing is `nil` when it is used.
+struct Doubter {
+    random: Random,
+    out: String,
+    uses: u64,
+}
+
+impl Doubter {
+    fn place(&mut self) -> &'static str {
+        self.random.pick(&["a", "b", "s.o"])
+    }
+
+    fn condition(&mut self, depth: u32) -> String {
+        let place = self.place();
+        let d = depth.saturating_sub(1);
+        match self.random.below(if depth == 0 { 5 } else { 12 }) {
+            0 | 1 => format!("{} != nil", place),
+            2 | 3 => format!("nil == {}", place),
+            4 => format!("n % {} == 0", 2 + self.random.below(2)),
+            5 | 6 => format!("({} and {})", self.condition(d), self.condition(d)),
+            7 | 8 => format!("({} or {})", self.condition(d), self.condition(d)),
+            9 => format!("not ({})", self.condition(d)),
+            10 => format!("{{\n{}\n{}\n}}", self.assignment(d), self.condition(d)),
+            _ => match self.used() {
+                // One side is run before the other, whichever is checked first.
+                Some(place) => match self.random.below(4) {
+                    0 => format!("({{\n{}\nlet e: [Int] = []\ne\n}} == [{} + 1])", self.assignment(d), place),
+                    1 => format!("([{} + 1] == {{\n{}\n[]\n}})", place, self.assignment(d)),
+                    2 => format!("({{\n{}\nnil\n}} == {})", self.assignment(d), place),
+                    _ => format!("{} + 1 > {}", place, self.random.below(3)),
+                },
+                None => format!("a == {}", place),
+            },
+        }
+    }
+
+    /// What a contract can say, which stops the program if it isn't true.
+    fn clause(&mut self) -> String {
+        let (place, other) = (self.place(), self.place());
+        match self.random.below(4) {
+            0 => format!("{} == nil", place),
+            1 => format!("{} != nil and {} != nil", place, other),
+            2 => format!("{} != nil or {} == nil", place, other),
+            _ => format!("{} != nil", place),
+        }
+    }
+
+    /// Only a few in each program, or the checker would hardly take any.
+    fn used(&mut self) -> Option<&'static str> {
+        self.uses = self.uses.checked_sub(1)?;
+        Some(self.place())
+    }
+
+    fn assignment(&mut self, depth: u32) -> String {
+        let place = self.place();
+        let value = match self.random.below(8) {
+            0..=2 => "nil".to_string(),
+            3 => "maybe(n)".to_string(),
+            4 => self.place().to_string(),
+            5 => format!("if {} {{ {} }} else {{ {} }}", self.condition(depth), self.place(), self.place()),
+            _ => "n".to_string(),
+        };
+        match self.random.below(8) {
+            0 => format!("s = S(o: {}, k: n)", value),
+            1 => "s.k = 3".to_string(),
+            _ => format!("{} = {}", place, value),
+        }
+    }
+
+    fn items(&mut self, depth: u32, in_loop: bool) {
+        for _ in 0..1 + self.random.below(3) {
+            let d = depth.saturating_sub(1);
+            match self.random.below(if depth == 0 { 6 } else { 12 }) {
+                5 => {
+                    let clause = self.clause();
+                    self.out.push_str(&format!("assert {}", clause));
+                }
+                0..=2 => {
+                    let item = self.assignment(d);
+                    self.out.push_str(&item);
+                }
+                3 => match self.used() {
+                    Some(place) => self.out.push_str(&format!("print {} + 1", place)),
+                    None => self.out.push_str("print n"),
+                },
+                4 => {
+                    let jump = if in_loop { self.random.pick(&["break", "continue", "return 1"]) } else { "return 1" };
+                    let condition = self.condition(d);
+                    self.out.push_str(&format!("if {} {{ {} }}", condition, jump));
+                }
+                6 | 7 => {
+                    let condition = self.condition(d);
+                    self.out.push_str(&format!("if {} {{\n", condition));
+                    self.items(d, in_loop);
+                    self.out.push('}');
+                    if self.random.below(2) == 0 {
+                        self.out.push_str(" else {\n");
+                        self.items(d, in_loop);
+                        self.out.push('}');
+                    }
+                }
+                8 => {
+                    let header = match self.random.below(3) {
+                        0 => format!("for i in 0..n\ninvariant {}\n{{\n", self.clause()),
+                        _ => "for i in 0..n {\n".to_string(),
+                    };
+                    self.out.push_str(&header);
+                    self.items(d, true);
+                    self.out.push('}');
+                }
+                9 => {
+                    // It counts so that it always ends.
+                    let condition = self.condition(d);
+                    let invariant = match self.random.below(3) {
+                        0 => format!("\ninvariant {}\n", self.clause()),
+                        _ => String::new(),
+                    };
+                    self.out.push_str(&format!("while t < 9 and {condition}{invariant} {{\nt = t + 1\n"));
+                    self.items(d, true);
+                    self.out.push('}');
+                }
+                _ => {
+                    self.out.push_str("{\nvar a: Int? = b\n");
+                    self.items(d, in_loop);
+                    self.out.push('}');
+                }
+            }
+            self.out.push('\n');
+        }
+    }
+
+    fn program(&mut self) -> String {
+        self.out = "\
+struct S {
+  o: Int?
+  k: Int
+}
+fn maybe(n: Int) -> Int? { if n % 2 == 0 { n } else { nil } }
+fn f(n: Int, p: Int?) -> Int
+CLAUSES{
+var a: Int? = p
+var b: Int? = nil
+var s = S(o: p, k: 0)
+var t = 0
+"
+        .replace("CLAUSES", self.random.pick(&["", "", "requires p != nil\n", "ensures p != nil\n"]));
+        self.uses = 1 + self.random.below(2);
+        self.items(3, false);
+        if let Some(place) = self.used() {
+            self.out.push_str(&format!("print {} + 1\n", place));
+        }
+        self.out.push_str("print [a, b, s.o]\nn\n}\n");
+        std::mem::take(&mut self.out)
+    }
+}
+
+/// `AURA_FUZZ=100000 cargo test --release nothing_is_nil -- --nocapture` runs more.
+#[test]
+fn nothing_is_nil_where_the_checker_says_so() {
+    let mut doubter = Doubter {
+        random: Random::new(setting("AURA_SEED", 1)),
+        out: String::new(),
+        uses: 0,
+    };
+    let (mut taken, tried) = (0, setting("AURA_FUZZ", 4000));
+    for _ in 0..tried {
+        let source = doubter.program();
+        match crate::compile(&source, &Interpreter::new()) {
+            // A clause that isn't true stops it, so each call is another program.
+            Ok(_) => (0..4).flat_map(|n| [format!("{n}, nil"), format!("{n}, {n}")]).for_each(|args| {
+                let source = format!("{source}print f({args})\n");
+                match crate::run(&source, &mut Interpreter::capturing()).err().map(|mut errors| errors.remove(0)) {
+                    // The verifier would refuse it before compiling it.
+                    Some(error) if error.code == Code::E303 || error.code.as_str().starts_with("E4") => {}
+                    // The interpreter would say that it is a bug to use a `nil`.
+                    Some(error) => panic!("{}: {}", error.message, source),
+                    None => assert_eq!(same_in_the_vm(&source).1, None),
+                }
+            }),
+            Err(errors) => {
+                let fine = errors.iter().all(|error| matches!(error.code, Code::E217 | Code::E227));
+                assert!(fine, "{}: {}", errors[0].message, source);
+                continue;
+            }
+        }
+        taken += 1;
+    }
+    println!("{} of {} taken", taken, tried);
+    assert!(taken * 50 > tried);
 }
 
 // --- Speed ---

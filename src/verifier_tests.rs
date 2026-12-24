@@ -769,6 +769,11 @@ pub struct Random {
     /// The structs, with fields `n` and `k`, and the lists of them.
     structs: &'static [&'static str],
     many: &'static [&'static str],
+    /// The places with an `Int?`, and the lists of them.
+    maybes: &'static [&'static str],
+    unsure: &'static [&'static str],
+    /// Writing a clause, which can't contain an `if`.
+    in_clause: bool,
 }
 
 /// A number from the environment, to run more random programs than usual.
@@ -784,6 +789,9 @@ impl Random {
             maps: &[],
             structs: &[],
             many: &[],
+            maybes: &[],
+            unsure: &[],
+            in_clause: false,
         }
     }
 
@@ -822,6 +830,15 @@ impl Random {
                     _ => format!("{}.{}", self.pick(self.structs), self.pick(&["n", "k"])),
                 };
             }
+            if !self.maybes.is_empty() && self.below(2) == 0 {
+                let (place, name) = (self.pick(self.maybes), self.pick(names));
+                return match self.below(4) {
+                    0 => format!("len({})", self.pick(self.unsure)),
+                    _ if self.in_clause => name.to_string(),
+                    1 => format!("(if {place} == nil {{ {name} }} else {{ {place} }})"),
+                    _ => format!("(if {place} != nil {{ {place} }} else {{ {name} }})"),
+                };
+            }
             return match self.below(3) {
                 0 => self.pick(&["0", "1", "2", "3", "-1", "-2"]).to_string(),
                 _ => self.pick(names).to_string(),
@@ -852,6 +869,13 @@ impl Random {
 
     /// A clause likely enough to be true that some get proven.
     fn clause(&mut self, names: &[&str]) -> String {
+        self.in_clause = true;
+        let clause = self.any_clause(names);
+        self.in_clause = false;
+        clause
+    }
+
+    fn any_clause(&mut self, names: &[&str]) -> String {
         if !self.lists.is_empty() && self.below(2) == 0 {
             return self.about_a_list(names);
         }
@@ -860,6 +884,9 @@ impl Random {
         }
         if !self.structs.is_empty() && self.below(2) == 0 {
             return self.about_a_struct(names);
+        }
+        if !self.maybes.is_empty() && self.below(2) == 0 {
+            return self.about_a_maybe(names);
         }
         let bound = self.below(30);
         let name = names[names.len() - 1];
@@ -957,6 +984,93 @@ impl Random {
             10 => format!("{} == {}", many, self.some(names)),
             11 => format!("forall v in {many}: exists u in sort({many}, {field}): u == v"),
             _ => format!("{}.{} {} {}", one, field, op, self.int(names, 1)),
+        }
+    }
+
+    fn about_a_maybe(&mut self, names: &[&str]) -> String {
+        let (one, other, many) = (self.pick(self.maybes), self.pick(self.maybes), self.pick(self.unsure));
+        let which = self.pick(&["forall", "forall", "exists"]);
+        let op = self.pick(&["<=", ">=", "=="]);
+        match self.below(14) {
+            0 => format!("{} {} nil", one, self.pick(&["==", "!="])),
+            1 => format!("{} {} {}", one, self.pick(&["==", "!="]), other),
+            2 => format!("{} == {}", one, self.maybe(names)),
+            3 => format!("{one} == nil or {other} == nil or {one} {op} {other}"),
+            4 => format!("{one} != nil and {one} {op} {}", self.int(names, 0)),
+            5 => format!("({one} == nil) == ({other} == nil)"),
+            6 => format!("not ({one} != nil and {one} {op} {}) or {one} + 1 > {}", self.int(names, 0), self.int(names, 0)),
+            7 => format!("{which} v in {many}: v {} nil", self.pick(&["==", "!="])),
+            8 => format!("{which} v in {many}: v == nil or v {op} {}", self.int(names, 0)),
+            9 => format!("{which} v in {many}: v == {one}"),
+            10 => format!("{many} == {}", self.maybe_list(names)),
+            11 if self.maybes.len() > 1 => {
+                self.pick(&["us == os", "len(us) == len(os)", "p == P(o: u, k: a)", "p.o == u", "u == o"]).to_string()
+            }
+            12 => format!("len({many}) == 0 or {many}[0] {} {one}", self.pick(&["==", "!="])),
+            _ => format!("{one} == nil or {one} {op} {}", self.int(names, 1)),
+        }
+    }
+
+    /// An `Int?`.
+    fn maybe(&mut self, names: &[&str]) -> String {
+        match self.below(7) {
+            0 | 1 => "nil".to_string(),
+            2 => self.pick(self.maybes).to_string(),
+            3 => format!("{}[{}]", self.pick(self.unsure), self.pick(&["0", "0", "1", "a"])),
+            4 if !self.in_clause => format!("(if {} {{ nil }} else {{ {} }})", self.bool(names, 0), self.int(names, 0)),
+            _ => self.int(names, 1),
+        }
+    }
+
+    fn maybe_list(&mut self, names: &[&str]) -> String {
+        let many = self.pick(self.unsure);
+        match self.below(6) {
+            0 => many.to_string(),
+            1 => format!("[{}, {}]", self.maybe(names), self.maybe(names)),
+            2 => format!("remove({}, {})", many, self.pick(&["0", "0", "1", "a"])),
+            3 => format!("{}[{}..{}]", many, self.pick(&["0", "1"]), self.pick(&["1", "len(os)"])),
+            _ => format!("{} + [{}]", many, self.maybe(names)),
+        }
+    }
+
+    /// Items that change `u`, `us` or `p`, or go through a list of `Int?`.
+    fn maybe_item(&mut self, names: &[&str], depth: u32, calls: bool) -> String {
+        let place = self.pick(&["u", "u", "p.o"]);
+        let (var, name) = (self.pick(&["x", "y"]), self.pick(names));
+        match self.below(if depth == 0 { 11 } else { 16 }) {
+            0 | 1 => format!("{} = {}", place, self.maybe(names)),
+            2 => format!("us = {}", self.maybe_list(names)),
+            3 => format!("us[{}] = {}", self.pick(&["0", "0", "1", "a"]), self.maybe(names)),
+            4 => format!("if {place} != nil {{ {place} = {place} + {} }}", self.int(names, 0)),
+            5 => format!("if {place} == nil {{ {place} = {} }}\n{var} = {name} - {place}", self.int(names, 1)),
+            6 => format!("if {place} == nil {{ return {} }}\n{var} = {place} + {name}", self.int(names, 0)),
+            7 => format!("if {place} != nil and {place} > {name} {{ {var} = {place} }} else {{ {place} = nil }}"),
+            8 => format!("p = P(k: {}, o: {})", self.int(names, 0), self.maybe(names)),
+            9 => format!("{var} = if {place} == nil or {place} < 0 {{ {name} }} else {{ {place} * 2 }}"),
+            10 => format!("{{\nlet c: Int? = {}\n{place} = if {} {{ c }} else {{ {place} }}\n}}", self.maybe(names), self.bool(names, 0)),
+            kind => {
+                let mut inside = names.to_vec();
+                let mut in_clauses = names.to_vec();
+                let mut out = if kind == 11 {
+                    format!("while {place} != nil and {place} < {}", self.below(3))
+                } else {
+                    inside.insert(0, "i");
+                    in_clauses.push("i");
+                    format!("for i, v in {}", self.pick(self.unsure))
+                };
+                for _ in 0..self.below(3) {
+                    out.push_str(&format!("\ninvariant {}", self.clause(&in_clauses)));
+                }
+                out.push_str(if out.contains('\n') { "\n" } else { " " });
+                let first = match kind {
+                    // It ends: nothing else in it makes it go back.
+                    11 => return out + &format!("{{\n{place} = {place} + 1\n{var} = {place}\n}}"),
+                    12 => format!("if v == nil {{ {} }}\n{var} = v", self.pick(&["continue", "break"])),
+                    13 => format!("if v != nil {{ {var} = {var} + v }}"),
+                    _ => format!("if v != nil and ({place} == nil or {place} < v) {{ {place} = v }}"),
+                };
+                out + &format!("{{\n{}\n{}}}", first, self.items(&inside, depth - 1, calls, true))
+            }
         }
     }
 
@@ -1122,6 +1236,11 @@ impl Random {
                 out.push('\n');
                 continue;
             }
+            if !self.maybes.is_empty() && self.below(2) == 0 {
+                out.push_str(&self.maybe_item(names, depth, calls));
+                out.push('\n');
+                continue;
+            }
             let item = match self.below(if depth == 0 { 6 } else { 12 }) {
                 0..=2 => format!("{} = {}", var, self.int(names, 2)),
                 3 => format!("assert {}", self.clause(names)),
@@ -1177,17 +1296,18 @@ impl Random {
 
     fn program(&mut self) -> String {
         let calls = self.below(3) == 0;
-        let (lists, maps, structs) = match self.below(4) {
-            0 => (false, false, false),
-            1 => (true, false, false),
-            2 => (false, true, false),
-            _ => (false, false, true),
-        };
+        let kind = self.below(5);
+        let (lists, maps, structs, maybes) = (kind == 1, kind == 2, kind == 3, kind == 4);
         self.lists = &[];
         self.maps = &[];
         self.structs = &[];
         self.many = &[];
+        self.maybes = &[];
+        self.unsure = &[];
         let mut out = String::new();
+        if maybes {
+            out.push_str("struct P {\n  o: Int?\n  k: Int\n}\n");
+        }
         if structs {
             out.push_str("struct E {\n  n: Int\n  k: Int\n}\n");
         }
@@ -1209,6 +1329,10 @@ impl Random {
             self.structs = &["e"];
             self.many = &["es"];
             out.push_str("fn f(a: Int, b: Int, e: E, es: [E]) -> Int\n  requires len(es) <= 2\n  requires forall x in es: 0 <= x.n and x.n <= 1 and 0 <= x.k and x.k <= 1\n  requires 0 <= e.n and e.n <= 1 and 0 <= e.k and e.k <= 1\n  requires -1 <= a and a <= 1 and -1 <= b and b <= 1\n");
+        } else if maybes {
+            self.maybes = &["o"];
+            self.unsure = &["os"];
+            out.push_str("fn f(a: Int, b: Int, o: Int?, os: [Int?]) -> Int\n  requires len(os) <= 2\n  requires forall x in os: x == nil or -1 <= x and x <= 1\n  requires o == nil or -1 <= o and o <= 1\n  requires -1 <= a and a <= 1 and -1 <= b and b <= 1\n");
         } else {
             out.push_str("fn f(a: Int, b: Int) -> Int\n  requires -3 <= a and a <= 3 and -3 <= b and b <= 3\n");
         }
@@ -1220,11 +1344,16 @@ impl Random {
             (true, _) => "var zs = xs\n",
             (_, true) => "var n = m\n",
             _ if structs => "var w = e\nvar ws = es\n",
+            _ if maybes => "var u = o\nvar us = os\nvar p = P(o: o, k: a)\n",
             _ => "",
         };
         if structs {
             self.structs = &["e", "w", "w"];
             self.many = &["es", "ws", "ws"];
+        }
+        if maybes {
+            self.maybes = &["o", "u", "u", "p.o"];
+            self.unsure = &["os", "us", "us"];
         }
         if maps {
             self.maps = &["m", "n", "n"];
@@ -1239,17 +1368,21 @@ impl Random {
             (true, _) => self.list_item(&names, 1, calls) + "\n",
             (_, true) => self.map_item(&names, 1, calls) + "\n",
             _ if structs => self.struct_item(&names, 1, calls) + "\n",
+            _ if maybes => self.maybe_item(&names, 1, calls) + "\n",
             _ => self.items(&names, 2, calls, false),
         };
-        if lists || maps || structs {
+        if kind > 0 {
             if self.below(2) == 0 {
                 items.push_str(&self.items(&names, 0, calls, false));
             }
+            self.in_clause = true;
             let last = match (lists, maps) {
                 (true, _) => self.about_a_list(&names),
                 (_, true) => self.about_a_map(&names),
+                _ if maybes => self.about_a_maybe(&names),
                 _ => self.about_a_struct(&names),
             };
+            self.in_clause = false;
             items.push_str(&format!("assert {}\n", last));
         }
         out.push_str(&format!("{{\nvar x = {}\nvar y = b\n{}{}x\n}}\n", start, zs, items));
@@ -1275,6 +1408,16 @@ fn broken_when_run(source: &str, stops: bool) -> Vec<(Code, usize, String)> {
     let calls: Vec<String> = match source.contains("xs: [Int]") {
         _ if source.contains("es: [E]") => {
             let some: Vec<String> = (0..4).map(|i| format!("E(n: {}, k: {})", i / 2, i % 2)).collect();
+            let mut many = vec!["[]".to_string()];
+            many.extend(some.iter().map(|one| format!("[{}]", one)));
+            many.extend(some.iter().flat_map(|one| some.iter().map(move |two| format!("[{}, {}]", one, two))));
+            pairs(1)
+                .flat_map(|pair| some.iter().map(move |one| format!("{}, {}", pair, one)))
+                .flat_map(|first| many.iter().map(move |many| format!("f({}, {})", first, many)))
+                .collect()
+        }
+        _ if source.contains("os: [Int?]") => {
+            let some = ["nil", "-1", "0", "1"];
             let mut many = vec!["[]".to_string()];
             many.extend(some.iter().map(|one| format!("[{}]", one)));
             many.extend(some.iter().flat_map(|one| some.iter().map(move |two| format!("[{}, {}]", one, two))));
@@ -1446,23 +1589,31 @@ fn with_predicates(source: &str, random: &mut Random) -> String {
         // Half of a condition, to have predicates next to other things.
         if let Some(and) = line[start..end].find(" and ")
             && !line[start..end].contains(['(', ':'])
+            // The first half may be what lets the second one read it.
+            && !line[start..end].contains("nil")
             && random.below(2) == 0
         {
             end = start + and;
         }
         let text = &line[start..end];
         let tokens = Lexer::new(text).tokenize().expect("it is a clause");
-        let with_struct = Lexer::new(&format!("struct E {{\n  n: Int\n}}\n{}", text)).tokenize().expect("the same");
-        let Ok(items) = Parser::new(with_struct).parse() else {
+        let structs = "struct E {\n  n: Int\n}\nstruct P {\n  k: Int\n}\n";
+        let with_structs = Lexer::new(&format!("{}{}", structs, text)).tokenize().expect("the same");
+        let Ok(items) = Parser::new(with_structs).parse() else {
             panic!("not a clause: {}", text);
         };
-        let names = contract::names(&items[1]);
+        let names = contract::names(&items[2]);
         if names.is_empty() || random.below(4) == 0 {
             lines.push(line.to_string());
             continue;
         }
         count += 1;
+        let maybes = source.contains("struct P");
         let ty = |name: &str| match name {
+            "os" | "us" => "[Int?]",
+            "p" => "P",
+            "o" | "u" | "v" if maybes => "Int?",
+            "x" if text.contains("x == nil") => "Int?",
             "xs" | "zs" => "[Int]",
             "m" | "n" => "[Int: Int]",
             "es" | "ws" => "[E]",
@@ -1478,6 +1629,10 @@ fn with_predicates(source: &str, random: &mut Random) -> String {
         for (i, token) in tokens.iter().enumerate() {
             let Token::Ident(name) = &token.token else { continue };
             let is_field = i > 0 && tokens[i - 1].token == Token::Dot
+                || maybes
+                    && i > 0
+                    && matches!(tokens[i - 1].token, Token::LParen | Token::Comma)
+                    && tokens.get(i + 1).is_some_and(|next| next.token == Token::Colon)
                 || source.contains("struct E") && matches!(name.as_str(), "n" | "k");
             if !is_field && names.contains(&name.as_str()) {
                 body.push_str(&text[last..token.span.start.column - 1]);
@@ -2058,4 +2213,109 @@ fn a_proof_that_needs_another_way_to_look_for_it() {
   if placed { out } else { out + [name] }
 }"#,
     );
+}
+
+#[test]
+fn missing_values_in_proofs() {
+    proves_unless(
+        "\
+fn find(names: [String], name: String) -> Int?
+  ensures result == nil or 0 <= result and result < len(names) and names[result] == name
+  ensures result != nil or forall x in names: x != name
+{
+  for i, other in names
+    invariant forall j in 0..i: names[j] != name
+  {
+    if other == name { return i }
+  }
+  nil
+}
+fn best(xs: [Int]) -> Int?
+  ensures (result == nil) == (len(xs) == 0)
+  ensures result == nil or forall x in xs: x <= result
+{
+  var most: Int? = nil
+  for i, x in xs
+    invariant (most == nil) == (i == 0)
+    invariant most == nil or forall j in 0..i: xs[j] <= most
+  {
+    if most == nil or x > most { most = x }
+  }
+  most
+}
+let names = [\"ana\", \"luis\"]
+let at = find(names, \"luis\")
+if at != nil { print names[at] }",
+        &[
+            ("return i }", "return i + 1 }", Code::E404, 2),
+            ("  nil\n}\nfn best", "  0\n}\nfn best", Code::E404, 2),
+            ("return i }", "return nil }", Code::E404, 3),
+            ("x > most", "x < most", Code::E406, 19),
+            ("  most\n}", "  nil\n}", Code::E404, 13),
+        ],
+    );
+    proves_unless(
+        "\
+struct S {
+  o: Int?
+  xs: [Int?]
+}
+fn f(s: S, m: [String: Int?], t: String?) -> S
+  requires s.o == nil or s.o > 1
+  requires \"a\" in m
+  ensures result.o != nil and result.o > 0
+  ensures len(result.xs) == len(s.xs) + 1 and result.xs[len(s.xs)] == m[\"a\"]
+  ensures t == nil or t <= t + \"a\"
+{
+  var new = s
+  new.o = if s.o != nil { s.o - 1 } else { 1 }
+  new.xs = new.xs + [m[\"a\"]]
+  new
+}
+fn g(n: Int) -> Int?
+  ensures n > 0 or result == nil
+  ensures n <= 0 or result == n
+{
+  if n > 0 { n } else { nil }
+}
+let x = g(3)
+assert x == 3
+let z = g(-1)
+assert z == nil
+var y: Int? = 1
+y = nil
+assert y == nil and y != 1",
+        &[
+            ("s.o - 1", "s.o - 2", Code::E404, 8),
+            ("else { 1 }", "else { 0 }", Code::E404, 8),
+            ("+ [m[\"a\"]]", "+ [nil]", Code::E404, 9),
+            ("n > 0 { n }", "n > 0 { nil }", Code::E404, 19),
+            ("else { nil }\n}", "else { 0 }\n}", Code::E404, 18),
+            ("assert x == 3", "assert x == nil", Code::E407, 24),
+            ("y != 1", "y == 1", Code::E407, 29),
+        ],
+    );
+    proves_unless(
+        "\
+fn same(a: [Int]?, b: [Int]?, x: Float?) -> Bool
+  ensures result == (a == b)
+  ensures not result or a != nil or b == nil
+  ensures not result or a == nil or b != nil and len(a) == len(b)
+{
+  a == b
+}
+let one = same([1], [1], 0.5)
+let other = same(nil, [], nil)
+assert one and not other",
+        &[
+            ("  a == b\n", "  a != b\n", Code::E404, 2),
+            ("or b == nil", "or b != nil", Code::E404, 3),
+            ("same(nil, [], nil)", "same(nil, nil, nil)", Code::E407, 10),
+        ],
+    );
+    // The values that break it, as they are written.
+    let found = ask("fn f(x: Int?) -> Int?\n  ensures result != nil\n{ x }", false);
+    assert!(found[0].message.ends_with("(result = nil) when x = nil"), "{}", found[0].message);
+    let found = ask("fn f(xs: [Int?])\n  requires len(xs) == 1\n{ assert xs[0] == nil }", false);
+    assert!(found[0].message.contains("xs = ["), "{}", found[0].message);
 }

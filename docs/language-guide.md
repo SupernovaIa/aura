@@ -75,6 +75,9 @@ Aura has these kinds of value:
 | Map     | `["ada": 36]`, `[:]`        |
 | Struct  | `Point(x: 1, y: 2)`         |
 
+Any of them can also be missing, if its type says so with a `?`. See
+[Values that may be missing](#values-that-may-be-missing).
+
 Numbers come in two types: `Int` (signed 64-bit) and `Float` (64-bit). A number
 literal is an `Int` unless it has a `.` or an exponent, in which case it is a
 `Float` (`42` is an Int; `42.0` and `1e3` are Floats). Strings support the
@@ -460,6 +463,65 @@ for p in sort(sort(people, name), age) { print p.name }  # Al, Bo, Ada
 
 A struct is declared at the top level, before or after its use. It has no methods and no order of its own,
 it can't be the key of a map, and it can't contain itself, not even inside a list.
+
+## Values that may be missing
+
+An `Int?` is an `Int`, or `nil` when there is none. Any type can have a `?`:
+
+```aura
+fn find(names: [String], name: String) -> Int? {
+  for i, other in names {
+    if other == name { return i }
+  }
+  nil
+}
+
+let names = ["ada", "alan", "grace"]
+let at = find(names, "alan")
+if at != nil {
+  print "after " + names[at - 1]  # after ada
+}
+print find(names, "bob")  # nil
+```
+
+It can't be used as an `Int` until you check that it is there: `names[find(names, "bob")]` is an error
+before the program runs. Once checked, it is an `Int`, with nothing to take out of it. This also
+checks it:
+
+```aura
+fn total(price: Int, discount: Int?, extra: Int?) -> Int {
+  if discount == nil { return price }  # after this, `discount` is there
+  if extra != nil and extra > 10 { return price - 10 }
+  let more = if extra == nil { 0 } else { extra }
+  price - discount - more
+}
+
+print total(100, 20, nil)  # 80
+```
+
+It works with names and with fields, such as `answer.steps`. Give a name to anything else, like the
+result of a call or an item of a list. Assigning to a `var` starts again: after `x = nil` it
+isn't there, and after `x = 3` it is.
+
+An `Int` fits wherever there is an `Int?`. Write the type when something starts with `nil`, because
+nothing else says what it can hold later:
+
+```aura
+var longest: String? = nil
+var steps: [Int?] = [3, nil, 5]
+steps[0] = nil
+
+struct Answer {
+  steps: Int?
+  notes: [String]?
+}
+
+var answer = Answer(steps: nil, notes: ["slow"])
+answer.steps = 4
+print answer  # Answer(steps: 4, notes: ["slow"])
+```
+
+Two of them can be compared, and `nil` is only equal to `nil`. `str` needs a value that is there.
 
 ## Input
 

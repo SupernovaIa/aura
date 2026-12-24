@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::ast::{
-    BinaryOp, Expr, ExprKind, FieldName, Function, Header, LogicalOp, Step, Struct, Type, UnaryOp,
+    BinaryOp, Change, Expr, ExprKind, FieldName, Function, Header, LogicalOp, Step, Struct, Type, UnaryOp,
 };
 use crate::builtin;
 use crate::bytecode::{Instr, Program, Reg, Routine};
@@ -97,7 +97,7 @@ struct Value {
 
 /// Whether values of this type go in an object register.
 pub fn is_object(ty: Type) -> bool {
-    matches!(ty, Type::String) || ty.is_collection()
+    matches!(ty, Type::String | Type::Maybe(_)) || ty.is_collection()
 }
 
 const NIL: Value = Value {
@@ -337,6 +337,34 @@ impl<'a> Compiler<'a> {
     /// is a choice; the caller must look where it ended up. `into` is only
     /// written once everything the expression reads has been read.
     fn expr(&mut self, expr: &Expr, into: Option<Reg>) -> Eval {
+        let ty = match expr.change.get() {
+            Change::Same => return self.own_value(expr, into),
+            Change::Maybe(ty) | Change::Sure(ty) => ty,
+        };
+        let before = self.taken;
+        let is_object = is_object(ty.sure());
+        let from = self.own_value(expr, if is_object { into } else { None })?;
+        if is_object && from.ty != Type::Nil {
+            // The same object either way.
+            return Some(Value { ty, ..from });
+        }
+        let a = match from.ty {
+            Type::Nil => None,
+            _ => Some(self.reg(from, expr.span)),
+        };
+        self.taken = before;
+        let (d, value) = self.target(ty, into);
+        let instr = match (a, ty) {
+            (None, _) => Instr::Drop(d),
+            (Some(a), Type::Maybe(_)) => Instr::Boxed(d, a),
+            (Some(a), _) => Instr::Unboxed(d, a),
+        };
+        self.emit(instr, expr.span);
+        Some(value)
+    }
+
+    /// The value as the expression gives it, before any change (D35).
+    fn own_value(&mut self, expr: &Expr, into: Option<Reg>) -> Eval {
         let span = expr.span;
         match &expr.kind {
             ExprKind::Int(n) => Some(Value {
@@ -398,7 +426,7 @@ impl<'a> Compiler<'a> {
                     Type::Float => Instr::PrintFloat(self.reg(value, span)),
                     Type::Bool => Instr::PrintBool(self.reg(value, span)),
                     Type::String => Instr::PrintText(self.reg(value, span)),
-                    Type::List(_) | Type::Map(_) | Type::Struct(_) => {
+                    Type::List(_) | Type::Map(_) | Type::Struct(_) | Type::Maybe(_) => {
                         let ty = self.type_number(value.ty);
                         Instr::PrintList(self.reg(value, span), ty)
                     }
@@ -801,6 +829,18 @@ impl<'a> Compiler<'a> {
         into: Option<Reg>,
     ) -> Eval {
         let before = self.taken;
+        if let Some(value) = asks_nil(left, op, right) {
+            let value = self.expr(value, None)?;
+            let a = self.reg(value, span);
+            self.taken = before;
+            let (d, answer) = self.target(Type::Bool, into);
+            self.emit(Instr::IsNil(d, a), span);
+            if matches!(op, BinaryOp::NotEqual) {
+                self.emit(Instr::Not(d, d), span);
+            }
+            self.drop_lists(&[value], before, answer, span);
+            return Some(answer);
+        }
         let (left, right) = self.sides(left, right)?;
         Some(self.operate(left, op, right, before, span, into))
     }
@@ -866,7 +906,7 @@ impl<'a> Compiler<'a> {
             return value;
         }
 
-        if left.ty.is_collection() {
+        if left.ty.is_collection() || matches!(left.ty, Type::Maybe(_)) {
             let (a, b) = (self.reg(left, span), self.reg(right, span));
             self.taken = before;
             let value = if matches!(op, Add) {
@@ -1011,7 +1051,7 @@ impl<'a> Compiler<'a> {
                 left,
                 op: op @ (Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual),
                 right,
-            } => {
+            } if asks_nil(left, *op, right).is_none() => {
                 let (a, b) = self.sides(left, right)?;
                 let whole = |ty| matches!(ty, Type::Int | Type::Bool);
                 if !(whole(a.ty) && whole(b.ty)) {
@@ -1478,6 +1518,16 @@ fn field_of(ty: Type, field: &FieldName) -> (u32, Type) {
             (at as u32, ty)
         }
         _ => unreachable!("the checker made sure"),
+    }
+}
+
+/// What `x == nil` and `x != nil` ask about.
+fn asks_nil<'a>(left: &'a Expr, op: BinaryOp, right: &'a Expr) -> Option<&'a Expr> {
+    match (left.is_nil(), right.is_nil()) {
+        _ if !matches!(op, BinaryOp::Equal | BinaryOp::NotEqual) => None,
+        (false, true) if right.bare().change.get() != Change::Same => Some(left),
+        (true, false) if left.bare().change.get() != Change::Same => Some(right),
+        _ => None,
     }
 }
 
