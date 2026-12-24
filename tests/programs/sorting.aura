@@ -1,0 +1,37 @@
+# Sorting, slices, removing and remainders, all together (D30)
+var stock = ["pears": 4, "Apples": 7, "kiwis": 0, "figs": 12]
+
+# Drop what has run out
+for name in keys(stock) {
+  if stock[name] == 0 { stock = remove(stock, name) }
+}
+for name in sort(keys(stock)) { print name + ": " + str(stock[name]) }
+
+# Pages of three
+let numbers = sort([9, 4, 7, 1, 8, 2, 2])
+var page = 0
+while page * 3 < len(numbers)
+  invariant page >= 0
+{
+  let start = page * 3
+  let end = if start + 3 < len(numbers) { start + 3 } else { len(numbers) }
+  print numbers[start..end]
+  page = page + 1
+}
+
+# Josephus: every third one leaves, going round
+var circle = [1, 2, 3, 4, 5, 6, 7]
+var at = 0
+var out: [Int] = []
+while len(circle) > 0
+  invariant len(out) >= 0
+{
+  at = (at + 2) % len(circle)
+  out = out + [circle[at]]
+  circle = remove(circle, at)
+}
+print out
+
+for day in [-1, 0, 6, 7] { print ["mon", "tue", "wed", "thu", "fri", "sat", "sun"][day % 7] }
+print sort([2.5, -0.5, 1e3])
+print numbers[4..8]

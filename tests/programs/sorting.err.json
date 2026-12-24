@@ -1,0 +1,1 @@
+{"diagnostics":[{"code":"E306","severity":"error","stage":"runtime","message":"Slice 4..8 is out of range for a list with 7 items","help":"a slice of this list starts at 0 or later and ends at 7 or before","file":"sorting.aura","start":{"line":37,"column":15},"end":{"line":37,"column":19}}]}

@@ -182,12 +182,7 @@ pub fn missing_key(key: &str, span: Span) -> Diagnostic {
 }
 
 pub fn out_of_range(index: impl fmt::Display, len: usize, span: Span) -> Diagnostic {
-    let items = match len {
-        0 => "an empty list".to_string(),
-        1 => "a list with 1 item".to_string(),
-        n => format!("a list with {} items", n),
-    };
-    let message = format!("Index {} is out of range for {}", index, items);
+    let message = format!("Index {} is out of range for {}", index, builtin::items(len));
     let diagnostic = Diagnostic::new(Code::E306, span, message);
     match len {
         0 => diagnostic,
@@ -541,6 +536,20 @@ impl Interpreter {
                     None => Err(out_of_range(i, items.len(), index.span).into()),
                 }
             }
+            ExprKind::Slice { list, start, end } => {
+                let list = self.evaluate(list)?;
+                let (from, to) = (self.int(start)?, self.int(end)?);
+                let Value::List(item, items) = list else {
+                    return Err(internal(span, "Only a list has slices"));
+                };
+                match builtin::slice(from, to, items.len()) {
+                    Some(range) => Ok(Value::List(item, Rc::new(items[range].to_vec()))),
+                    None => {
+                        let span = start.span.to(end.span);
+                        Err(builtin::bad_slice(from, to, items.len(), span).into())
+                    }
+                }
+            }
             ExprKind::Quantifier { .. } => {
                 Err(internal(span, "This only works in a contract"))
             }
@@ -704,7 +713,7 @@ impl Interpreter {
             for arg in args {
                 values.push(self.evaluate(arg)?);
             }
-            let result = args.first().and_then(|arg| builtin::call(name, &values, arg.span));
+            let result = args.last().and_then(|arg| builtin::call(name, &values, arg.span));
             return match result {
                 Some(result) => Ok(result?),
                 None => Err(internal(span, format!("Wrong arguments for `{}`", name))),
@@ -891,6 +900,12 @@ impl Interpreter {
             Mul => Self::arithmetic(left, right, i64::checked_mul, |a, b| a * b, "multiply"),
             Div => Self::true_div(left, right),
             FloorDiv => Self::floor_div(left, right),
+            Mod => match (left, right) {
+                (Value::Int(a), Value::Int(b)) => {
+                    builtin::remainder(*a, *b).map(Value::Int).ok_or_else(Self::division_by_zero)
+                }
+                _ => Err(Self::mismatch("take the remainder of", left, right)),
+            },
             Equal => Ok(Value::Bool(left == right)),
             NotEqual => Ok(Value::Bool(left != right)),
             Less => Self::compare(left, right, |o| o == Ordering::Less),
@@ -990,10 +1005,14 @@ impl Interpreter {
         }
     }
 
-    /// Ordering comparisons (`< <= > >=`) are numeric only. Two `Int`s compare
-    /// exactly; any `Float` operand promotes both, which rounds large `Int`s.
+    /// Ordering comparisons (`< <= > >=`), of two strings or two numbers. Two
+    /// strings go by the Unicode number of each character, which is the order of
+    /// their bytes. Two `Int`s compare exactly; any `Float` operand promotes both, which rounds large `Int`s.
     fn compare(left: &Value, right: &Value, pred: impl Fn(Ordering) -> bool) -> Op {
         if let (Value::Int(a), Value::Int(b)) = (left, right) {
+            return Ok(Value::Bool(pred(a.cmp(b))));
+        }
+        if let (Value::Str(a), Value::Str(b)) = (left, right) {
             return Ok(Value::Bool(pred(a.cmp(b))));
         }
         match (left.as_f64(), right.as_f64()) {

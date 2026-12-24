@@ -1,0 +1,27 @@
+# What a proof about `sort`, `remove`, slices and `%` doesn't let through (D30)
+fn largest(xs: [Int]) -> Int
+  requires len(xs) > 0
+  ensures forall x in xs: x <= result
+{
+  sort(xs)[0]
+}
+
+fn tail(xs: [Int]) -> [Int]
+  requires len(xs) > 0
+  ensures len(result) == len(xs)
+{
+  xs[1..len(xs)]
+}
+
+fn forget(m: [Int: Int], k: Int) -> [Int: Int]
+  requires k in m
+  ensures k in result
+{
+  remove(m, k)
+}
+
+fn even(n: Int) -> Int
+  ensures result % 2 == 0
+{
+  n + n % 2 + 1
+}

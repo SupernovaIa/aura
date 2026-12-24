@@ -1,0 +1,89 @@
+# D30 — sorting, slices, removing and remainders
+
+print sort([5, 2, 9, 1])                 # [1, 2, 5, 9]
+print sort(["pear", "Apple", "apples"])  # ["Apple", "apples", "pear"]: capitals first
+print "apple" < "pear"                   # true
+
+# The items from a position up to another, which is left out
+let xs = [10, 20, 30, 40, 50]
+print xs[1..3]        # [20, 30]
+print xs[1..len(xs)]  # [20, 30, 40, 50]
+print remove(xs, 0)   # [20, 30, 40, 50]
+
+# The one in the middle once they are in order
+fn median(xs: [Int]) -> Int
+  requires len(xs) > 0
+  ensures exists x in xs: x == result
+{
+  sort(xs)[len(xs) // 2]
+}
+
+print median([9, 1, 5])  # 5
+
+# The `n` largest, from smallest to largest. Nothing left out is larger
+fn largest(xs: [Int], n: Int) -> [Int]
+  requires 0 <= n and n <= len(xs)
+  ensures len(result) == n
+  ensures forall i in 0..n: result[i] == sort(xs)[len(xs) - n + i]
+{
+  let ordered = sort(xs)
+  ordered[len(xs) - n..len(xs)]
+}
+
+print largest([4, 8, 1, 9, 3], 2)  # [8, 9]
+
+# Two lists in order, joined in order
+fn merge(a: [Int], b: [Int]) -> [Int]
+  ensures len(result) == len(a) + len(b)
+  ensures forall i in 1..len(result): result[i - 1] <= result[i]
+{
+  sort(a + b)
+}
+
+print merge([1, 4], [2, 3])  # [1, 2, 3, 4]
+
+# Put `x` where it goes in a list in order. The rest moves one place
+fn insert(xs: [Int], x: Int) -> [Int]
+  requires forall i in 1..len(xs): xs[i - 1] <= xs[i]
+  ensures len(result) == len(xs) + 1
+  ensures forall i in 1..len(result): result[i - 1] <= result[i]
+{
+  var at = 0
+  while at < len(xs) and xs[at] < x
+    invariant 0 <= at and at <= len(xs)
+    invariant forall i in 0..at: xs[i] < x
+  {
+    at = at + 1
+  }
+  xs[0..at] + [x] + xs[at..len(xs)]
+}
+
+print insert([1, 3, 5], 4)  # [1, 3, 4, 5]
+
+# Remove a key, if it is there. The others stay as they were
+fn forget(ages: [String: Int], name: String) -> [String: Int]
+  ensures not (name in result)
+  ensures forall other in keys(ages):
+    other == name or other in result and result[other] == ages[other]
+{
+  if name in ages { remove(ages, name) } else { ages }
+}
+
+print forget(["ada": 36, "alan": 41], "ada")  # ["alan": 41]
+
+# `%` is what is left of `//`, and has the sign of the divisor
+fn gcd(a: Int, b: Int) -> Int
+  requires a >= 0 and b >= 0
+  ensures result >= 0
+{
+  if b == 0 { a } else { gcd(b, a % b) }
+}
+
+print gcd(48, 36)  # 12
+print -7 % 3       # 2
+
+# The words of the text, in order and once each
+let text = "the cat and the dog and the bird"
+var seen: [String: Bool] = [:]
+for word in split(text, " ") { seen[word] = true }
+print join(sort(keys(seen)), " ")  # and bird cat dog the

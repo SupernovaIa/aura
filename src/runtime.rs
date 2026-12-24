@@ -98,6 +98,16 @@ impl<'a> Runtime<'a> {
                 }
             }};
         }
+        /// A list or a map that is about to change: the one in `from`, which only
+        /// loses it when it is also where the result goes.
+        macro_rules! moved {
+            ($to:expr, $from:expr) => {
+                match $to == $from {
+                    true => std::mem::take(&mut t[$from as usize]),
+                    false => t[$from as usize].clone(),
+                }
+            };
+        }
         macro_rules! set_int {
             ($reg:expr, $result:expr) => {
                 match $result {
@@ -113,6 +123,30 @@ impl<'a> Runtime<'a> {
                     return Err(Failure::Nan.at(spans[pc]));
                 }
                 n[$d as usize] = u64::from(a $op b);
+            }};
+        }
+
+        /// Where a map has a key, if it does.
+        macro_rules! place_of_number {
+            ($map:expr, $key:expr, $is_bool:expr) => {{
+                let key = n[$key as usize];
+                let Some(place) = t[$map as usize].map().number(key) else {
+                    let key = match $is_bool {
+                        true => (key != 0).to_string(),
+                        false => (key as i64).to_string(),
+                    };
+                    return Err(Stop::Error(missing_key(&key, spans[pc])));
+                };
+                place
+            }};
+        }
+        macro_rules! place_of_text {
+            ($map:expr, $key:expr) => {{
+                let key = t[$key as usize].text();
+                let Some(place) = t[$map as usize].map().text(key) else {
+                    return Err(Stop::Error(missing_key(&quoted(key), spans[pc])));
+                };
+                place
             }};
         }
 
@@ -140,12 +174,17 @@ impl<'a> Runtime<'a> {
                     if r != 0 && (r < 0) != (b < 0) { q - 1 } else { q }
                 }))
             }
+            Instr::Mod(d, a, b) => match builtin::remainder(int!(a), int!(b)) {
+                Some(rest) => n[d as usize] = rest as u64,
+                None => return Err(Failure::DivisionByZero.at(spans[pc])),
+            },
             Instr::Negate(d, a) => set_int!(d, int!(a).checked_neg()),
             Instr::AddConst(d, a, k) => set_int!(d, int!(a).checked_add(i64::from(k))),
             Instr::MulConst(d, a, k) => set_int!(d, int!(a).checked_mul(i64::from(k))),
             Instr::FloorDivConst(d, a, k) => {
                 n[d as usize] = int!(a).div_euclid(i64::from(k)) as u64;
             }
+            Instr::ModConst(d, a, k) => n[d as usize] = int!(a).rem_euclid(i64::from(k)) as u64,
 
             Instr::AddFloat(d, a, b) => n[d as usize] = (float!(a) + float!(b)).to_bits(),
             Instr::SubFloat(d, a, b) => n[d as usize] = (float!(a) - float!(b)).to_bits(),
@@ -210,13 +249,44 @@ impl<'a> Runtime<'a> {
                 // The left list grows where it is, if this is its only
                 // owner: `xs = xs + ys`.
                 let other = t[b as usize].clone();
-                let mut list = match d == a {
-                    true => std::mem::take(&mut t[a as usize]),
-                    false => t[a as usize].clone(),
-                };
+                let mut list = moved!(d, a);
                 match other {
                     Object::Numbers(items) => list.numbers_mut().extend_from_slice(&items),
                     _ => list.objects_mut().extend_from_slice(other.objects()),
+                }
+                t[d as usize] = list;
+            }
+            Instr::Slice(d, a, b) => {
+                let (start, end, len) = (int!(b), int!(b + 1), t[a as usize].len());
+                let Some(range) = builtin::slice(start, end, len) else {
+                    let error = builtin::bad_slice(start, end, len, spans[pc]);
+                    return Err(Stop::Error(error));
+                };
+                let items = match &t[a as usize] {
+                    Object::Numbers(items) => Object::Numbers(Rc::new(items[range].to_vec())),
+                    list => Object::Objects(Rc::new(list.objects()[range].to_vec())),
+                };
+                t[d as usize] = items;
+            }
+            Instr::Sort(d, a, floats) => {
+                let mut list = moved!(d, a);
+                match &list {
+                    Object::Numbers(_) if floats => {
+                        if !builtin::sort_floats(list.numbers_mut(), |n| f64::from_bits(*n)) {
+                            return Err(Failure::Nan.at(spans[pc]));
+                        }
+                    }
+                    Object::Numbers(_) => list.numbers_mut().sort_unstable_by_key(|n| *n as i64),
+                    _ => list.objects_mut().sort_by(|a, b| a.text().cmp(b.text())),
+                }
+                t[d as usize] = list;
+            }
+            Instr::RemoveItem(d, a, b) => {
+                let i = position!(a, b);
+                let mut list = moved!(d, a);
+                match &list {
+                    Object::Numbers(_) => drop(list.numbers_mut().remove(i)),
+                    _ => drop(list.objects_mut().remove(i)),
                 }
                 t[d as usize] = list;
             }
@@ -227,22 +297,10 @@ impl<'a> Runtime<'a> {
                 t[d as usize] = Object::Map(Rc::new(Table::new(texts, objects)));
             }
             Instr::FindNumber(d, a, b, is_bool) => {
-                let key = n[b as usize];
-                let Some(place) = t[a as usize].map().number(key) else {
-                    let key = match is_bool {
-                        true => (key != 0).to_string(),
-                        false => (key as i64).to_string(),
-                    };
-                    return Err(Stop::Error(missing_key(&key, spans[pc])));
-                };
-                n[d as usize] = place as u64;
+                n[d as usize] = place_of_number!(a, b, is_bool) as u64;
             }
             Instr::FindText(d, a, b) => {
-                let key = t[b as usize].text();
-                let Some(place) = t[a as usize].map().text(key) else {
-                    return Err(Stop::Error(missing_key(&quoted(key), spans[pc])));
-                };
-                n[d as usize] = place as u64;
+                n[d as usize] = place_of_text!(a, b) as u64;
             }
             Instr::AddNumber(d, a, b) => {
                 let key = n[b as usize];
@@ -287,6 +345,18 @@ impl<'a> Runtime<'a> {
             Instr::Keys(d, a) => {
                 let keys = t[a as usize].map().keys.clone();
                 t[d as usize] = keys;
+            }
+            Instr::RemoveNumber(d, a, b, is_bool) => {
+                let place = place_of_number!(a, b, is_bool);
+                let mut map = moved!(d, a);
+                map.map_mut().remove(place);
+                t[d as usize] = map;
+            }
+            Instr::RemoveText(d, a, b) => {
+                let place = place_of_text!(a, b);
+                let mut map = moved!(d, a);
+                map.map_mut().remove(place);
+                t[d as usize] = map;
             }
 
             Instr::TextOfInt(d, a) => t[d as usize] = Object::Text(Rc::from(int!(a).to_string())),
@@ -365,6 +435,12 @@ impl<'a> Runtime<'a> {
             Instr::LessEqualFloat(d, a, b) => order!(d, a, b, <=),
             Instr::EqualText(d, a, b) => {
                 n[d as usize] = u64::from(t[a as usize].text() == t[b as usize].text());
+            }
+            Instr::LessText(d, a, b) => {
+                n[d as usize] = u64::from(t[a as usize].text() < t[b as usize].text());
+            }
+            Instr::LessEqualText(d, a, b) => {
+                n[d as usize] = u64::from(t[a as usize].text() <= t[b as usize].text());
             }
             Instr::Not(d, a) => n[d as usize] = n[a as usize] ^ 1,
 

@@ -408,6 +408,31 @@ impl Asm {
         self.add_sign(d, C, 15);
     }
 
+    /// `d = a % b`, with the sign of `b` (D30). It works with every number but 0.
+    pub fn floor_mod(&mut self, d: R, a: R, b: R) {
+        let done = self.label();
+        self.sdiv(C, a, b);
+        self.msub(15, C, b, a);
+        self.cbz(15, done);
+        self.eor(C, 15, b);
+        self.cmp_const(C, 0);
+        self.b_if(If::GreaterEqual, done);
+        self.adds(15, 15, b);
+        self.land(done);
+        self.mov(d, 15);
+    }
+
+    /// The same, with `k > 0`.
+    pub fn floor_mod_const(&mut self, d: R, a: R, k: i32) {
+        if k.count_ones() == 1 {
+            // What is left are the lowest bits, also with a negative `a`.
+            self.number(B, i64::from(k) - 1);
+            return self.three(0x8A00_0000, d, a, B);
+        }
+        self.number(B, i64::from(k));
+        self.floor_mod(d, a, B);
+    }
+
     /// `d = a == b`, false for a NaN.
     pub fn equal_floats(&mut self, d: R, a: R, b: R) {
         self.fcmp(a, b);

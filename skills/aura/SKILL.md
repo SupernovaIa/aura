@@ -43,6 +43,7 @@ count = count + 1
 # Int (64-bit, overflow is an error) and Float; mixing them gives a Float
 let ratio = 10 / 4  # 2.5: `/` always gives a Float
 let half = 10 // 4  # 2: `//` floors, and Int // Int is an Int
+let rest = -1 % 7   # 6: what is left of `//`, only Ints; never negative if the divisor isn't
 
 # Functions: a type on every parameter, `-> Type` unless it returns nothing
 fn clamp(x: Int, lo: Int, hi: Int) -> Int {
@@ -72,6 +73,11 @@ scores = scores + [7]
 var names: [String] = []  # an empty list needs its type
 print len(scores)
 
+# New lists: a part (both ends written, the last one left out), in order, without one
+let first = scores[0..2]
+let ordered = sort(scores)  # Int, Float or String, from smallest to largest
+scores = remove(scores, 0)  # by position
+
 # `for`: each item, each position and item, or a range (the end is left out)
 for score in scores { print score }
 for i, score in scores { scores[i] = score * 2 }
@@ -81,7 +87,8 @@ for k in 0..3 { print k }
 var ages: [String: Int] = [:]  # an empty map is `[:]` and needs its type
 ages["ada"] = 36               # adds the key, or changes its value
 let age = if "bob" in ages { ages["bob"] } else { 0 }
-for name in keys(ages) { print name }
+if "bob" in ages { ages = remove(ages, "bob") }  # stops if the key isn't there
+for name in sort(keys(ages)) { print name }
 
 # Text: `str` of anything; `int` and `float` of a String, asking first
 print "total: " + str(count)
@@ -128,39 +135,49 @@ The rules that matter:
 - Everything is an expression. A block `{ ... }` is a scope and its value is
   its last item; a function returns its body's last expression, and
   `return` leaves early.
+- An expression goes on in the next line after an operator, before `and` or `or`, and
+  anywhere inside parentheses. Not before a `+` or a `-` outside them.
 - The types are `Int`, `Float`, `Bool`, `String`, `Nil`, lists (`[Int]`,
   `[[Int]]`) and maps (`[String: Int]`). Write them only on function signatures
-  and on empty lists and maps; everything else is inferred.
+  and on empty lists and maps; everything else is inferred. `[]` and `[:]` need none where
+  something else says it: as the result of a function, or next to the other branch of an `if`.
 - Conditions and `and`, `or`, `not` take a `Bool`. `0`, `""` and `nil` are
   not false.
 - `==` and `!=` take two values of the same type, or two numbers.
-  `< <= > >=` take numbers only.
+  `< <= > >=` take two numbers or two strings, ordered by Unicode number (`"Z" < "a"`).
 - `+` adds numbers, or joins two strings or two lists. Nothing converts automatically:
   use `str(x)`, `int(x)` and `float(x)`.
 - `int(s)` takes only digits with an optional `-`; `float(s)` also a point and an
-  exponent. No spaces. `int` of a Float drops its decimals.
-- `input()` gives the same list every time. It can't ask and wait for an answer.
+  exponent. No spaces. `is_int(s)` is also false for a number that doesn't fit in 64 bits.
+  `int` of a Float drops its decimals.
+- `split` gives the empty parts too: `split("a  b", " ")` is `["a", "", "b"]`, and
+  `split("", ",")` is `[""]`. Only `split("", "")` is empty.
+- `input()` gives the same list every time, without the ends of line (`\n` or `\r\n`). It
+  can't ask and wait for an answer.
 - Functions live at the top level only, in any order (a call may come before
   the declaration). A function sees its parameters and the other functions,
   never variables declared outside it. Parameters are immutable. Calls are
   positional, with no default values, and arguments must match exactly: an
   `Int` doesn't fit a `Float` parameter.
+- Recursion stops with an error past 10,000 nested calls: go through long lists with a loop.
 - Functions are not values: no lambdas, closures or passing functions
   around.
 - An `if` without `else` is `nil`, and its value can't be used.
 - An inner block may reuse an outer name; the same block can't declare a
   name twice.
 - List positions start at 0; a negative index is an error. There are no
-  methods: add with `xs = xs + [v]`, change with `xs[i] = v`, and that is all.
-  `len` works on lists and maps, not on strings.
+  methods: add with `xs = xs + [v]`, change with `xs[i] = v`, remove with
+  `xs = remove(xs, i)`. `len` works on lists and maps, not on strings.
+- `sort`, `remove` and `xs[a..b]` give a new value and change nothing. A slice out of the list
+  is an error (it never gives fewer items), and `xs[a..a]` is empty. A slice can't be assigned.
+- `m[a][b] = v` and `grid[i][j] = v` change what is inside.
 - A map key is an `Int`, a `String` or a `Bool`. Keys keep the order they were
-  added in. `keys(m)` is a list, and the only way to go through a map. Keys can't be
-  removed. `in` works on maps, not on lists.
+  added in. `keys(m)` is a list, and the only way to go through a map; for another order,
+  `sort(keys(m))`. `in` works on maps, not on lists.
 - A `for` reads its list once, at the start. Its names can't be assigned.
 - `print expr` is the only output. To put several things on a line, join them:
   `print name + ": " + str(n)`.
-- Strings have no index and no order (`<`). For a character or a length, go through
-  `split(s, "")`.
+- Strings have no index. For a character or a length, go through `split(s, "")`.
 
 ## Contracts
 
@@ -169,7 +186,7 @@ The rules that matter:
   every input.
 - A clause, like a loop `invariant`, is a `Bool` formula: values, names,
   arithmetic, comparisons, `and`, `or`, `not`, `in`, lists, maps, `forall`,
-  `exists`, and Aura's own functions (`len`, `keys`, `is_int`, `split`...) except
+  `exists`, and Aura's own functions (`len`, `keys`, `sort`, `is_int`, `split`...) except
   `input`.
   No other calls, `if` or blocks. For "if a then b", write `not a or b`.
 - It sees only the parameters and, in an `ensures`, `result`. Its integers
@@ -191,8 +208,26 @@ The rules that matter:
 - About a map, write clauses over its keys: `forall k in keys(m): m[k] >= 0`. When
   a loop fills one, say that the keys so far are in it (`forall j in 0..i: xs[j] in m`)
   and what is true of every key in it.
+- About `sort(xs)`, the solver knows that it is in order and that it has the items of `xs`, each
+  one as many times. So `ensures result == sort(xs)` says all of it.
 - `assert clause` is proven where it stands and can be used afterwards. Use
   it as a step when the solver gives up (`E408`).
+- `exists` is the hardest for the solver. If it gives up on one, say where the item is
+  (`xs[at] == x`) instead of that it is somewhere.
+- When every item moves one place, say it from the side that you will read later, or from
+  both: `out[k + 1] == xs[k]` and `out[k] == xs[k - 1]`. Building the list with slices needs
+  no loop:
+
+```aura
+fn insert(xs: [Int], at: Int, x: Int) -> [Int]
+  requires 0 <= at and at <= len(xs)
+  ensures len(result) == len(xs) + 1 and result[at] == x
+  ensures forall k in 0..at: result[k] == xs[k]
+  ensures forall k in at..len(xs): result[k + 1] == xs[k]
+{
+  xs[0..at] + [x] + xs[at..len(xs)]
+}
+```
 
 An error comes with values that break the clause. First ask whether they can
 really happen:
@@ -256,6 +291,11 @@ that aren't true just to silence it.
 | `xs + 4` | `xs + [4]` | E203 |
 | `xs.append(4)` | `xs = xs + [4]` | E101 |
 | `xs[-1]` | `xs[len(xs) - 1]` | E306 |
+| `xs[1..]` | `xs[1..len(xs)]` | E104 |
+| `remove(xs, item)` | `remove(xs, i)`, with its position | E219 |
+| `remove(m, k)` when `k` may be missing | `if k in m { m = remove(m, k) }` | E307 |
+| `sort(m)` with a map | `sort(keys(m))` | E215 |
+| `7.5 % 2` | `%` takes two `Int`s | E203 |
 | `x = 0` inside `for x in xs` | `xs[i] = 0` with `for i, x in xs` | E221 |
 | `requires is_ok(x)` | the condition itself: `requires x > 0` | E401 |
 | `requires 0 <= x <= 9` | `requires 0 <= x and x <= 9` | E204 |
@@ -263,9 +303,10 @@ that aren't true just to silence it.
 
 ## Not in Aura yet
 
-Slices, removing items from a list or keys from a map, ordering strings, files,
-command arguments, `%`, function values, `match` and modules are planned but don't exist. Don't
-invent them: if a task needs one, say so.
+Records or any type of your own, sorting by something else than the item itself, upper and lower
+case, files, command arguments, function values, `match` and modules don't exist. Don't
+invent them: if a task needs one, say so. Until there are records, keep one list or map for each
+field, with the same positions or keys.
 
 ## Error codes
 

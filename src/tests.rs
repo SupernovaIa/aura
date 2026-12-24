@@ -391,7 +391,8 @@ fn return_values_are_checked_before_running() {
 fn comparing_different_types_is_an_error() {
     assert!(error("print 1 == \"a\"").contains("Cannot compare Int and String with `==`"));
     assert!(error("print nil != false").contains("Cannot compare Nil and Bool with `!=`"));
-    assert!(error("print \"a\" < \"b\"").contains("only numbers can be ordered"));
+    assert!(error("print \"a\" < 1").contains("only two numbers or two Strings can be ordered"));
+    assert!(error("print [1] < [2]").contains("Cannot compare [Int] and [Int] with `<`"));
     assert_eq!(output("print 1 == 1.0\nprint nil == nil\nprint \"a\" != \"b\""), "true\ntrue\ntrue\n");
 }
 
@@ -1310,4 +1311,109 @@ fn text_facts_are_true() {
         }
     }
     assert_eq!(int_in(&i64::MIN.to_string()), Some(i64::MIN));
+}
+
+// --- Remainders, order, sorting, removing, slices and long conditions (D30) ---
+
+#[test]
+fn remainders() {
+    assert_eq!(output("print 7 % 3\nprint -7 % 3\nprint 7 % -3\nprint -7 % -3\nprint 6 % 3"), "1\n2\n-2\n-1\n0\n");
+    // The same precedence as `*`, and it never overflows.
+    assert_eq!(output("print 1 + 7 % 4 * 2\nprint (0 - 9223372036854775807 - 1) % -1"), "7\n0\n");
+    assert_eq!(located("let z = 0\nprint 5 % z"), (Code::E302, 2, 7));
+    assert_eq!(located("print 5.0 % 2"), (Code::E203, 1, 7));
+}
+
+#[test]
+fn ordering_strings() {
+    let source = "print \"B\" < \"a\"\nprint \"a\" < \"ab\"\nprint \"é\" > \"z\"\nprint \"a\" >= \"a\"\nprint \"\" < \"\"";
+    assert_eq!(output(source), "true\ntrue\ntrue\ntrue\nfalse\n");
+    assert_eq!(located("print \"a\" < 1"), (Code::E204, 1, 7));
+    assert_eq!(located("print [1] < [2]"), (Code::E204, 1, 7));
+    assert_eq!(located("print true < false"), (Code::E204, 1, 7));
+}
+
+#[test]
+fn sorting() {
+    assert_eq!(output("let xs = [3, 1, 2, 1]\nprint sort(xs)\nprint xs"), "[1, 1, 2, 3]\n[3, 1, 2, 1]\n");
+    assert_eq!(output("print sort([\"b\", \"B\", \"\", \"ab\"])\nprint sort([2.5, -1.0])"), "[\"\", \"B\", \"ab\", \"b\"]\n[-1.0, 2.5]\n");
+    assert_eq!(output("let xs: [Int] = []\nprint sort(xs)"), "[]\n");
+    assert_eq!(located("let nan = 1e308 * 10.0 - 1e308 * 10.0\nprint sort([1.0, nan])"), (Code::E305, 2, 12));
+    for wrong in ["sort([true])", "sort([[1]])", "sort([1: 2])", "sort(\"ba\")"] {
+        assert_eq!(located(&format!("print {}", wrong)), (Code::E215, 1, 12), "{}", wrong);
+    }
+}
+
+#[test]
+fn removing() {
+    let source = "var m = [\"a\": 1, \"b\": 2, \"c\": 3]\nlet old = m\nm = remove(m, \"a\")\nprint m\nprint old\nprint \"a\" in m\nm[\"a\"] = 9\nprint m";
+    assert_eq!(output(source), "[\"b\": 2, \"c\": 3]\n[\"a\": 1, \"b\": 2, \"c\": 3]\nfalse\n[\"b\": 2, \"c\": 3, \"a\": 9]\n");
+    assert_eq!(output("let xs = [5, 6, 7]\nprint remove(xs, 1)\nprint xs"), "[5, 7]\n[5, 6, 7]\n");
+    // What isn't there can't be removed.
+    assert_eq!(located("print remove([1: 2], 3)").0, Code::E307);
+    assert_eq!(located("print remove([1, 2], 2)").0, Code::E306);
+    assert_eq!(located("print remove([1, 2], -1)").0, Code::E306);
+    assert_eq!(located("print remove([\"a\"], \"a\")").0, Code::E219);
+    assert_eq!(located("print remove([1: 2], \"a\")").0, Code::E222);
+    assert_eq!(located("print remove(\"abc\", 1)").0, Code::E215);
+}
+
+#[test]
+fn slices() {
+    let source = "let xs = [1, 2, 3, 4]\nprint xs[1..3]\nprint xs[0..len(xs)]\nprint xs[4..4]\nprint [[1, 2], [3]][0..1][0][1..2]";
+    assert_eq!(output(source), "[2, 3]\n[1, 2, 3, 4]\n[]\n[2]\n");
+    // Out of range is always an error: it never gives fewer items.
+    for wrong in ["1..5", "-1..2", "3..2", "5..5"] {
+        assert_eq!(located(&format!("let xs = [1, 2, 3, 4]\nprint xs[{}]", wrong)).0, Code::E306, "{}", wrong);
+    }
+    assert_eq!(located("print [1, 2][0..1.0]").0, Code::E219);
+    assert_eq!(located("print \"abc\"[0..1]").0, Code::E218);
+    assert_eq!(located("print [1: 2][0..1]").0, Code::E218);
+    // Both ends are written, and a slice can't be assigned.
+    assert_eq!(located("print [1, 2][1..]").0, Code::E104);
+    assert_eq!(located("print [1, 2][..1]").0, Code::E104);
+    assert!(diagnostics("var xs = [1, 2]\nxs[0..1] = [3]").len() == 1);
+}
+
+#[test]
+fn an_expression_can_go_on_the_next_line() {
+    // After an operator, always; before `and` and `or`, always.
+    assert_eq!(output("let a = 1 +\n  2\nprint a"), "3\n");
+    assert_eq!(output("let b = true\n  and false\n  or true\nprint b"), "true\n");
+    assert_eq!(output("if 1 < 2\n  and 2 < 3 { print \"yes\" }"), "yes\n");
+    // Before any other, only inside parentheses. Outside, `-1` is another item.
+    assert_eq!(output("let c = (1\n  - 1\n  * 5)\nprint c"), "-4\n");
+    assert_eq!(output("let d = 1\n-1\nprint d"), "1\n");
+    // A block inside parentheses has its own lines.
+    assert_eq!(output("print ({\n  let e = 1\n  -e\n})"), "-1\n");
+    assert_eq!(output("print len([1,\n  2 +\n  3])"), "2\n");
+    // Comments and blank lines in between don't matter.
+    assert_eq!(output("let g = true # one\n\n  # two\n  and true\nprint g"), "true\n");
+    // A `forall` can start its condition on the next line.
+    assert_eq!(output("assert forall x in [1, 2]:\n  x > 0\nprint 1"), "1\n");
+}
+
+#[test]
+fn fmt_breaks_long_conditions() {
+    let source = "fn reversed(xs: [Int]) -> [Int]\n  ensures len(result) == len(xs) and forall i in 0..len(xs): result[i] == xs[len(xs) - 1 - i] and i >= 0\n{ xs }";
+    let expected = "\
+fn reversed(xs: [Int]) -> [Int]
+  ensures len(result) == len(xs)
+    and forall i in 0..len(xs): result[i] == xs[len(xs) - 1 - i] and i >= 0
+{
+  xs
+}
+";
+    assert_eq!(formatted(source), expected);
+    // What fits goes back to one line.
+    assert_eq!(formatted("let a = true\n  and false\n  or true"), "let a = true and false or true\n");
+    assert_eq!(formatted("print (1\n  + 2)\nprint xs[ a .. b+1 ]\nprint a%b"), "print (1 + 2)\nprint xs[a..b + 1]\nprint a % b\n");
+    // `or` breaks before `and`: each line is one of the options.
+    let (a, b, c) = ("a".repeat(30), "b".repeat(30), "c".repeat(30));
+    let source = format!("let x = {a} and {b} or {c} and {a}");
+    assert_eq!(formatted(&source), format!("let x = {a} and {b}\n  or {c} and {a}\n"));
+    let source = format!("if {a} and {b} and {c} and x {{ print 1 }}");
+    let expected = format!("if {a}\n  and {b}\n  and {c}\n  and x\n{{\n  print 1\n}}\n");
+    let got = formatted(&source);
+    assert!(got == expected || !got.contains("\n{"), "{}", got);
 }

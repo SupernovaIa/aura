@@ -95,6 +95,11 @@ fn doubled(xs: [Int]) -> [Int]
 
 print doubled([1, 2, 3])  # [2, 4, 6]
 
+# A new list each: in order, a part of it, without one item
+print sort([3, 1, 2])             # [1, 2, 3]
+print [10, 20, 30, 40][1..3]      # [20, 30]
+print remove(["a", "b", "c"], 0)  # ["b", "c"]
+
 # Maps too. A missing key stops the program: ask first with `in`
 var ages = ["ada": 36]
 ages["alan"] = 41
@@ -135,7 +140,9 @@ execution, and contracts (`requires` / `ensures` / `assert`) proven before the
 program runs, a bytecode compiler and VM, lists with `for`, `forall` and
 `exists`, maps, and functions for text, conversions and the standard input.
 Milestone 11 is native code, for Apple Silicon and x86-64. With milestone 12,
-`aura check --stops` finds where a program can stop with an error.
+`aura check --stops` finds where a program can stop with an error. Milestone 13 adds
+what the first programs written by agents missed, and so far has remainders, sorting,
+slices and removing.
 See the [roadmap](docs/roadmap.md) for details. Run the tests with
 `cargo test`.
 

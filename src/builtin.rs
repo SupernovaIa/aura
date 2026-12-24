@@ -1,16 +1,20 @@
-//! The functions that Aura brings (D23, D24, D26): what they are called, and
+//! The functions that Aura brings (D23, D24, D26, D30): what they are called, and
 //! what those about text do. The tree-walker, the contracts, the VM and the
 //! verifier all share this, so they can't disagree on what a number looks like.
 
+use std::cmp::Ordering;
+use std::fmt::Display;
+use std::ops::Range;
 use std::rc::Rc;
 
 use crate::ast::Type;
 use crate::contract::literal;
 use crate::diagnostic::{Code, Diagnostic, Span};
-use crate::interpreter::Value;
+use crate::interpreter::{Value, missing_key, out_of_range};
 
-const NAMES: [&str; 10] = [
-    "len", "keys", "str", "int", "float", "is_int", "is_float", "split", "join", "input",
+const NAMES: [&str; 12] = [
+    "len", "keys", "str", "int", "float", "is_int", "is_float", "split", "join", "input", "sort",
+    "remove",
 ];
 
 pub fn is_built_in(name: &str) -> bool {
@@ -82,8 +86,71 @@ pub fn no_input(reason: &str, span: Span) -> Diagnostic {
     Diagnostic::new(Code::E309, span, format!("Could not read the input: {}", reason))
 }
 
-/// Call one of the functions about text, `None` if these aren't its arguments.
-/// `span` is where the first one is.
+/// `a % b`, with the sign of `b`. Nothing if `b` is zero.
+pub fn remainder(a: i64, b: i64) -> Option<i64> {
+    if b == 0 {
+        return None;
+    }
+    let r = a.wrapping_rem(b);
+    Some(if r != 0 && (r < 0) != (b < 0) { r + b } else { r })
+}
+
+/// The positions of `list[start..end]`, if the list has them all.
+pub fn slice<T: TryInto<usize>>(start: T, end: T, len: usize) -> Option<Range<usize>> {
+    let (start, end) = (start.try_into().ok()?, end.try_into().ok()?);
+    (start <= end && end <= len).then_some(start..end)
+}
+
+pub fn bad_slice<T: Display + PartialOrd>(start: T, end: T, len: usize, span: Span) -> Diagnostic {
+    let help = match start > end {
+        true => "a slice can't end before it starts".to_string(),
+        false => format!("a slice of this list starts at 0 or later and ends at {} or before", len),
+    };
+    let message = format!("Slice {}..{} is out of range for {}", start, end, items(len));
+    Diagnostic::new(Code::E306, span, message).with_help(help)
+}
+
+/// "a list with 3 items"
+pub fn items(len: usize) -> String {
+    match len {
+        0 => "an empty list".to_string(),
+        1 => "a list with 1 item".to_string(),
+        n => format!("a list with {} items", n),
+    }
+}
+
+/// Sort Floats, unless there is a NaN: it has no place. The order of `0.0` and
+/// `-0.0`, which are equal, stays.
+pub fn sort_floats<T>(items: &mut [T], float: impl Fn(&T) -> f64) -> bool {
+    let fine = !items.iter().any(|item| float(item).is_nan());
+    if fine {
+        items.sort_by(|a, b| float(a).partial_cmp(&float(b)).unwrap_or(Ordering::Equal));
+    }
+    fine
+}
+
+fn sort(mut items: Vec<Value>, span: Span) -> Result<Vec<Value>, Diagnostic> {
+    match items.first() {
+        Some(Value::Float(_)) => {
+            let fine = sort_floats(&mut items, |item| match item {
+                Value::Float(x) => *x,
+                _ => 0.0,
+            });
+            if !fine {
+                return Err(Diagnostic::new(Code::E305, span, "Cannot compare NaN"));
+            }
+        }
+        _ => items.sort_by(|a, b| match (a, b) {
+            (Value::Int(a), Value::Int(b)) => a.cmp(b),
+            (Value::Str(a), Value::Str(b)) => a.cmp(b),
+            _ => Ordering::Equal,
+        }),
+    }
+    Ok(items)
+}
+
+/// Call one of the functions that aren't about how many there are, `None` if
+/// these aren't its arguments. `span` is where the last one is.
 pub fn call(name: &str, args: &[Value], span: Span) -> Option<Result<Value, Diagnostic>> {
     Some(Ok(match (name, args) {
         ("str", [value]) => Value::Str(value.to_string()),
@@ -108,6 +175,27 @@ pub fn call(name: &str, args: &[Value], span: Span) -> Option<Result<Value, Diag
         ("join", [Value::List(_, parts), Value::Str(separator)]) => {
             let parts: Vec<String> = parts.iter().map(Value::to_string).collect();
             Value::Str(parts.join(separator))
+        }
+        ("sort", [Value::List(ty, items)]) => match sort(items.to_vec(), span) {
+            Ok(items) => Value::List(*ty, Rc::new(items)),
+            Err(error) => return Some(Err(error)),
+        },
+        ("remove", [Value::List(ty, items), Value::Int(i)]) => {
+            let place = usize::try_from(*i).ok().filter(|i| *i < items.len());
+            let Some(place) = place else {
+                return Some(Err(out_of_range(i, items.len(), span)));
+            };
+            let mut items = items.to_vec();
+            items.remove(place);
+            Value::List(*ty, Rc::new(items))
+        }
+        ("remove", [Value::Map(key_ty, value_ty, pairs), key]) => {
+            let Some(place) = pairs.iter().position(|(other, _)| other == key) else {
+                return Some(Err(missing_key(&literal(key), span)));
+            };
+            let mut pairs = pairs.to_vec();
+            pairs.remove(place);
+            Value::Map(*key_ty, *value_ty, Rc::new(pairs))
         }
         _ => return None,
     }))

@@ -16,6 +16,9 @@
 //! - A signature, a call or a list stays on one line if it fits in 100 characters;
 //!   otherwise one element per line with a trailing comma. A list with a
 //!   comment inside is always split.
+//! - A condition that doesn't fit takes one line per side of its `and`s or
+//!   its `or`s, which go at the start of each line, one level in. A `forall` or an
+//!   `exists` that doesn't fit has its condition below, one level in.
 //! - At most one blank line in a row, never at the start or end of a block,
 //!   and always one around each function.
 //! - A trailing comment is kept on its line. Trailing comments on
@@ -179,6 +182,9 @@ fn has_construct(expr: &Expr) -> bool {
             pairs.iter().any(|(key, value)| has_construct(key) || has_construct(value))
         }
         ExprKind::Index { list, index } => has_construct(list) || has_construct(index),
+        ExprKind::Slice { list, start, end } => {
+            [list, start, end].into_iter().any(|part| has_construct(part))
+        }
         ExprKind::AssignItem { indexes, value, .. } => {
             indexes.iter().any(has_construct) || has_construct(value)
         }
@@ -193,6 +199,7 @@ pub fn binary_symbol(op: BinaryOp) -> &'static str {
         BinaryOp::Mul => "*",
         BinaryOp::Div => "/",
         BinaryOp::FloorDiv => "//",
+        BinaryOp::Mod => "%",
         BinaryOp::Equal => "==",
         BinaryOp::NotEqual => "!=",
         BinaryOp::Less => "<",
@@ -229,6 +236,16 @@ fn opening(keyword: &str, header: &Header) -> String {
 
 fn quantifier(all: bool) -> &'static str {
     if all { "forall" } else { "exists" }
+}
+
+/// The level of a condition before a `{`. If it takes several lines, they go
+/// further in than the block, to tell them apart.
+fn inside(condition: &Expr, level: usize) -> usize {
+    match &condition.kind {
+        ExprKind::Logical { .. } => level + 1,
+        ExprKind::Grouping(inner) | ExprKind::Unary { right: inner, .. } => inside(inner, level),
+        _ => level,
+    }
 }
 
 struct Formatter {
@@ -392,9 +409,10 @@ impl Formatter {
             ExprKind::Binary { left, op, right } => {
                 self.infix(left, binary_symbol(*op), right, level, col)
             }
-            ExprKind::Logical { left, op, right } => {
-                self.infix(left, logical_symbol(*op), right, level, col)
-            }
+            ExprKind::Logical { op, .. } => match self.fitting(expr, col) {
+                Some(flat) => flat,
+                None => self.chain(expr, *op, level, col),
+            },
             ExprKind::Print(value) => self.prefixed("print ", value, level, col),
             ExprKind::Assert(clause) => self.prefixed("assert ", clause, level, col),
             ExprKind::Declare {
@@ -407,6 +425,15 @@ impl Formatter {
                 let list = self.expr(list, level, col);
                 let index_col = advance(col, &list) + 1;
                 format!("{}[{}]", list, self.expr(index, level, index_col))
+            }
+            ExprKind::Slice { list, start, end } => {
+                let mut text = self.expr(list, level, col);
+                for (sign, part) in [("[", start), ("..", end)] {
+                    text.push_str(sign);
+                    let col = advance(col, &text);
+                    text.push_str(&self.expr(part, level, col));
+                }
+                text + "]"
             }
             ExprKind::AssignItem {
                 name,
@@ -423,10 +450,14 @@ impl Formatter {
                 format!("{}{}", place, self.expr(value, level, col))
             }
             ExprKind::Quantifier { all, header, body } => {
+                if let Some(flat) = self.fitting(expr, col) {
+                    return flat;
+                }
                 let mut text = self.header(quantifier(*all), header, level, col);
-                text.push_str(": ");
-                let col = advance(col, &text);
-                format!("{}{}", text, self.expr(body, level, col))
+                text.push(':');
+                let last = header.end.as_ref().unwrap_or(&header.over).span.end.line;
+                self.next_line(&mut text, last, body, level + 1);
+                text + &self.expr(body, level + 1, (level + 1) * INDENT.len())
             }
             ExprKind::Assign { name, value } => {
                 self.prefixed(&format!("{} = ", name), value, level, col)
@@ -456,6 +487,47 @@ impl Formatter {
             text.push_str(&format!("..{}", self.flat(end)?));
         }
         Some(text)
+    }
+
+    /// The one-line form, if it fits and there is no comment inside.
+    fn fitting(&self, expr: &Expr, col: usize) -> Option<String> {
+        if self.comment_in(expr.span) {
+            return None;
+        }
+        self.flat(expr).filter(|flat| col + width(flat) <= WIDTH)
+    }
+
+    /// `a and b and c`, each side on its own line.
+    fn chain(&mut self, expr: &Expr, op: LogicalOp, level: usize, col: usize) -> String {
+        let mut sides = Vec::new();
+        let mut rest = expr;
+        while let ExprKind::Logical { left, op: other, right } = &rest.kind
+            && *other == op
+        {
+            sides.push(right);
+            rest = left;
+        }
+        let mut text = self.expr(rest, level, col);
+        let mut last = rest.span.end.line;
+        for side in sides.into_iter().rev() {
+            self.next_line(&mut text, last, side, level + 1);
+            let start = format!("{} ", logical_symbol(op));
+            text.push_str(&start);
+            text.push_str(&self.expr(side, level + 1, (level + 1) * INDENT.len() + start.len()));
+            last = side.span.end.line;
+        }
+        text
+    }
+
+    /// Go to a new line for `next`, with the comments between it and the
+    /// source line `last`, where what is before it ends.
+    fn next_line(&mut self, text: &mut String, last: usize, next: &Expr, level: usize) {
+        if next.span.start.line > last {
+            text.push_str(&self.trailing(last));
+        }
+        text.push('\n');
+        text.push_str(&self.comments_before(next.span.start, level));
+        text.push_str(&indent(level));
     }
 
     fn infix(&mut self, left: &Expr, symbol: &str, right: &Expr, level: usize, col: usize) -> String {
@@ -495,6 +567,9 @@ impl Formatter {
                 value,
             } => format!("{}{}", declaration(name, *mutable, *annotation), self.flat(value)?),
             ExprKind::Index { list, index } => format!("{}[{}]", self.flat(list)?, self.flat(index)?),
+            ExprKind::Slice { list, start, end } => {
+                format!("{}[{}..{}]", self.flat(list)?, self.flat(start)?, self.flat(end)?)
+            }
             ExprKind::AssignItem {
                 name,
                 indexes,
@@ -597,7 +672,7 @@ impl Formatter {
                 then_branch,
                 else_branch,
             } => {
-                let condition = self.expr(condition, level, col + 3);
+                let condition = self.expr(condition, inside(condition, level), col + 3);
                 let mut text = format!("if {} {}", condition, self.block(then_branch, level));
                 if let Some(else_branch) = else_branch {
                     text.push_str(" else ");
@@ -616,7 +691,7 @@ impl Formatter {
                 invariants,
                 body,
             } => {
-                let text = format!("while {}", self.expr(condition, level, col + 6));
+                let text = format!("while {}", self.expr(condition, inside(condition, level), col + 6));
                 let clauses: Vec<(&str, &Expr)> =
                     invariants.iter().map(|clause| ("invariant", clause)).collect();
                 self.with_clauses(text, condition.span.end.line, &clauses, body, level)

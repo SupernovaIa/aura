@@ -318,6 +318,44 @@ fn maps_and_registers() {
     prints("print if 1 in [1: 2] and not 3 in [1: 2] { \"yes\" } else { \"no\" }", "yes\n");
 }
 
+/// Sorting, removing and slices, when the result goes where the list was and
+/// when someone else has it.
+#[test]
+fn sorting_and_removing_in_registers() {
+    prints("var xs = [3, 1, 2]\nlet old = xs\nxs = sort(xs)\nprint xs\nxs = remove(xs, 0)\nprint xs + old", "[1, 2, 3]\n[2, 3, 3, 1, 2]\n");
+    prints("var xs = [\"b\", \"a\"]\nprint sort(xs) + xs[1..2] + remove(xs, 0)", "[\"a\", \"b\", \"a\", \"a\"]\n");
+    prints("print sort([0.5, -0.0, 0.0, -1.0])", "[-1.0, -0.0, 0.0, 0.5]\n");
+    prints("var xs = [1, 2, 3]\nprint xs[{\n  xs = [4]\n  1\n}..{\n  xs = []\n  3\n}]", "[2, 3]\n");
+    prints("var i = 1\nprint [1, 2, 3][i..{\n  i = 0\n  2\n}]", "[2]\n");
+    prints("var xs = [[1], [2]]\nxs[0] = remove(xs[1], 0)\nprint xs[0..2]", "[[], [2]]\n");
+    prints("var m = [1: 10, 2: 20, 3: 30]\nlet old = m\nm = remove(m, 1)\nm[1] = 11\nm[3] = m[3] + 1\nprint m\nprint old", "[2: 20, 3: 31, 1: 11]\n[1: 10, 2: 20, 3: 30]\n");
+    prints("var m = [\"a\": [1], \"b\": [2]]\nm = remove(m, \"a\")\nprint m[\"b\"]\nprint \"a\" in m\nprint len(remove(m, \"b\"))", "[2]\nfalse\n0\n");
+    prints("var m = [true: 1, false: 2]\nlet ks = keys(m)\nm = remove(m, true)\nprint ks\nprint keys(m)", "[true, false]\n[false]\n");
+    prints("fn f() -> [Int] {\n  let xs = [1, 2][0..{ return [7] }]\n  xs\n}\nprint f()", "[7]\n");
+}
+
+/// A queue and a map that lose what they have, one by one, without copies.
+#[test]
+fn removing_makes_no_copies() {
+    let source = "\
+var q: [Int] = []
+var m: [Int: Int] = [:]
+for i in 0..60000 {
+  q = q + [i]
+  m[i] = i
+}
+var total = 0
+for i in 0..60000 {
+  q = remove(q, len(q) - 1)
+  if i % 100 == 0 { m = remove(m, 59999 - i) }
+  total = total + len(q) + len(m)
+}
+print total
+";
+    let items = crate::compile(source, &Interpreter::new()).ok().unwrap();
+    assert_eq!(in_every_way(&items).1, None);
+}
+
 /// Like lists, a map changes where it is, whatever happens around it.
 #[test]
 fn a_map_grows_where_it_is() {
@@ -567,7 +605,7 @@ impl Writer {
             }
             _ => match ty {
                 0 => {
-                    let op = self.random.pick(&["+", "-", "*", "//", "+", "-"]);
+                    let op = self.random.pick(&["+", "-", "*", "//", "%", "+", "-"]);
                     let list = LIST + self.random.below(10) as usize;
                     match self.random.below(8) {
                         0 => format!("(-{})", self.expr(0, d)),
@@ -607,16 +645,32 @@ impl Writer {
                     },
                     _ => {
                         let op = self.random.pick(&["<", "<=", ">", ">=", "==", "!="]);
-                        let (a, b) = match self.random.below(4) {
+                        let (a, b) = match self.random.below(5) {
                             0 => (0, 1),
                             1 => (1, 1),
+                            2 => (3, 3),
                             _ => (0, 0),
                         };
                         format!("({} {} {})", self.expr(a, d), op, self.expr(b, d))
                     }
                 },
-                MAP.. => self.map(ty, d),
-                LIST.. => match (self.random.below(4), self.known(ty, false)) {
+                MAP.. => match (self.random.below(3), self.known(ty, false)) {
+                    (0, Some(name)) => {
+                        let key = self.key(ty, d);
+                        match self.random.below(4) {
+                            0 => format!("remove({}, {})", name, key),
+                            _ => format!("(if {key} in {name} {{ remove({name}, {key}) }} else {{ {name} }})"),
+                        }
+                    }
+                    _ => self.map(ty, d),
+                },
+                LIST.. => match (self.random.below(7), self.known(ty, false)) {
+                    (4, Some(name)) => format!("remove({}, {})", name, self.index(d)),
+                    (5, Some(name)) => {
+                        let end = self.random.pick(&["1", "1", "2", "len(NAME)", "len(NAME)", "-1"]);
+                        format!("{}[{}..{}]", name, self.index(d), end.replace("NAME", &name))
+                    }
+                    (6, Some(name)) if [0, 1, 3].contains(&(ty - LIST)) => format!("sort({})", name),
                     (3, _) => match self.known_map(false, |(key, _)| key + LIST == ty) {
                         Some((name, _)) => format!("keys({})", name),
                         None => self.list(ty, d),
@@ -882,13 +936,20 @@ fn division_rounds_down() {
         "\
 fn all(a: Int, b: Int) {
   print [a // b, -a // b, a // -b, -a // -b, a // 3, -a // 3, a // 4, -a // 4]
+  print [a % b, -a % b, a % -b, -a % -b, a % 3, -a % 3, a % 4, -a % 4]
 }
 all(7, 2)
 all(6, 2)
 all(1, 9223372036854775807)
 all(9223372036854775807, 1)",
-        "[3, -4, -4, 3, 2, -3, 1, -2]\n[3, -3, -3, 3, 2, -2, 1, -2]\n[0, -1, -1, 0, 0, -1, 0, -1]\n\
+        "[3, -4, -4, 3, 2, -3, 1, -2]\n[1, 1, -1, -1, 1, 2, 3, 1]\n\
+         [3, -3, -3, 3, 2, -2, 1, -2]\n[0, 0, 0, 0, 0, 0, 2, 2]\n\
+         [0, -1, -1, 0, 0, -1, 0, -1]\n[1, 9223372036854775806, -9223372036854775806, -1, 1, 2, 1, 3]\n\
          [9223372036854775807, -9223372036854775807, -9223372036854775807, 9223372036854775807, \
-         3074457345618258602, -3074457345618258603, 2305843009213693951, -2305843009213693952]\n",
+         3074457345618258602, -3074457345618258603, 2305843009213693951, -2305843009213693952]\n\
+         [0, 0, 0, 0, 1, 2, 3, 1]\n",
     );
+    // The only quotient that doesn't fit, whose remainder does.
+    prints("fn f(a: Int, b: Int) -> Int { a % b }\nprint f(-9223372036854775807 - 1, -1)", "0\n");
+    prints("var a = 7\na = a % 4\na = 10 % a\nprint a", "1\n");
 }

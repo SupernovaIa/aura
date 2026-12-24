@@ -24,7 +24,7 @@ A character that isn't part of Aura's syntax.
 let price = 10 $
 ```
 
-Remove it. Aura has no `$`, `%`, `&` or `;`.
+Remove it. Aura has no `$`, `&` or `;`.
 
 ## E102 — `!` used for negation
 
@@ -57,7 +57,8 @@ without its `{`.
 let x = )
 ```
 
-Check for a missing value or an extra closing bracket.
+Check for a missing value or an extra closing bracket. A slice needs both ends:
+`xs[1..len(xs)]`, not `xs[1..]`.
 
 ## E105 — Expected token
 
@@ -155,18 +156,19 @@ Call it: `one()`.
 ## E203 — Operator can't take these types
 
 Arithmetic takes numbers (`Int` and `Float` mix, giving a `Float`), and `+`
-also joins two strings. Nothing converts automatically.
+also joins two strings or two lists. `%` takes two `Int`s. Nothing converts
+automatically.
 
 ```aura
 let label = "total: " + 3
 ```
 
-Make both sides the same kind. There is no number-to-string conversion yet.
+Make both sides the same kind: `"total: " + str(3)`.
 
 ## E204 — Values can't be compared
 
 `==` and `!=` take two values of the same type, or two numbers. `<`, `<=`,
-`>` and `>=` take numbers only (D17).
+`>` and `>=` take two numbers or two strings (D17, D30).
 
 ```aura
 print 1 == "1"
@@ -289,7 +291,9 @@ fn half(x: Float) -> Float { x / 2.0 }
 print half(3)
 ```
 
-Pass a value of the parameter's type: `half(3.0)`.
+Pass a value of the parameter's type: `half(3.0)`. The functions that Aura brings
+give it too: `sort` takes a list of `Int`, `Float` or `String`, and `remove` a list or
+a map.
 
 ## E216 — Wrong return type
 
@@ -317,8 +321,8 @@ an argument or an assignment. An empty map is `[:]`, never `[]`.
 
 ## E218 — Not a list or a map
 
-Only a list has items for a `for` to go through, and only lists and maps have
-something at an index and a length. A string is neither. `in` and `keys` work
+Only a list has items for a `for` to go through and slices, and only lists and maps
+have something at an index and a length. A string is neither. `in` and `keys` work
 only on maps.
 
 ```aura
@@ -332,7 +336,8 @@ or, in a contract, write `exists y in xs: y == x`.
 
 ## E219 — An index must be an Int
 
-This includes the start and the end of a range.
+This includes the start and the end of a range or a slice, and the position that
+`remove` takes: `remove(xs, 0)` removes the first item, not the item `0`.
 
 ```aura
 let xs = [1, 2, 3]
@@ -411,7 +416,7 @@ let parts = 0
 print 10 // parts
 ```
 
-Check the divisor first: `if parts != 0 { … }`.
+Check the divisor first: `if parts != 0 { … }`. It applies to `/`, `//` and `%`.
 
 ## E303 — Loop invariant violated
 
@@ -442,7 +447,8 @@ Make sure the recursion reaches a case that returns without calling again.
 
 ## E305 — Comparing NaN
 
-A `Float` that is not a number (NaN) can't be ordered.
+A `Float` that is not a number (NaN) can't be ordered: neither compared with
+`<` nor sorted.
 
 ```aura
 let huge = 1e308 * 10.0
@@ -455,7 +461,8 @@ Avoid operations that give NaN, such as subtracting infinity from itself.
 ## E306 — Index out of range
 
 Positions go from 0 to `len(xs) - 1`. A negative index doesn't count from the
-end.
+end. A slice `xs[a..b]` needs `0 <= a`, `a <= b` and `b <= len(xs)`: it never gives
+fewer items than it says. `remove(xs, i)` needs a position of the list.
 
 ```aura
 let xs = [1, 2, 3]
@@ -467,8 +474,8 @@ item is `xs[len(xs) - 1]`.
 
 ## E307 — Missing key
 
-Reading a key that the map doesn't have stops the program. There is no default
-value.
+Reading or removing a key that the map doesn't have stops the program. There is no
+default value.
 
 ```aura
 let ages = ["ada": 36]

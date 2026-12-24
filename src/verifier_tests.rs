@@ -808,8 +808,9 @@ impl Random {
             };
         }
         let left = self.int(names, depth - 1);
-        match self.below(8) {
+        match self.below(9) {
             0 => format!("({} // {})", left, self.int(names, 0)),
+            8 => format!("({} % {})", left, self.int(names, 0)),
             1 => format!("({} * {})", left, self.pick(&["2", "3", "-1", "a"])),
             2..=4 => format!("({} - {})", left, self.int(names, depth - 1)),
             _ => format!("({} + {})", left, self.int(names, depth - 1)),
@@ -851,7 +852,12 @@ impl Random {
         let list = self.pick(self.lists);
         let which = self.pick(&["forall", "forall", "exists"]);
         let mut inner = names.to_vec();
-        match self.below(6) {
+        match self.below(7) {
+            6 => match self.below(3) {
+                0 => format!("forall k in 1..len({list}): {list}[k - 1] {} {list}[k]", self.pick(&["<=", "!="])),
+                1 => format!("{} == {}", list, self.list(names)),
+                _ => format!("len({}) {} len(xs)", self.list(names), self.pick(&["<=", ">=", "=="])),
+            },
             0 if self.lists.len() > 1 && self.below(4) > 0 => {
                 self.pick(&["zs == xs", "zs != xs", "len(zs) == len(xs)", "len(zs) == 0 or len(xs) == 0 or zs[0] == xs[0]"]).to_string()
             }
@@ -922,6 +928,12 @@ impl Random {
     fn map_item(&mut self, names: &[&str], depth: u32, calls: bool) -> String {
         let map = self.pick(self.maps);
         let name = self.pick(names);
+        if self.below(4) == 0 {
+            return match self.below(4) {
+                0 => format!("n = remove({map}, {name})"),
+                _ => format!("if {name} in {map} {{ n = remove({map}, {name}) }}"),
+            };
+        }
         match self.below(if depth == 0 { 6 } else { 10 }) {
             0 => format!("n = {}", self.map(names)),
             1..=3 => format!("n[{}] = {}", self.int(names, 0), self.int(names, 1)),
@@ -942,7 +954,15 @@ impl Random {
 
     fn list(&mut self, names: &[&str]) -> String {
         let list = self.pick(self.lists);
-        match self.below(4) {
+        match self.below(8) {
+            4 | 5 => format!("sort({})", list),
+            6 => format!("remove({}, {})", list, self.pick(&["0", "0", "1", "len(xs) - 1", "a"])),
+            7 => format!(
+                "{}[{}..{}]",
+                list,
+                self.pick(&["0", "0", "1", "a"]),
+                self.pick(&["1", "2", "len(xs)", &format!("len({})", list), "b"])
+            ),
             0 => list.to_string(),
             1 => format!("{} + [{}]", list, self.int(names, 1)),
             2 => format!("[{}] + {}", self.int(names, 1), list),
@@ -1218,6 +1238,69 @@ fn compare_random_programs(stops: bool) {
     assert!((proven > 0 || stops) && refuted > 0);
 }
 
+/// Clauses about the order of three strings, and how many characters they have.
+/// What is proven must be so for every string of a few, and every counterexample
+/// must be real.
+#[test]
+fn random_clauses_about_strings() {
+    const SOME: [&str; 8] = ["", "a", "b", "ab", "B", "é", "a b", "1"];
+    let mut random = Random::new(setting("AURA_SEED", 1));
+    let (mut proven, mut refuted) = (0, 0);
+    let side = |random: &mut Random| match random.below(3) {
+        0 => format!("{:?}", SOME[random.below(6) as usize]),
+        _ => random.pick(&["s", "t", "u"]).to_string(),
+    };
+    let one = |random: &mut Random| match random.below(8) {
+        0 => {
+            let text = side(random);
+            random
+                .pick(&["len(split(X, \"\")) > 0", "forall c in split(X, \"\"): c != \"\"", "len(split(X, \"\")) == 0", "len(split(X, \"b\")) > 0"])
+                .replace('X', &text)
+        }
+        1 => format!("exists x in sort([s, t, u]): x {} {}", random.pick(&["<", "==", ">"]), side(random)),
+        2 => format!("sort([s, t, u])[{}] {} {}", random.below(3), random.pick(&["<=", ">=", "!="]), side(random)),
+        _ => format!("{} {} {}", side(random), random.pick(&["<", "<=", ">", ">=", "==", "!="]), side(random)),
+    };
+    for _ in 0..setting("AURA_FUZZ", 150) {
+        let (a, b, c, d) = (one(&mut random), one(&mut random), one(&mut random), one(&mut random));
+        let source = format!(
+            "fn f(s: String, t: String, u: String)\n  requires {}\n  requires {} or {}\n{{\n  assert {}\n}}",
+            a, b, c, d
+        );
+        let found = verify(&source);
+        let mut interpreter = Interpreter::capturing();
+        assert!(crate::run(&source, &mut interpreter).is_ok());
+        let mut fails = |s: &str, t: &str, u: &str| {
+            let result = crate::run(&format!("f({}, {}, {})", s, t, u), &mut interpreter);
+            result.is_err_and(|errors| errors[0].code == Code::E407)
+        };
+        let Some(error) = found.first() else {
+            for (i, s) in SOME.iter().enumerate() {
+                for (t, u) in SOME.iter().flat_map(|t| SOME.iter().map(move |u| (t, u))) {
+                    let [s, t, u] = [s, t, u].map(|text| format!("{:?}", text));
+                    assert!(!fails(&s, &t, &u), "proven, but {} {} {} ({}) breaks it:\n{}", s, t, u, i, source);
+                }
+            }
+            proven += 1;
+            continue;
+        };
+        // Splitting is only known by some of what it does.
+        if error.code == Code::E408 || source.contains("split(") {
+            continue;
+        }
+        let value = |name: &str| {
+            let (_, rest) = error.message.rsplit_once(&format!("{} = ", name)).expect("it shows every parameter");
+            let end = rest[1..].find('"').expect("it is a string") + 2;
+            rest[..end].to_string()
+        };
+        let (s, t, u) = (value("s"), value("t"), value("u"));
+        assert!(fails(&s, &t, &u), "{}, but it works:\n{}", error.message, source);
+        refuted += 1;
+    }
+    println!("{} proven, {} refuted", proven, refuted);
+    assert!(proven > 0 && refuted > 0);
+}
+
 #[test]
 fn what_is_known_about_floats_is_true() {
     // A wrong fact about them would prove things that aren't so.
@@ -1232,4 +1315,196 @@ fn what_is_known_about_floats_is_true() {
         let found = code(&source);
         assert!(found.contains(&Code::E302), "{:?}: {}", found, source);
     }
+}
+
+// --- Remainders, order, sorting, removing and slices (D30) ---
+
+#[test]
+fn remainders_in_proofs() {
+    proves_unless(
+        "\
+fn wrap(i: Int, n: Int) -> Int
+  requires n > 0
+  ensures 0 <= result and result < n
+  ensures i == i // n * n + result
+{
+  i % n
+}
+",
+        &[
+            ("n > 0", "n != 0", Code::E404, 3),
+            ("result < n", "result < n - 1", Code::E404, 3),
+            ("i % n", "(i + 1) % n", Code::E404, 4),
+        ],
+    );
+    // The sign is the one of the divisor.
+    proves("assert -7 % 3 == 2 and 7 % -3 == -2 and -7 % -3 == -1 and 6 % -3 == 0");
+    proves("fn f(a: Int, b: Int)\n  requires b < 0\n{\n  assert b < a % b and a % b <= 0\n}");
+    proves("fn f(a: Int)\n{\n  assert a % 2 == 0 or a % 2 == 1\n}");
+    rejects("fn f(a: Int)\n{\n  assert a % 2 == 0\n}", Code::E407, 3);
+    // Getting past it means the divisor isn't zero; in a clause, it must be proven.
+    proves("fn f(a: Int, b: Int)\n{\n  let r = a % b\n  assert b != 0\n}");
+    rejects("fn f(a: Int, b: Int)\n{\n  assert a % b == a % b\n}", Code::E407, 3);
+}
+
+#[test]
+fn the_order_of_strings() {
+    proves("assert \"B\" < \"a\" and \"a\" < \"ab\" and \"\" < \"a\" and \"z\" < \"é\" and not (\"a\" < \"a\") and \"a\" <= \"a\"");
+    rejects("assert \"a\" < \"B\"", Code::E407, 1);
+    proves("fn f(a: String, b: String, c: String)\n  requires a < b and b < c\n{\n  assert a < c and a != c and not (c <= a) and c > b\n}");
+    proves("fn f(a: String, b: String)\n{\n  assert a < b or b < a or a == b\n  assert \"\" <= a\n}");
+    rejects("fn f(a: String, b: String)\n{\n  assert a < b or b < a\n}", Code::E407, 3);
+    // The strings of a counterexample are in the order it says.
+    let message = rejects("fn f(a: String)\n  requires a > \"m\" and a != \"n\"\n{\n  assert a > \"n\"\n}", Code::E407, 4);
+    let shown = message.split("a = \"").nth(1).and_then(|rest| rest.split('"').next()).expect("a value");
+    assert!("m" < shown && shown < "n", "{}", message);
+}
+
+#[test]
+fn slices_in_proofs() {
+    proves_unless(
+        "\
+fn middle(xs: [Int]) -> [Int]
+  requires len(xs) >= 2
+  ensures len(result) == len(xs) - 2
+  ensures forall i in 0..len(result): result[i] == xs[i + 1]
+{
+  xs[1..len(xs) - 1]
+}
+",
+        &[
+            ("xs[1..len(xs) - 1]", "xs[1..len(xs)]", Code::E404, 3),
+            ("xs[1..len(xs) - 1]", "xs[0..len(xs) - 2]", Code::E404, 4),
+        ],
+    );
+    proves("fn f(xs: [Int], i: Int)\n{\n  let a = xs[0..i]\n  assert 0 <= i and i <= len(xs)\n  assert a + xs[i..len(xs)] == xs\n}");
+    proves("assert [1, 2, 3][1..3] == [2, 3] and [1, 2][1..1] == []");
+    // In a clause, the ends must be proven too: each of the three ways to be wrong.
+    rejects("fn f(xs: [Int])\n{\n  assert len(xs[0..1]) == 1\n}", Code::E407, 3);
+    rejects("fn f(xs: [Int], i: Int)\n  requires i <= len(xs)\n{\n  assert len(xs[i..len(xs)]) == len(xs) - i\n}", Code::E407, 4);
+    rejects("fn f(xs: [Int], i: Int)\n  requires 0 <= i\n{\n  assert len(xs[i..len(xs)]) == len(xs) - i\n}", Code::E407, 4);
+    proves("fn f(xs: [Int])\n{\n  assert forall i in 0..len(xs): len(xs[0..i]) == i\n}");
+}
+
+#[test]
+fn removing_in_proofs() {
+    proves_unless(
+        "\
+fn without(m: [String: Int], k: String) -> [String: Int]
+  requires k in m
+  ensures not (k in result)
+  ensures len(result) == len(m) - 1
+  ensures forall other in keys(m): other == k or other in result and result[other] == m[other]
+  ensures forall other in keys(result): other in m
+{
+  remove(m, k)
+}
+",
+        &[
+            ("  remove(m, k)", "  m", Code::E404, 3),
+            ("result[other] == m[other]", "result[other] == m[k]", Code::E404, 5),
+        ],
+    );
+    proves_unless(
+        "\
+fn drop(xs: [Int], at: Int) -> [Int]
+  requires 0 <= at and at < len(xs)
+  ensures len(result) == len(xs) - 1
+  ensures forall i in 0..at: result[i] == xs[i]
+  ensures forall i in at..len(result): result[i] == xs[i + 1]
+{
+  remove(xs, at)
+}
+",
+        &[
+            ("  remove(xs, at)", "  remove(xs, 0)", Code::E404, 4),
+            ("xs[i + 1]", "xs[i]", Code::E404, 5),
+        ],
+    );
+    // The other keys keep their order, and getting past it means that the key was there.
+    proves("fn f(m: [Int: Int])\n  requires keys(m) == [1, 2, 3]\n{\n  assert keys(remove(m, 2)) == [1, 3]\n}");
+    proves("fn f(m: [Int: Int], k: Int)\n{\n  let n = remove(m, k)\n  assert k in m\n}");
+    proves("fn f(xs: [Int], i: Int)\n{\n  let ys = remove(xs, i)\n  assert 0 <= i and i < len(xs)\n}");
+    rejects("fn f(m: [Int: Int], k: Int)\n{\n  assert len(remove(m, k)) == len(m) - 1\n}", Code::E407, 3);
+    rejects("fn f(xs: [Int], i: Int)\n{\n  assert len(remove(xs, i)) == len(xs) - 1\n}", Code::E407, 3);
+    // Also when what is removed depends on the item of a `forall`.
+    proves("fn f(m: [Int: Int])\n{\n  assert forall k in keys(m): not (k in remove(m, k))\n}");
+    // Emptying a map, one key at a time.
+    proves("fn f(m: [String: Int]) -> [String: Int]\n  ensures len(result) == 0\n{\n  var left = m\n  while len(left) > 0 { left = remove(left, keys(left)[0]) }\n  left\n}");
+}
+
+#[test]
+fn sorting_in_proofs() {
+    proves_unless(
+        "\
+fn ordered(xs: [Int]) -> [Int]
+  ensures len(result) == len(xs)
+  ensures forall i in 1..len(result): result[i - 1] <= result[i]
+  ensures forall x in xs: exists y in result: x == y
+  ensures forall y in result: exists x in xs: x == y
+{
+  sort(xs)
+}
+",
+        &[
+            ("result[i - 1] <= result[i]", "result[i - 1] < result[i]", Code::E404, 3),
+            ("  sort(xs)", "  xs", Code::E404, 3),
+        ],
+    );
+    // The first one is the smallest, also far from its neighbours.
+    proves("fn least(xs: [Int]) -> Int\n  requires len(xs) > 0\n  ensures forall x in xs: result <= x\n  ensures exists x in xs: x == result\n{\n  sort(xs)[0]\n}");
+    proves("fn last(xs: [String]) -> String\n  requires len(xs) > 0\n  ensures forall x in xs: x <= result\n{\n  sort(xs)[len(xs) - 1]\n}");
+    // The same list always gives the same.
+    proves("fn f(xs: [Int])\n{\n  let ys = sort(xs)\n  assert ys == sort(xs)\n}");
+    rejects("fn f(xs: [Int])\n{\n  assert sort(xs) == xs\n}", Code::E407, 3);
+    // Getting past it means that there is no NaN; a clause has to prove it.
+    proves("fn f(xs: [Float])\n{\n  let ys = sort(xs)\n  assert forall x in xs: x == x\n}");
+    rejects("fn f(xs: [Float])\n{\n  assert len(sort(xs)) == len(xs)\n}", Code::E407, 3);
+    proves("fn f(xs: [Float])\n  requires forall x in xs: x == x\n{\n  assert len(sort(xs)) == len(xs)\n}");
+    // What is known of it doesn't contradict a list with a NaN.
+    rejects("fn f(xs: [Float])\n{\n  assert len(xs) == 0 or len(sort(xs)) >= 0 or 1 == 2\n}", Code::E407, 3);
+}
+
+#[test]
+fn the_new_ways_to_stop() {
+    never_stops_unless(
+        "\
+fn f(xs: [Int], m: [Int: Int], a: Int)
+  requires a in m and 0 < a and a < len(xs)
+{
+  let r = len(xs) % a
+  let s = xs[a..len(xs)]
+  let rest = remove(xs, a)
+  let n = remove(m, a)
+  let o = sort(xs)
+}
+",
+        &[
+            ("len(xs) % a", "len(xs) % (a - 1)", Code::E302, 4),
+            ("xs[a..len(xs)]", "xs[a..len(xs) + 1]", Code::E306, 5),
+            ("xs[a..len(xs)]", "xs[a..0]", Code::E306, 5),
+            ("xs[a..len(xs)]", "xs[0 - a..a]", Code::E306, 5),
+            ("remove(xs, a)", "remove(xs, a + 1)", Code::E306, 6),
+            ("remove(m, a)", "remove(m, a + 1)", Code::E307, 7),
+        ],
+    );
+    let floats = "fn f(xs: [Float])\n  requires forall x in xs: x == x\n{\n  let o = sort(xs)\n}";
+    accepted(floats, stops(floats));
+    let floats = floats.replace("x == x", "true");
+    rejected(&floats, stops(&floats), Code::E305, 4);
+    // No list is long enough for this to overflow.
+    accepted("", stops("fn f(xs: [Int])\n{\n  let n = len(xs) * 2 + 1\n}"));
+    // When it can't decide, it says that it may be real.
+    let source = "fn f(a: Int, b: Int, c: Int)\n  requires a > 1 and b > 1 and c > 1 and a < 1000 and b < 1000 and c < 1000\n{\n  let r = 1 // (a * a * a + b * b * b - c * c * c)\n}";
+    let found = stops(source);
+    assert_eq!(found[0].code, Code::E408);
+    assert!(found[0].help.as_ref().unwrap().contains("it may really happen"));
+}
+
+#[test]
+fn the_characters_of_a_string() {
+    proves("fn f(s: String)\n{\n  let cs = split(s, \"\")\n  assert s == \"\" or len(cs) > 0\n}");
+    // No part is empty.
+    proves("fn f(s: String)\n{\n  assert forall c in split(s, \"\"): c != \"\"\n}");
+    rejects("fn f(s: String)\n{\n  assert forall c in split(s, \"\"): c != \"a\"\n}", Code::E407, 3);
 }

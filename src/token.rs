@@ -42,6 +42,7 @@ pub enum Token {
     Star,
     Slash,      // /  (true division)
     SlashSlash, // // (floor division)
+    Percent,    // %  (remainder)
     Assign,     // =
     EqEq,       // ==
     BangEq,     // !=
@@ -122,6 +123,7 @@ impl Token {
             Token::Star => "*",
             Token::Slash => "/",
             Token::SlashSlash => "//",
+            Token::Percent => "%",
             Token::Assign => "=",
             Token::EqEq => "==",
             Token::BangEq => "!=",

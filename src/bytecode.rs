@@ -31,10 +31,13 @@ pub enum Instr {
     Sub(Reg, Reg, Reg),
     Mul(Reg, Reg, Reg),
     FloorDiv(Reg, Reg, Reg),
+    /// It never overflows: `Mod(d, a, b)` with `b` -1 gives 0.
+    Mod(Reg, Reg, Reg),
     Negate(Reg, Reg),
     AddConst(Reg, Reg, i32),
     MulConst(Reg, Reg, i32),
     FloorDivConst(Reg, Reg, i32), // k > 0, so it can't fail
+    ModConst(Reg, Reg, i32),      // the same
 
     // Float arithmetic: only dividing by zero stops the program.
     AddFloat(Reg, Reg, Reg),
@@ -66,6 +69,12 @@ pub enum Instr {
     PushObject(Reg, Reg),
     /// `d = a + b`. When `d` is `a`, it grows where it is.
     Concat(Reg, Reg, Reg),
+    /// `d = a[b..c]`, with `c` in the register after `b`.
+    Slice(Reg, Reg, Reg),
+    /// `a` in order. The last one says whether it has Floats.
+    Sort(Reg, Reg, bool),
+    /// `a` without its item at `b`.
+    RemoveItem(Reg, Reg, Reg),
     /// Of lists or maps. The last one says whether the numbers in it are
     /// Floats (keys never are).
     EqualList(Reg, Reg, Reg, bool),
@@ -92,6 +101,9 @@ pub enum Instr {
     PutNumber(Reg, Reg, Reg),
     PutObject(Reg, Reg, Reg),
     Keys(Reg, Reg),
+    /// Map `a` without key `b`, as in `FindNumber` and `FindText`.
+    RemoveNumber(Reg, Reg, Reg, bool),
+    RemoveText(Reg, Reg, Reg),
 
     // Text. Converting stops the program if there is no such number.
     TextOfInt(Reg, Reg),
@@ -121,6 +133,8 @@ pub enum Instr {
     LessFloat(Reg, Reg, Reg),
     LessEqualFloat(Reg, Reg, Reg),
     EqualText(Reg, Reg, Reg),
+    LessText(Reg, Reg, Reg),
+    LessEqualText(Reg, Reg, Reg),
     Not(Reg, Reg),
 
     // Jumps.
@@ -184,12 +198,12 @@ impl Instr {
             Move(d, a) => (Some((d, Any)), [Some((a, Any)), None]),
             ToFloat(d, a) => (Some((d, F)), [Some((a, I)), None]),
 
-            Add(d, a, b) | Sub(d, a, b) | Mul(d, a, b) | FloorDiv(d, a, b) | Equal(d, a, b)
-            | NotEqual(d, a, b) | Less(d, a, b) | LessEqual(d, a, b) => {
+            Add(d, a, b) | Sub(d, a, b) | Mul(d, a, b) | FloorDiv(d, a, b) | Mod(d, a, b)
+            | Equal(d, a, b) | NotEqual(d, a, b) | Less(d, a, b) | LessEqual(d, a, b) => {
                 (Some((d, I)), [Some((a, I)), Some((b, I))])
             }
             Negate(d, a) | AddConst(d, a, _) | MulConst(d, a, _) | FloorDivConst(d, a, _)
-            | Not(d, a) => (Some((d, I)), [Some((a, I)), None]),
+            | ModConst(d, a, _) | Not(d, a) => (Some((d, I)), [Some((a, I)), None]),
             AddFloat(d, a, b) | SubFloat(d, a, b) | MulFloat(d, a, b) | DivFloat(d, a, b)
             | FloorDivFloat(d, a, b) => (Some((d, F)), [Some((a, F)), Some((b, F))]),
             NegateFloat(d, a) => (Some((d, F)), [Some((a, F)), None]),
@@ -198,7 +212,8 @@ impl Instr {
             }
 
             Len(d, _) | EqualList(d, ..) | FindText(d, ..) | AddText(d, ..) | HasText(d, ..)
-            | IntOfText(d, _) | IsInt(d, _) | IsFloat(d, _) | EqualText(d, ..) => {
+            | IntOfText(d, _) | IsInt(d, _) | IsFloat(d, _) | EqualText(d, ..) | LessText(d, ..)
+            | LessEqualText(d, ..) => {
                 (Some((d, I)), [None, None])
             }
             FloatOfText(d, _) => (Some((d, F)), [None, None]),
@@ -209,8 +224,9 @@ impl Instr {
             }
             SetNumber(_, a, b) | PutNumber(_, a, b) => (None, [Some((a, I)), Some((b, Any))]),
             GetObject(_, _, a) | TakeObject(_, _, a) | ValueObject(_, _, a) | TakeValue(_, _, a)
-            | SetObject(_, a, _) | PutObject(_, a, _) | TextOfInt(_, a) | TextOfBool(_, a)
+            | RemoveItem(_, _, a) | RemoveNumber(_, _, a, _) | SetObject(_, a, _) | PutObject(_, a, _) | TextOfInt(_, a) | TextOfBool(_, a)
             | PrintInt(a) | PrintBool(a) => (None, [Some((a, I)), None]),
+            Slice(_, _, a) => (None, [Some((a, I)), Some((a + 1, I))]),
             TextOfFloat(_, a) | PrintFloat(a) => (None, [Some((a, F)), None]),
             PushNumber(_, a) | Return(a) => (None, [Some((a, Any)), None]),
 
@@ -221,7 +237,8 @@ impl Instr {
             | JumpIfLessEqual(a, b, _) => (None, [Some((a, I)), Some((b, I))]),
 
             Text(..) | MoveObject(..) | Join(..) | NewNumbers { .. } | NewObjects { .. }
-            | PushObject(..) | Concat(..) | NewMap { .. } | Keys(..) | TextOfList(..)
+            | PushObject(..) | Concat(..) | NewMap { .. } | Keys(..) | Sort(..)
+            | RemoveText(..) | TextOfList(..)
             | Split(..) | JoinAll(..) | Input(..) | Drop(..) | Jump(..) | Call { .. }
             | ReturnObject(..) | ReturnNil | PrintText(..) | PrintList(..) | PrintNil => {
                 (None, [None, None])

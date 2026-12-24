@@ -1244,7 +1244,7 @@ out; here that would be the only access that hides a mistake. Only for lists: a 
 positions (`split(s, "")` gives its characters). It can't be assigned.
 
 **A long condition breaks at `and` and `or`.** A line can end in an operator, or start with
-`and` or `or`; inside brackets it can break before any operator. `aura fmt` writes
+`and` or `or`; inside parentheses it can start with any operator. `aura fmt` writes
 
 ```
   ensures len(result) == len(xs)
@@ -1254,16 +1254,19 @@ positions (`split(s, "")` gives its characters). It can't be assigned.
 
 Until now it could only break inside the arguments of a call, and the only call was often `len`.
 
-**In the solver.** `%`, slices and removing are written out exactly. `sort` is a
+**In the solver.** `%`, slices and removing from a list are written out exactly. Removing
+a key moves all the ones after it, and written out that way Z3 gave up; so it is a
+function with facts about each position, which say the same. `sort` is a
 function of which only the facts above are known, with the position each item comes from
 and goes to, so that "it has the same items" needs no search. The order of strings is a
 number for each one: that is enough for all that clauses ask, and avoids Z3's theory of
 strings (D24). The numbers also say which made-up strings to show in a counterexample.
 
-**Two mistakes, fixed.** The verifier didn't know that every part of `split(s, "")` is a
+**Three mistakes, fixed.** The verifier didn't know that every part of `split(s, "")` is a
 character and that there is at least one unless `s` is empty: it gave counterexamples that can't
-happen. And when `--stops` can't decide whether a number overflows, the advice now says first
-that it may be real.
+happen. `--stops` said that `len(xs) + 1` can overflow, with a list that fits in no memory: now it
+knows that a list takes 8 bytes for each item, and never more than 2^63. And when it
+can't decide whether a number overflows, the advice now says first that it may be real.
 
 ## Values (current)
 

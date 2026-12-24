@@ -120,6 +120,17 @@ print 10 // 4   # 2     -> // is floor division (Int here)
 print 7.0 // 2  # 3.0   -> // on Floats floors to a Float
 ```
 
+`%` is what is left of `//`, between two `Int`s. It has the sign of the divisor, so with a
+positive one it is never negative:
+
+```aura
+print 17 % 5  # 2
+print -1 % 7  # 6
+```
+
+An expression can go on in the next line after an operator, before an `and` or an `or`,
+and anywhere inside parentheses. `aura fmt` breaks the ones that don't fit in a line.
+
 Dividing by zero is a runtime error, and `Int` overflow is a runtime error too
 (rather than wrapping silently).
 
@@ -177,7 +188,14 @@ print "a" != "b"  # true
 
 `==` and `!=` compare two values of the same type, or two numbers
 (`1 == 1.0` is true). Comparing different types, like `1 == "a"`, is an error,
-since the answer would always be `false`. `< <= > >=` take numbers only.
+since the answer would always be `false`. `< <= > >=` take two numbers or two
+strings. Strings are ordered character by character, by their Unicode number:
+capitals go before small letters, and `"é"` after `"z"`.
+
+```aura
+print "apple" < "pear"   # true
+print "Zebra" < "apple"  # true
+```
 
 The logical operators are words: `and`, `or` and `not`. They take `Bool`
 values only (there is no truthiness: `not 0` is an error), and `and` / `or`
@@ -307,8 +325,31 @@ a[0] = 9
 print b  # [1, 2, 3]
 ```
 
+`xs[a..b]` is the list of the items from position `a` up to `b`, which is left out.
+Both ends are always written. `remove(xs, i)` is the list without the item at
+position `i`:
+
+```aura
+let xs = [10, 20, 30, 40]
+print xs[1..3]        # [20, 30]
+print xs[1..len(xs)]  # [20, 30, 40]
+print remove(xs, 0)   # [20, 30, 40]
+```
+
+`sort` gives the items from smallest to largest. It takes a list of `Int`s, of
+`Float`s or of `String`s:
+
+```aura
+print sort([3, 1, 2])               # [1, 2, 3]
+print sort(["pear", "fig", "fig"])  # ["fig", "fig", "pear"]
+```
+
+None of them changes the list: they give another one. To change a variable, assign
+it: `xs = sort(xs)`.
+
 A list can hold lists, as in `[[1, 2], [3, 4]]`, and `grid[1][0] = 5` changes
-an item inside. An index below 0 or past the end is a runtime error.
+an item inside. An index below 0 or past the end is a runtime error, and so is a
+slice that goes out of the list.
 
 ## Maps
 
@@ -331,6 +372,14 @@ Reading a key that isn't there stops the program. Ask first with `in`:
 let ages = ["ada": 36]
 let name = "bob"
 let age = if name in ages { ages[name] } else { 0 }
+```
+
+`remove(m, k)` is the map without the key `k`. That key also has to be there:
+
+```aura
+var stock = ["pears": 0, "figs": 4]
+if "pears" in stock { stock = remove(stock, "pears") }
+print stock  # ["figs": 4]
 ```
 
 To go through a map, go through its keys. They keep the order they were added
@@ -534,6 +583,23 @@ fn max(xs: [Int]) -> Int
 print max([3, 9, 2])  # 9
 ```
 
+A long clause can break before `and` and `or`, and after the `:` of a `forall`. `aura fmt`
+does it when it doesn't fit in a line:
+
+```aura
+fn insert(xs: [Int], at: Int, x: Int) -> [Int]
+  requires 0 <= at and at <= len(xs)
+  ensures len(result) == len(xs) + 1 and result[at] == x
+  ensures forall i in 0..len(xs):
+    i < at and result[i] == xs[i] or i >= at and result[i + 1] == xs[i]
+{
+  xs[0..at] + [x] + xs[at..len(xs)]
+}
+```
+
+About `sort(xs)`, a clause can rely on this: it is in order, and it has the items of `xs`, each
+one as many times.
+
 In the invariant of a `for`, the position `i` means "the items before `i` are
 done". When the loop ends, `i` is `len(xs)`, so what was true of the items
 before `i` is true of all of them. The item itself, `x`, isn't available there.
@@ -565,7 +631,8 @@ fn double(s: String) -> Int
 ```
 
 The solver knows little about them: that `int(str(n))` is `n`, that joining undoes
-splitting, that `split` gives at least one part, and the result when the arguments
+splitting, that `split` gives at least one part (with an empty separator, one for each
+character), and the result when the arguments
 are written in the program. If it shows values that can't happen, add an
 `if` that asks or a `requires`.
 
@@ -620,5 +687,5 @@ out of memory, or a program that never ends.
 
 ## What's not here yet
 
-Taking part of a list or a string, removing items or keys, ordering strings and
-reading files are not implemented yet. See the [roadmap](roadmap.md).
+Types of your own with named fields, reading files and passing functions as values
+are not implemented yet. See the [roadmap](roadmap.md).

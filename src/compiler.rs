@@ -504,6 +504,22 @@ impl<'a> Compiler<'a> {
                 self.drop_lists(&[list], before, value, span);
                 Some(value)
             }
+            ExprKind::Slice { list, start, end } => {
+                let before = self.taken;
+                let list = self.hold(list, &[start, end])?;
+                let a = self.reg(list, span);
+                let ends = self.taken.numbers;
+                for end in [start, end] {
+                    let before = self.taken;
+                    let value = self.expr(end, None)?;
+                    self.keep(value, before, true, end.span);
+                }
+                self.taken = before;
+                let (d, value) = self.target(list.ty, into);
+                self.emit(Instr::Slice(d, a, ends), start.span.to(end.span));
+                self.drop_lists(&[list], before, value, span);
+                Some(value)
+            }
             ExprKind::Quantifier { .. } => unreachable!("only in contracts, which leave no code"),
             ExprKind::Block(items) => {
                 let before = self.taken;
@@ -604,10 +620,10 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// A call to one of the functions about text.
+    /// A call to one of the functions about text, `sort` or `remove`.
     fn about_text(&mut self, name: &str, args: &[Expr], into: Option<Reg>) -> Eval {
         let before = self.taken;
-        let span = args[0].span;
+        let span = args[args.len() - 1].span;
         let (first, second) = match args {
             [first, second] => self.sides(first, second)?,
             _ => (self.expr(&args[0], None)?, NIL),
@@ -616,8 +632,13 @@ impl<'a> Compiler<'a> {
             return Some(self.settle(first, before, into, span));
         }
         let a = self.reg(first, span);
+        let second = match second.at {
+            At::Const(_) => Value { at: At::Reg(self.reg(second, span)), ..second },
+            _ => second,
+        };
         self.taken = before;
         let result = match name {
+            "sort" | "remove" => first.ty,
             "str" | "join" => Type::String,
             "split" => Type::list(Type::String),
             "float" => Type::Float,
@@ -638,6 +659,10 @@ impl<'a> Compiler<'a> {
             ("is_float", ..) => Instr::IsFloat(d, a),
             ("split", _, At::Reg(b)) => Instr::Split(d, a, b),
             ("join", _, At::Reg(b)) => Instr::JoinAll(d, a, b),
+            ("sort", ty, _) => Instr::Sort(d, a, ty == Type::list(Type::Float)),
+            ("remove", Type::List(_), At::Reg(b)) => Instr::RemoveItem(d, a, b),
+            ("remove", Type::Map((Type::String, _)), At::Reg(b)) => Instr::RemoveText(d, a, b),
+            ("remove", _, At::Reg(b)) => Instr::RemoveNumber(d, a, b, second.ty == Type::Bool),
             _ => unreachable!("the checker made sure"),
         };
         self.emit(instr, span);
@@ -757,7 +782,7 @@ impl<'a> Compiler<'a> {
                 LessEqual => Instr::LessEqualFloat(d, a, b),
                 Greater => Instr::LessFloat(d, b, a),
                 GreaterEqual => Instr::LessEqualFloat(d, b, a),
-                In => unreachable!("handled above"),
+                Mod | In => unreachable!("not with Floats"),
             };
             self.emit(instr, span);
             if matches!(op, NotEqual) {
@@ -798,7 +823,14 @@ impl<'a> Compiler<'a> {
                 return value;
             }
             let (d, value) = self.target(Type::Bool, into);
-            self.emit(Instr::EqualText(d, a, b), span);
+            let instr = match op {
+                Less => Instr::LessText(d, a, b),
+                LessEqual => Instr::LessEqualText(d, a, b),
+                Greater => Instr::LessText(d, b, a),
+                GreaterEqual => Instr::LessEqualText(d, b, a),
+                _ => Instr::EqualText(d, a, b),
+            };
+            self.emit(instr, span);
             if matches!(op, NotEqual) {
                 self.emit(Instr::Not(d, d), span);
             }
@@ -810,7 +842,7 @@ impl<'a> Compiler<'a> {
             At::Const(n) => i32::try_from(n).ok(),
             _ => None,
         };
-        let arithmetic = matches!(op, Add | Sub | Mul | FloorDiv);
+        let arithmetic = matches!(op, Add | Sub | Mul | FloorDiv | Mod);
         // One side in the instruction itself, when it is a small constant.
         // Subtracting `k` is adding `-k`, with the same overflows.
         let with_const = match (op, small(left), small(right)) {
@@ -819,7 +851,7 @@ impl<'a> Compiler<'a> {
             (Sub, _, Some(k)) => k.checked_neg().map(|k| (left, k)),
             (Mul, _, Some(k)) => Some((left, k)),
             (Mul, Some(k), _) => Some((right, k)),
-            (FloorDiv, _, Some(k)) if k > 0 => Some((left, k)),
+            (FloorDiv | Mod, _, Some(k)) if k > 0 => Some((left, k)),
             _ => None,
         };
         if let Some((other, k)) = with_const {
@@ -829,6 +861,7 @@ impl<'a> Compiler<'a> {
             let instr = match op {
                 Mul => Instr::MulConst(d, a, k),
                 FloorDiv => Instr::FloorDivConst(d, a, k),
+                Mod => Instr::ModConst(d, a, k),
                 _ => Instr::AddConst(d, a, k),
             };
             self.emit(instr, span);
@@ -844,6 +877,7 @@ impl<'a> Compiler<'a> {
             Sub => Instr::Sub(d, a, b),
             Mul => Instr::Mul(d, a, b),
             FloorDiv | Div => Instr::FloorDiv(d, a, b),
+            Mod => Instr::Mod(d, a, b),
             Equal => Instr::Equal(d, a, b),
             NotEqual => Instr::NotEqual(d, a, b),
             Less => Instr::Less(d, a, b),
@@ -1378,6 +1412,7 @@ fn finishes(expr: &Expr) -> bool {
             list: left,
             index: right,
         } => finishes(left) && finishes(right),
+        ExprKind::Slice { list, start, end } => finishes(list) && finishes(start) && finishes(end),
         ExprKind::Call { args: parts, .. } | ExprKind::List { items: parts, .. } => {
             parts.iter().all(finishes)
         }

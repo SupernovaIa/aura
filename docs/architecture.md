@@ -166,7 +166,13 @@ Z3's own theory of strings goes round in circles with lists and maps of
 strings. So every question first goes with an unknown type `Text` in its
 place, which only knows which strings are equal. That is enough unless the
 question joins strings: then a proof still counts, and otherwise Aura asks
-again with real strings.
+again with real strings. When the question orders strings (D30), `Text` is a whole
+number: the ones written in the program get theirs in order, and `in_order` turns
+the numbers of a counterexample back into strings with that order.
+
+`sort`, and `remove` of a key, are functions with facts too, not definitions: see
+`sorted_facts` and `removed_facts`. The facts only hold when the function works, so inside a
+clause they go behind that condition.
 
 With `aura check --stops` (D28), every operation that can stop the program is one more
 question, asked by `can_stop`. The facts it adds afterwards ("the sum fits in an `Int`")

@@ -126,7 +126,7 @@ fn smaller(
                 // Asked by its own name, a Bool comes back as true or false
                 // even when it stands for a `forall`.
                 if term.ty == Type::Bool
-                    && let Some(value) = question.values.iter_mut().find(|v| **v == term.smt)
+                    && let Some((value, _)) = question.values.iter_mut().find(|(v, _)| *v == term.smt)
                 {
                     *value = format!("shown_{}", nth);
                     question.script.push_str(&format!(
@@ -189,6 +189,7 @@ impl Claim {
                 .iter()
                 .chain(&self.params)
                 .flat_map(|(_, term)| parts(&term.smt, term.ty, SHOWN))
+                .map(|(part, ty)| (part, ty == Type::String))
                 .collect(),
         }
     }
@@ -197,10 +198,15 @@ impl Claim {
         let values = match answer {
             Answer::Proven => return None,
             Answer::Unknown => {
-                return Some(
-                    Diagnostic::new(Code::E408, self.span, self.unknown)
-                    .with_help("the solver gave up: add an `assert` with a simpler step before this point"),
-                );
+                let help = match self.code {
+                    Code::E403 | Code::E404 | Code::E406 | Code::E407 => {
+                        "the solver gave up: add an `assert` with a simpler step before this point"
+                    }
+                    _ => {
+                        "the solver gave up, so it may really happen: check the values first, or limit them with a `requires` or an `invariant`; if it can't, add an `assert` that says why"
+                    }
+                };
+                return Some(Diagnostic::new(Code::E408, self.span, self.unknown).with_help(help));
             }
             Answer::Refuted(values) => values,
         };
@@ -549,6 +555,8 @@ fn changed(list: &str, ty: Type, path: &[String], value: &str) -> String {
 fn limits(value: &str, ty: Type) -> Option<String> {
     match ty {
         Type::Int => Some(in_range(value)),
+        // It isn't before the empty one, when the order matters (D30).
+        Type::String => Some(format!("(text_ {})", value)),
         Type::List(inner) => {
             let sizes = size_in_range(value);
             let q = bound(&[value]);
@@ -587,8 +595,12 @@ fn limits(value: &str, ty: Type) -> Option<String> {
     }
 }
 
+/// The memory of a list never goes past `i64::MAX` bytes, and an item takes 8.
+/// So `len(xs) + 1` can't overflow.
+const LONGEST: i64 = i64::MAX / 8;
+
 fn size_in_range(list: &str) -> String {
-    format!("(<= 0 (size {}) {})", list, i64::MAX)
+    format!("(<= 0 (size {}) {})", list, LONGEST)
 }
 
 /// How many items of a list a counterexample shows.
@@ -629,14 +641,14 @@ fn written(smt: &str, ty: Type, most: usize) -> String {
     }
 }
 
-/// The terms to ask for, to show a value: of a list, its size and its first
+/// The terms to ask for, with their types, to show a value: of a list, its size and its first
 /// items, fewer the deeper they are.
-fn parts(smt: &str, ty: Type, most: usize) -> Vec<String> {
+fn parts(smt: &str, ty: Type, most: usize) -> Vec<(String, Type)> {
     let inner = match ty {
         Type::List(inner) => inner,
         Type::Map((key, value)) => {
             let keys = order(smt);
-            let mut found = vec![size(&keys)];
+            let mut found = vec![(size(&keys), Type::Int)];
             for i in 0..most {
                 let one = item(&keys, &i.to_string());
                 found.extend(parts(&one, *key, 0));
@@ -644,9 +656,9 @@ fn parts(smt: &str, ty: Type, most: usize) -> Vec<String> {
             }
             return found;
         }
-        _ => return vec![smt.to_string()],
+        _ => return vec![(smt.to_string(), ty)],
     };
-    let mut found = vec![size(smt)];
+    let mut found = vec![(size(smt), Type::Int)];
     for i in 0..most {
         found.extend(parts(&item(smt, &i.to_string()), *inner, most.div_ceil(2)));
     }
@@ -807,22 +819,56 @@ fn declare_texts(script: &str, goal: &str) -> String {
     for sort in sorts {
         found.push_str(&format!("(declare-fun |str {}| ({}) String)\n", sort, sort));
     }
+    let mut maps: Vec<&str> = Vec::new();
+    for text in [script, goal] {
+        for rest in text.split("(|remove ").skip(1) {
+            let sort = rest.split('|').next().unwrap_or("");
+            if !maps.contains(&sort) {
+                maps.push(sort);
+            }
+        }
+    }
+    for sort in maps {
+        // `(Map_ K V)`, and `K` is one word.
+        let key = sort.split(' ').nth(1).unwrap_or("");
+        found.push_str(&format!("(declare-fun |remove {}| ({} {}) {})\n", sort, sort, key, sort));
+    }
+    for item in ["Int", "String", "(_ FloatingPoint 11 53)"] {
+        let list = format!("(Seq_ {})", item);
+        let name = format!("(|sort {}| ", list);
+        if script.contains(&name) || goal.contains(&name) {
+            found.push_str(&format!("(declare-fun |sort {list}| ({list}) {list})\n"));
+            for way in ["came", "goes"] {
+                found.push_str(&format!("(declare-fun |{way} {list}| ({list} Int) Int)\n"));
+            }
+        }
+    }
     found
 }
 
-/// A call to one of the functions about text: what must be true for it to work,
-/// and its result. With values written in the program, the result is known.
+/// A call to one of the functions about text, `sort` or `remove`: what must be
+/// true for it to work, and its result. With values written in the program, the result is known.
 fn about_text(name: &str, args: &[Term]) -> (String, Term) {
     let known: Option<Vec<Value>> = args.iter().map(Term::value).collect();
     if let Some(known) = known
         && let Some(result) = builtin::call(name, &known, Span::default())
     {
-        let failed = || ("false".to_string(), Term::new("0", Type::Int));
         return match result {
             Ok(value) => ("true".to_string(), Term::known(&value)),
-            Err(_) if name == "float" => ("false".to_string(), float(0.0)),
-            Err(_) => failed(),
+            Err(_) => {
+                let ty = match name {
+                    "int" => Type::Int,
+                    "float" => Type::Float,
+                    _ => args[0].ty,
+                };
+                ("false".to_string(), Term::new(filler(ty), ty))
+            }
         };
+    }
+    match name {
+        "sort" => return sorted(&args[0]),
+        "remove" => return without(&args[0], &args[1]),
+        _ => {}
     }
     let (a, ty) = (&args[0].smt, args[0].ty);
     let one = |function: &str, result: Type| Term::new(format!("({} {})", function, a), result);
@@ -855,7 +901,8 @@ fn about_text(name: &str, args: &[Term]) -> (String, Term) {
     }
 }
 
-/// What is always true of the result of a function about text.
+/// What is always true of the result of a function about text, of `sort` or
+/// of `remove`, once it has worked.
 fn text_facts(name: &str, args: &[Term], result: &Term) -> Vec<String> {
     let r = &result.smt;
     match (name, args[0].ty) {
@@ -866,27 +913,54 @@ fn text_facts(name: &str, args: &[Term], result: &Term) -> Vec<String> {
         ("int", Type::String) => {
             vec![format!("(=> (is_int_ {}) {})", args[0].smt, in_range(r))]
         }
-        ("split", _) => vec![
-            format!("(<= 0 (size {}) {})", r, i64::MAX),
-            format!("(or (= {} \"\") (<= 1 (size {})))", args[1].smt, r),
-            format!("(= (join_ {} {}) {})", r, args[1].smt, args[0].smt),
-        ],
+        ("split", _) => {
+            let (text, separator) = (&args[0].smt, &args[1].smt);
+            let characters = format!("(= {} \"\")", separator);
+            let q = bound(&[r]);
+            let part = item(r, &q);
+            vec![
+                size_in_range(r),
+                format!("(or {} (<= 1 (size {})))", characters, r),
+                format!("(= (join_ {} {}) {})", r, separator, text),
+                // The characters of a string: none only if it is empty.
+                format!("(=> {} (= (= {} \"\") (= (size {}) 0)))", characters, text, r),
+                format!(
+                    "(=> {} (forall (({q} Int)) (! (=> {} (not (= {part} \"\"))) :pattern ({part}))))",
+                    characters,
+                    within("0", &q, &size(r))
+                ),
+            ]
+        }
+        ("sort", _) => sorted_facts(&args[0], result),
+        ("remove", _) => removed_facts(&args[0], &args[1], result),
         _ => Vec::new(),
     }
 }
 
-/// What is always true of the calls to functions about text in a clause. Not of
-/// those inside a `forall` or an `exists`, which are about many values at once.
+/// What is always true of the calls to functions about text in a clause, and of its
+/// remainders. Not of those about what a `forall` or an `exists` goes through,
+/// which are many.
 fn clause_facts(expr: &Expr, names: &dyn Fn(&str) -> Term, facts: &mut Vec<String>) {
     match &expr.kind {
         ExprKind::Grouping(inner) | ExprKind::Unary { right: inner, .. } => {
             clause_facts(inner, names, facts);
+        }
+        ExprKind::Binary { left, op: op @ BinaryOp::Mod, right } => {
+            clause_facts(left, names, facts);
+            clause_facts(right, names, facts);
+            let (left, right) = (formula(left, names).1, formula(right, names).1);
+            if !about_many(&[&left.smt, &right.smt]) {
+                facts.extend(division_fact(&left, *op, &right));
+            }
         }
         ExprKind::Binary { left, right, .. }
         | ExprKind::Logical { left, right, .. }
         | ExprKind::Index { list: left, index: right } => {
             clause_facts(left, names, facts);
             clause_facts(right, names, facts);
+        }
+        ExprKind::Slice { list, start, end } => {
+            [list, start, end].into_iter().for_each(|part| clause_facts(part, names, facts));
         }
         ExprKind::List { items, .. } => {
             items.iter().for_each(|item| clause_facts(item, names, facts));
@@ -900,18 +974,27 @@ fn clause_facts(expr: &Expr, names: &dyn Fn(&str) -> Term, facts: &mut Vec<Strin
         ExprKind::Call { name, args } => {
             args.iter().for_each(|arg| clause_facts(arg, names, facts));
             let terms: Vec<Term> = args.iter().map(|arg| formula(arg, names).1).collect();
-            if name != "len" && name != "keys" {
-                let (_, result) = about_text(name, &terms);
+            let smt: Vec<&String> = terms.iter().map(|term| &term.smt).collect();
+            if name != "len" && name != "keys" && !about_many(&smt) {
+                let (works, result) = about_text(name, &terms);
                 if result.value().is_none() {
-                    facts.extend(text_facts(name, &terms, &result));
+                    facts.extend(text_facts(name, &terms, &result).into_iter().map(|fact| {
+                        match works.as_str() {
+                            "true" => fact,
+                            _ => format!("(=> {} {})", works, fact),
+                        }
+                    }));
                 }
             }
         }
-        ExprKind::Quantifier { header, .. } => {
+        ExprKind::Quantifier { header, body, .. } => {
             clause_facts(&header.over, names, facts);
             if let Some(end) = &header.end {
                 clause_facts(end, names, facts);
             }
+            let over = formula(&header.over, names).1;
+            let index = position(expr);
+            clause_facts(body, &|name| inside(header, &over, &index, name).unwrap_or_else(|| names(name)), facts);
         }
         _ => {}
     }
@@ -939,6 +1022,15 @@ fn binary(left: &Term, op: BinaryOp, right: &Term) -> (String, Term) {
                 _ => (
                     not(&format!("(= {} 0)", r)),
                     int(format!("(ite (> {r} 0) (div {l} {r}) (div (- {l}) (- {r})))")),
+                ),
+            },
+            // `mod` is never negative, whatever the divisor. Flipping both signs
+            // leaves the remainder of `//` with its sign flipped too.
+            Mod => match right.number() {
+                Some(n) if n > 0 => (always(), int(format!("(mod {} {})", l, r))),
+                _ => (
+                    not(&format!("(= {} 0)", r)),
+                    int(format!("(ite (> {r} 0) (mod {l} {r}) (- (mod (- {l}) (- {r}))))")),
                 ),
             },
             Equal => (always(), bool("=")),
@@ -986,7 +1078,7 @@ fn binary(left: &Term, op: BinaryOp, right: &Term) -> (String, Term) {
             LessEqual => ordered("fp.leq"),
             Greater => ordered("fp.gt"),
             GreaterEqual => ordered("fp.geq"),
-            In => unreachable!("the right side is a map"),
+            Mod | In => unreachable!("not with Floats"),
         };
     }
 
@@ -996,8 +1088,24 @@ fn binary(left: &Term, op: BinaryOp, right: &Term) -> (String, Term) {
         Add if matches!(left.ty, Type::List(_)) => (always(), concat(left, right)),
         NotEqual => (always(), Term::new(not(&equal(left, right)), Type::Bool)),
         Add => (always(), Term::new(format!("(str.++ {} {})", l, r), Type::String)),
+        Less => (always(), Term::new(format!("(str.< {} {})", l, r), Type::Bool)),
+        LessEqual => (always(), Term::new(format!("(str.<= {} {})", l, r), Type::Bool)),
+        Greater => (always(), Term::new(format!("(str.< {} {})", r, l), Type::Bool)),
+        GreaterEqual => (always(), Term::new(format!("(str.<= {} {})", r, l), Type::Bool)),
         _ => (always(), Term::new(equal(left, right), Type::Bool)),
     }
+}
+
+/// What ties `%` to `//` (D30). The solver knows it, but with a divisor that
+/// isn't a number it gets lost on the way.
+fn division_fact(left: &Term, op: BinaryOp, right: &Term) -> Option<String> {
+    if !matches!(op, BinaryOp::Mod) || right.number().is_some() {
+        return None;
+    }
+    let (_, quotient) = binary(left, BinaryOp::FloorDiv, right);
+    let (_, rest) = binary(left, op, right);
+    let (l, r) = (&left.smt, &right.smt);
+    Some(format!("(or (= {r} 0) (= {l} (+ (* {} {r}) {})))", quotient.smt, rest.smt))
 }
 
 /// `float` is the term as a Float: an Int never gives a NaN.
@@ -1069,6 +1177,163 @@ fn at(list: &Term, index: &Term) -> (String, Term) {
     }
 }
 
+/// `list[start..end]`, and what must be true for it to work.
+fn slice(list: &Term, start: &Term, end: &Term) -> (String, Term) {
+    if let (Some(items), Some(from), Some(to)) = (&list.items, start.number(), end.number())
+        && let Some(range) = builtin::slice(from, to, items.len())
+        && let Type::List(item) = list.ty
+    {
+        return ("true".to_string(), self::list(items[range].to_vec(), *item));
+    }
+    let (l, a, b) = (&list.smt, &start.smt, &end.smt);
+    let works = format!("(<= 0 {} {} {})", a, b, size(l));
+    let q = bound(&[l, a]);
+    let array = format!("(lambda (({q} Int)) {})", item(l, &format!("(+ {} {})", q, a)));
+    (works, Term::new(seq(&array, &format!("(- {} {})", b, a), list.ty), list.ty))
+}
+
+/// `remove(from, what)`, of a list or a map, and what must be true for it to work.
+fn without(from: &Term, what: &Term) -> (String, Term) {
+    let (f, w) = (&from.smt, &what.smt);
+    let Type::List(ty) = from.ty else {
+        // See `removed_facts`. In a `forall` that chooses the key it can't have
+        // facts, so there it is written out.
+        let value = match about_many(&[f, w]) {
+            true => map_without(f, w, from.ty),
+            false => format!("(|remove {}| {} {})", sort(from.ty), f, w),
+        };
+        return (has(f, w), Term::new(value, from.ty));
+    };
+    let place = what.number().and_then(|i| usize::try_from(i).ok());
+    if let (Some(items), Some(place)) = (&from.items, place)
+        && place < items.len()
+    {
+        let mut items = items.clone();
+        items.remove(place);
+        return ("true".to_string(), list(items, *ty));
+    }
+    (within("0", w, &size(f)), Term::new(list_without(f, w, from.ty), from.ty))
+}
+
+/// A list without the item at `gone`.
+fn list_without(list: &str, gone: &str, ty: Type) -> String {
+    let q = bound(&[list, gone]);
+    let next = item(list, &format!("(+ {} 1)", q));
+    let array = format!("(lambda (({q} Int)) (ite (< {q} {gone}) {} {next}))", item(list, &q));
+    seq(&array, &format!("(- {} 1)", size(list)), ty)
+}
+
+fn map_without(old: &str, key: &str, ty: Type) -> String {
+    let Type::Map((key_ty, _)) = ty else { unreachable!("a list has another one") };
+    let m = bound(&[old, key]);
+    let k = bound(&[&m]);
+    let p = bound(&[&k]);
+    let q = bound(&[&p]);
+    let places = format!("(lambda (({q} {})) {})", sort(*key_ty), place_without(&m, &k, &p, &q));
+    let left = list_without(&order(&m), &p, Type::list(*key_ty));
+    let new = map(&left, &places, &format!("(vals {})", m), ty);
+    format!("(let (({m} {old}) ({k} {key})) (let (({p} (select (place {m}) {k}))) {new}))")
+}
+
+/// Where `other` is once `key`, which was at `gone`, isn't in the map: the ones
+/// after it move one back. A place outside says that it isn't there.
+fn place_without(map: &str, key: &str, gone: &str, other: &str) -> String {
+    let place = format!("(select (place {}) {})", map, other);
+    format!("(ite (= {other} {key}) (- 1) (ite (> {place} {gone}) (- {place} 1) {place}))")
+}
+
+/// The same as `map_without`, as facts about a map with its own name. The
+/// solver gets lost with functions inside functions when several keys go.
+fn removed_facts(old: &Term, key: &Term, new: &Term) -> Vec<String> {
+    if !matches!(old.ty, Type::Map(_)) {
+        return Vec::new();
+    }
+    let (m, k, r) = (&old.smt, &key.smt, &new.smt);
+    let q = bound(&[m, k, r]);
+    let gone = format!("(select (place {}) {})", m, k);
+    let count = size(&order(r));
+    let one = item(&order(r), &q);
+    let place = |map: &str, key: &str| format!("(select (place {}) {})", map, key);
+    let before = item(&order(m), &q);
+    let left = format!("(ite (< {q} {gone}) {q} (- {q} 1))");
+    vec![
+        format!("(= (vals {}) (vals {}))", r, m),
+        format!("(= {} (- {} 1))", count, size(&order(m))),
+        format!(
+            "(forall (({q} Int)) (! (=> {} (and (= {one} {}) (= {} {q}))) :pattern ({one})))",
+            within("0", &q, &count),
+            item(&order(m), &format!("(ite (< {q} {gone}) {q} (+ {q} 1))")),
+            place(r, &one),
+        ),
+        format!("(= {} (- 1))", place(r, k)),
+        // The keys that stay, seen from where they were. It goes by position, and
+        // not by key, for the same reason as in `limits`.
+        format!(
+            "(forall (({q} Int)) (! (=> (and {} (not (= {q} {gone}))) (and (= {} {left}) (= {} {before}))) :pattern ({before})))",
+            within("0", &q, &size(&order(m))),
+            place(r, &before),
+            item(&order(r), &left),
+        ),
+    ]
+}
+
+/// Whether a formula is about what a `forall` or an `exists` goes through: see
+/// how `formula` calls it.
+fn about_many(parts: &[&String]) -> bool {
+    let words = parts.iter().flat_map(|part| part.split(|c: char| !c.is_ascii_alphanumeric() && c != '_'));
+    words.into_iter().any(|word| word.starts_with("i_"))
+}
+
+/// How much `sort` knows about its result, and what must be true for it to work.
+fn sorted(list: &Term) -> (String, Term) {
+    let works = match list.ty {
+        // A NaN has no place in the order.
+        Type::List(Type::Float) => {
+            let q = bound(&[&list.smt]);
+            let fine = not(&format!("(fp.isNaN {})", item(&list.smt, &q)));
+            format!("(forall (({q} Int)) (=> {} {fine}))", within("0", &q, &size(&list.smt)))
+        }
+        _ => "true".to_string(),
+    };
+    (works, Term::new(format!("(|sort {}| {})", sort(list.ty), list.smt), list.ty))
+}
+
+/// The result of `sort` is in order, and it is the same items: each one comes
+/// from one position of the list, and each position goes to one of the result.
+fn sorted_facts(list: &Term, result: &Term) -> Vec<String> {
+    let Type::List(ty) = list.ty else { return Vec::new() };
+    let (l, r) = (&list.smt, &result.smt);
+    let i = bound(&[l, r]);
+    let j = bound(&[&i]);
+    let count = size(r);
+    let one = |list: &str, index: &str| Term::new(item(list, index), *ty);
+    let (_, ordered) = binary(&one(r, &i), BinaryOp::LessEqual, &one(r, &j));
+    let place = |way: &str| format!("(|{} {}| {} {})", way, sort(list.ty), l, i);
+    let pair = |from: &str, to: &str, way: &str, back: &str| {
+        let there = place(way);
+        let again = place(back).replace(&format!(" {})", i), &format!(" {})", there));
+        format!(
+            "(forall (({i} Int)) (! (=> {} (and {} (= {} {}) (= {again} {i}))) :pattern ({})))",
+            within("0", &i, &count),
+            within("0", &there, &count),
+            item(from, &i),
+            item(to, &there),
+            item(from, &i),
+        )
+    };
+    vec![
+        format!("(= {} {})", count, size(l)),
+        format!(
+            "(forall (({i} Int) ({j} Int)) (! (=> (and (<= 0 {i}) (< {i} {j}) (< {j} {count})) {}) :pattern ({} {})))",
+            ordered.smt,
+            item(r, &i),
+            item(r, &j)
+        ),
+        pair(r, l, "came", "goes"),
+        pair(l, r, "goes", "came"),
+    ]
+}
+
 fn len(list: &Term) -> Term {
     match &list.items {
         Some(items) => Term::new(items.len().to_string(), Type::Int),
@@ -1096,6 +1361,24 @@ fn pairs(pairs: Vec<(String, String)>, ty: Type) -> Term {
     let start = filler(ty);
     let all = pairs.iter().fold(start, |map, (key, value)| put(&map, ty, key, value));
     Term::new(all, ty)
+}
+
+/// What a `forall` or an `exists` calls the position it is at. No other one in
+/// this clause starts here.
+fn position(quantifier: &Expr) -> Term {
+    let Pos { line, column, .. } = quantifier.span.start;
+    Term::new(format!("i_{}_{}", line, column), Type::Int)
+}
+
+/// The value of a name that a `forall` or an `exists` brings.
+fn inside(header: &Header, over: &Term, index: &Term, name: &str) -> Option<Term> {
+    if header.index_name() == Some(name) {
+        Some(index.clone())
+    } else if header.item_name() == Some(name) {
+        Some(at(over, index).1)
+    } else {
+        None
+    }
 }
 
 /// A contract clause as a formula: whether it can be evaluated without an
@@ -1161,6 +1444,13 @@ fn formula(expr: &Expr, names: &dyn Fn(&str) -> Term) -> (String, Term) {
             let (works, value) = at(&list, &index);
             (and(&and(&list_works, &index_works), &works), value)
         }
+        ExprKind::Slice { list, start, end } => {
+            let (list_works, list) = formula(list, names);
+            let (start_works, start) = formula(start, names);
+            let (end_works, end) = formula(end, names);
+            let (works, value) = slice(&list, &start, &end);
+            (and(&and(&list_works, &and(&start_works, &end_works)), &works), value)
+        }
         ExprKind::Map {
             pairs: written,
             types,
@@ -1203,20 +1493,11 @@ fn formula(expr: &Expr, names: &dyn Fn(&str) -> Term) -> (String, Term) {
                 }
                 None => ("0".to_string(), size(&over.smt)),
             };
-            // No other quantifier in this clause starts here.
-            let Pos { line, column, .. } = expr.span.start;
-            let name = format!("i_{}_{}", line, column);
-            let index = Term::new(name.as_str(), Type::Int);
-            let (body_works, body) = formula(body, &|other| {
-                if header.index_name() == Some(other) {
-                    index.clone()
-                } else if header.item_name() == Some(other) {
-                    at(&over, &index).1
-                } else {
-                    names(other)
-                }
-            });
-            let range = within(&start, &name, &end);
+            let index = position(expr);
+            let name = &index.smt;
+            let (body_works, body) =
+                formula(body, &|name| inside(header, &over, &index, name).unwrap_or_else(|| names(name)));
+            let range = within(&start, name, &end);
             let every = |fact: &str| format!("(forall (({} Int)) (=> {} {}))", name, range, fact);
             // Every value has to work, even after one that decides.
             if body_works != "true" {
@@ -1441,6 +1722,10 @@ impl<'a> Verifier<'a> {
                 .all(|(_, term)| !term.smt.trim_start_matches("(size ").starts_with('v'));
         // The solver doesn't know which Float an Int becomes.
         let converts = script.contains("(to_float ") || goal.contains("(to_float ");
+        // What is known of the result of `sort` and `remove` leaves nothing out.
+        let vague = texts.lines().any(|line| {
+            !["remove", "sort", "came", "goes"].iter().any(|name| line.starts_with(&format!("(declare-fun |{} ", name)))
+        });
         self.claims.push(Claim {
             script,
             goal: goal.clone(),
@@ -1452,7 +1737,7 @@ impl<'a> Verifier<'a> {
             names: shown,
             params,
             collections: self.collections.clone(),
-            loose: !fixed && (self.state.loose || converts) || !texts.is_empty(),
+            loose: !fixed && (self.state.loose || converts) || vague,
         });
         self.assume(goal);
     }
@@ -1696,7 +1981,7 @@ impl<'a> Verifier<'a> {
             ExprKind::Binary { left, op, right } => {
                 let (l, r) = (self.expr(left)?, self.expr(right)?);
                 let (works, value) = binary(&l, *op, &r);
-                let divides = matches!(op, BinaryOp::Div | BinaryOp::FloorDiv);
+                let divides = matches!(op, BinaryOp::Div | BinaryOp::FloorDiv | BinaryOp::Mod);
                 let (code, says, mut seen) = match divides {
                     true => (Code::E302, ["can divide by zero", "never divides by zero"], Vec::new()),
                     false => (Code::E305, ["can compare a NaN", "never compares a NaN"], self.result(left, &l)),
@@ -1710,7 +1995,11 @@ impl<'a> Verifier<'a> {
                 }
                 self.can_stop(&works, code, expr, says, seen);
                 self.assume(works.clone());
-                let value = match divides && r.number().is_some_and(|n| n > 0) {
+                if let Some(fact) = division_fact(&l, *op, &r) {
+                    self.assume(fact);
+                }
+                let fits = matches!(op, BinaryOp::Mod) || divides && r.number().is_some_and(|n| n > 0);
+                let value = match fits {
                     true => value,
                     false => {
                         let results = [self.result(left, &l), self.result(right, &r)].concat();
@@ -1807,6 +2096,19 @@ impl<'a> Verifier<'a> {
                 self.must_have(&works, &place, expr, list, index);
                 Some(self.checked(works, value))
             }
+            ExprKind::Slice { list, start, end } => {
+                let whole = self.expr(list)?;
+                let whole = self.named(whole);
+                let from = self.expr(start)?;
+                let from = self.named(from);
+                let to = self.expr(end)?;
+                let to = self.named(to);
+                let (works, value) = slice(&whole, &from, &to);
+                let mut names = self.seen(&[start, end]);
+                names.push((format!("len({})", contract::text(list)), len(&whole)));
+                self.can_stop(&works, Code::E306, expr, ["can be out of range", "is never out of range"], names);
+                Some(self.checked(works, value))
+            }
             ExprKind::Map {
                 pairs: written,
                 types,
@@ -1836,13 +2138,18 @@ impl<'a> Verifier<'a> {
                 if name == "float" {
                     self.assume(conversion(&terms[0]));
                 }
-                let args: Vec<&Expr> = args.iter().collect();
-                let seen = self.seen(&args);
-                let says = match terms[0].ty {
-                    Type::Float => ["can be too big for an Int", "is never too big for an Int"],
-                    _ => ["can get something that isn't a number", "never gets something that isn't a number"],
-                };
-                self.can_stop(&works, Code::E308, expr, says, seen);
+                if name == "remove" {
+                    self.must_have(&works, &terms[0], expr, &args[0], &args[1]);
+                } else {
+                    let args: Vec<&Expr> = args.iter().collect();
+                    let seen = self.seen(&args);
+                    let (code, says) = match (name.as_str(), terms[0].ty) {
+                        ("sort", _) => (Code::E305, ["can compare a NaN", "never compares a NaN"]),
+                        (_, Type::Float) => (Code::E308, ["can be too big for an Int", "is never too big for an Int"]),
+                        _ => (Code::E308, ["can get something that isn't a number", "never gets something that isn't a number"]),
+                    };
+                    self.can_stop(&works, code, expr, says, seen);
+                }
                 let value = self.checked(works, value);
                 if known {
                     return Some(value);
@@ -2211,6 +2518,9 @@ pub fn assignments(expr: &Expr, found: &mut Vec<String>) {
             assignments(left, found);
             assignments(right, found);
         }
+        ExprKind::Slice { list, start, end } => {
+            [list, start, end].into_iter().for_each(|part| assignments(part, found));
+        }
         ExprKind::Map { pairs, .. } => {
             for (key, value) in pairs {
                 assignments(key, found);
@@ -2253,4 +2563,3 @@ pub fn assignments(expr: &Expr, found: &mut Vec<String>) {
 fn indexed(list: Expr, index: &Expr, span: Span) -> Expr {
     let (list, index) = (Box::new(list), Box::new(index.clone()));
     Expr::new(ExprKind::Index { list, index }, span)
-}

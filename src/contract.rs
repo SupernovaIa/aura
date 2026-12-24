@@ -13,6 +13,7 @@ use crate::ast::{BinaryOp, Expr, ExprKind, Header, LogicalOp, Type, UnaryOp};
 use crate::builtin;
 use crate::diagnostic::{Code, Diagnostic, Span};
 use crate::fmt::{binary_symbol, logical_symbol};
+use crate::builtin::{bad_slice, slice};
 use crate::interpreter::{Interpreter, Value, missing_key, out_of_range, put};
 
 /// Every part of a clause that a contract can't contain.
@@ -39,6 +40,9 @@ fn collect(expr: &Expr, found: &mut Vec<Diagnostic>) {
         ExprKind::Index { list, index } => {
             collect(list, found);
             return collect(index, found);
+        }
+        ExprKind::Slice { list, start, end } => {
+            return [list, start, end].into_iter().for_each(|part| collect(part, found));
         }
         ExprKind::List { items: parts, .. } => {
             return parts.iter().for_each(|part| collect(part, found));
@@ -94,6 +98,9 @@ pub fn names(clause: &Expr) -> Vec<&str> {
                 walk(left, own, names);
                 walk(right, own, names);
             }
+            ExprKind::Slice { list, start, end } => {
+                [list, start, end].into_iter().for_each(|part| walk(part, own, names));
+            }
             ExprKind::List { items: parts, .. } | ExprKind::Call { args: parts, .. } => {
                 for part in parts {
                     walk(part, own, names);
@@ -146,6 +153,9 @@ pub fn text(expr: &Expr) -> String {
             format!("{} {} {}", text(left), logical_symbol(*op), text(right))
         }
         ExprKind::Index { list, index } => format!("{}[{}]", text(list), text(index)),
+        ExprKind::Slice { list, start, end } => {
+            format!("{}[{}..{}]", text(list), text(start), text(end))
+        }
         ExprKind::List { items, .. } => format!("[{}]", texts(items)),
         ExprKind::Map { pairs, .. } if pairs.is_empty() => "[:]".to_string(),
         ExprKind::Map { pairs, .. } => {
@@ -343,6 +353,16 @@ fn term(expr: &Expr, lookup: Names) -> Result<Term, Diagnostic> {
                 None => Err(out_of_range(i, items.len(), index.span)),
             };
         }
+        ExprKind::Slice { list, start, end } => {
+            let Term::Other(Value::List(item, items)) = term(list, lookup)? else {
+                return Err(internal(span, "Only a list has slices"));
+            };
+            let (from, to) = (int(start, lookup)?, int(end, lookup)?);
+            match slice(from, to, items.len()) {
+                Some(range) => Value::List(item, Rc::new(items[range].to_vec())),
+                None => return Err(bad_slice(from, to, items.len(), start.span.to(end.span))),
+            }
+        }
         ExprKind::Call { name, args } if name == "len" && args.len() == 1 => {
             return match term(&args[0], lookup)? {
                 Term::Other(Value::List(_, items)) => Ok(Term::Int(items.len() as i128)),
@@ -361,7 +381,7 @@ fn term(expr: &Expr, lookup: Names) -> Result<Term, Diagnostic> {
             for arg in args {
                 values.push(stored(arg, lookup)?);
             }
-            match builtin::call(name, &values, args[0].span) {
+            match builtin::call(name, &values, args[args.len() - 1].span) {
                 Some(result) => return Ok(result?.into()),
                 None => return Err(internal(span, "This can't be part of a contract")),
             }
@@ -435,6 +455,8 @@ fn integers(a: i128, op: BinaryOp, b: i128, span: Span) -> Result<Term, Diagnost
             let r = a % b;
             if r != 0 && (r < 0) != (b < 0) { q - 1 } else { q }
         }),
+        Mod if b == 0 => return Err(Diagnostic::new(Code::E302, span, "Division by zero")),
+        Mod => Some(remainder(a, b)),
         Div => unreachable!("`/` always works on Floats"),
         Equal => return Ok(Term::Other(Value::Bool(a == b))),
         NotEqual => return Ok(Term::Other(Value::Bool(a != b))),
@@ -445,6 +467,12 @@ fn integers(a: i128, op: BinaryOp, b: i128, span: Span) -> Result<Term, Diagnost
         In => return Err(internal(span, "`in` takes a map")),
     };
     number.map(Term::Int).ok_or_else(|| too_large(span))
+}
+
+/// `a % b`, with the sign of `b` (D30). It can't overflow.
+fn remainder(a: i128, b: i128) -> i128 {
+    let r = a.wrapping_rem(b);
+    if r != 0 && (r < 0) != (b < 0) { r + b } else { r }
 }
 
 fn too_large(span: Span) -> Diagnostic {

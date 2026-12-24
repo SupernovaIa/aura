@@ -72,10 +72,10 @@ not         = "not" not
 equality    = comparison ( ( "==" | "!=" ) comparison )* ;
 comparison  = term ( ( "<" | "<=" | ">" | ">=" | "in" ) term )* ;
 term        = factor ( ( "+" | "-" ) factor )* ;
-factor      = unary ( ( "*" | "/" | "//" ) unary )* ;
+factor      = unary ( ( "*" | "/" | "//" | "%" ) unary )* ;
 unary       = "-" unary
             | index ;
-index       = primary ( "[" expression "]" )* ;
+index       = primary ( "[" expression ( ".." expression )? "]" )* ;
 primary     = INT | FLOAT | STRING | IDENT
             | "true" | "false" | "nil"
             | call
@@ -96,11 +96,16 @@ block       = "{" NEWLINE* items NEWLINE* "}" ;
 if          = "if" expression block ( NEWLINE* "else" ( if | block ) )? ;
 while       = "while" expression ( NEWLINE* invariants )? block ;
 for         = "for" each ( NEWLINE* invariants )? block ;
-quantifier  = ( "forall" | "exists" ) each ":" expression ;
+quantifier  = ( "forall" | "exists" ) each ":" NEWLINE* expression ;
 each        = IDENT ( "," IDENT )? "in" expression      -- a list
             | IDENT "in" expression ".." expression ;   -- a range
 invariants  = ( "invariant" expression NEWLINE* )+ ;
 ```
+
+A line can break after any binary operator, and before `and` and `or`. Between
+parentheses or brackets it can also break before any other binary operator; outside,
+a line that starts with `-` is another item. The inside of a block has its own
+lines, wherever the block is (D30).
 
 Binary operators are left-associative; unary operators are right-associative.
 `not` binds looser than comparisons, as in Python: `not a == b` is

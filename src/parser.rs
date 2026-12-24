@@ -12,11 +12,14 @@
 //!   equality   ==  !=
 //!   comparison <  <=  >  >=
 //!   term       +  -
-//!   factor     *  /  //
+//!   factor     *  /  //  %
 //!   unary      -
-//!   index      list[i]
+//!   index      list[i], list[a..b]
 //!   primary    literals, variables, calls, groupings, lists, blocks, if,
 //!              while, for, forall, exists
+//!
+//! A line break ends an item, except where the item can't be over: after an
+//! operator and before `and` or `or`. Inside parentheses, before any operator.
 //!
 //! Every node gets the span from its first token to its last (D18). The
 //! parser stops at the first syntax error.
@@ -42,6 +45,9 @@ pub struct Parser {
     block_depth: usize,
     /// Whether we are inside a function body, where `return` is allowed.
     in_function: bool,
+    /// Whether we are right inside parentheses, where a line can start with
+    /// any operator.
+    enclosed: bool,
 }
 
 impl Parser {
@@ -53,6 +59,7 @@ impl Parser {
             loop_depth: 0,
             block_depth: 0,
             in_function: false,
+            enclosed: false,
         }
     }
 
@@ -356,6 +363,10 @@ impl Parser {
 
     /// `[a, b]`, `[k: v, l: w]` or `[:]`.
     fn list_or_map(&mut self) -> Parsed<Expr> {
+        self.enclosing(false, Self::list_or_map_inside)
+    }
+
+    fn list_or_map_inside(&mut self) -> Parsed<Expr> {
         let start = self.start();
         self.advance(); // '['
         self.skip_newlines();
@@ -403,6 +414,10 @@ impl Parser {
 
     /// `(a, b)`: the arguments of a call, with newlines allowed inside.
     fn arguments(&mut self) -> Parsed<Vec<Expr>> {
+        self.enclosing(false, Self::arguments_inside)
+    }
+
+    fn arguments_inside(&mut self) -> Parsed<Vec<Expr>> {
         self.advance(); // '('
         let mut args = Vec::new();
         self.skip_newlines();
@@ -426,8 +441,8 @@ impl Parser {
 
     fn or(&mut self) -> Parsed<Expr> {
         let mut expr = self.and()?;
-        while self.check(&Token::Or) {
-            self.advance();
+        while self.operator() == &Token::Or {
+            self.advance_past_operator();
             let right = self.and()?;
             expr = Self::logical(expr, LogicalOp::Or, right);
         }
@@ -436,8 +451,8 @@ impl Parser {
 
     fn and(&mut self) -> Parsed<Expr> {
         let mut expr = self.not()?;
-        while self.check(&Token::And) {
-            self.advance();
+        while self.operator() == &Token::And {
+            self.advance_past_operator();
             let right = self.not()?;
             expr = Self::logical(expr, LogicalOp::And, right);
         }
@@ -463,12 +478,12 @@ impl Parser {
     fn equality(&mut self) -> Parsed<Expr> {
         let mut expr = self.comparison()?;
         loop {
-            let op = match self.peek() {
+            let op = match self.operator() {
                 Token::EqEq => BinaryOp::Equal,
                 Token::BangEq => BinaryOp::NotEqual,
                 _ => break,
             };
-            self.advance();
+            self.advance_past_operator();
             let right = self.comparison()?;
             expr = Self::binary(expr, op, right);
         }
@@ -478,7 +493,7 @@ impl Parser {
     fn comparison(&mut self) -> Parsed<Expr> {
         let mut expr = self.term()?;
         loop {
-            let op = match self.peek() {
+            let op = match self.operator() {
                 Token::Less => BinaryOp::Less,
                 Token::LessEq => BinaryOp::LessEqual,
                 Token::Greater => BinaryOp::Greater,
@@ -486,7 +501,7 @@ impl Parser {
                 Token::In => BinaryOp::In,
                 _ => break,
             };
-            self.advance();
+            self.advance_past_operator();
             let right = self.term()?;
             expr = Self::binary(expr, op, right);
         }
@@ -496,12 +511,12 @@ impl Parser {
     fn term(&mut self) -> Parsed<Expr> {
         let mut expr = self.factor()?;
         loop {
-            let op = match self.peek() {
+            let op = match self.operator() {
                 Token::Plus => BinaryOp::Add,
                 Token::Minus => BinaryOp::Sub,
                 _ => break,
             };
-            self.advance();
+            self.advance_past_operator();
             let right = self.factor()?;
             expr = Self::binary(expr, op, right);
         }
@@ -511,13 +526,14 @@ impl Parser {
     fn factor(&mut self) -> Parsed<Expr> {
         let mut expr = self.unary()?;
         loop {
-            let op = match self.peek() {
+            let op = match self.operator() {
                 Token::Star => BinaryOp::Mul,
                 Token::Slash => BinaryOp::Div,
                 Token::SlashSlash => BinaryOp::FloorDiv,
+                Token::Percent => BinaryOp::Mod,
                 _ => break,
             };
-            self.advance();
+            self.advance_past_operator();
             let right = self.unary()?;
             expr = Self::binary(expr, op, right);
         }
@@ -538,22 +554,38 @@ impl Parser {
         self.index()
     }
 
-    /// `list[i]`, `grid[i][j]`. The `[` goes on the same line: a line that
+    /// `list[i]`, `grid[i][j]`, `list[a..b]`. The `[` goes on the same line: a line that
     /// starts with one is a list of its own.
     fn index(&mut self) -> Parsed<Expr> {
         let start = self.start();
         let mut expr = self.primary()?;
         while self.check(&Token::LBracket) {
             self.advance();
-            let index = self.expression()?;
-            self.expect(&Token::RBracket, "Expected ']' after the index")?;
-            let kind = ExprKind::Index {
-                list: Box::new(expr),
-                index: Box::new(index),
+            if self.check(&Token::DotDot) {
+                return Err(self.open_slice("starts", "xs[0..n]"));
+            }
+            let list = Box::new(expr);
+            let index = Box::new(self.enclosing(false, Self::expression)?);
+            let kind = if self.check(&Token::DotDot) {
+                self.advance();
+                if self.check(&Token::RBracket) {
+                    return Err(self.open_slice("ends", "xs[1..len(xs)]"));
+                }
+                let end = Box::new(self.enclosing(false, Self::expression)?);
+                self.expect(&Token::RBracket, "Expected ']' after the slice")?;
+                ExprKind::Slice { list, start: index, end }
+            } else {
+                self.expect(&Token::RBracket, "Expected ']' after the index")?;
+                ExprKind::Index { list, index }
             };
             expr = self.node(kind, start);
         }
         Ok(expr)
+    }
+
+    fn open_slice(&self, what: &str, example: &str) -> Diagnostic {
+        self.error(Code::E104, format!("A slice has to say where it {}", what))
+            .with_help(format!("write both ends: `{}`", example))
     }
 
     fn primary(&mut self) -> Parsed<Expr> {
@@ -573,7 +605,9 @@ impl Parser {
             Token::Ident(name) => ExprKind::Variable(name),
             Token::LParen => {
                 self.advance();
-                let inner = self.expression()?;
+                self.skip_newlines();
+                let inner = self.enclosing(true, Self::expression)?;
+                self.skip_newlines();
                 self.expect(&Token::RParen, "Expected ')' after expression")?;
                 return Ok(self.node(ExprKind::Grouping(Box::new(inner)), start));
             }
@@ -587,6 +621,7 @@ impl Parser {
                 self.advance();
                 let header = self.header(if all { "forall" } else { "exists" })?;
                 self.expect(&Token::Colon, "Expected ':' before the condition")?;
+                self.skip_newlines();
                 let body = Box::new(self.expression()?);
                 return Ok(self.node(ExprKind::Quantifier { all, header, body }, start));
             }
@@ -606,7 +641,7 @@ impl Parser {
         let start = self.start();
         self.expect(&Token::LBrace, "Expected '{'")?;
         self.block_depth += 1;
-        let items = self.items();
+        let items = self.enclosing(false, Self::items);
         self.block_depth -= 1;
         let items = items?;
         self.expect(&Token::RBrace, "Expected '}' to close the block")?;
@@ -694,6 +729,37 @@ impl Parser {
     }
 
     // --- Helpers ---
+
+    /// Read something with `enclosed` as said, and then leave it as it was.
+    fn enclosing<T>(&mut self, enclosed: bool, read: impl FnOnce(&mut Self) -> Parsed<T>) -> Parsed<T> {
+        let outer = std::mem::replace(&mut self.enclosed, enclosed);
+        let result = read(self);
+        self.enclosed = outer;
+        result
+    }
+
+    /// The next token, to see if it is an operator that carries on with the
+    /// expression. It may be on a later line, which nothing else can start.
+    fn operator(&mut self) -> &Token {
+        let lines = (0..).take_while(|i| self.peek_at(*i) == &Token::Newline).count();
+        let carries_on = match self.peek_at(lines) {
+            Token::And | Token::Or => true,
+            Token::EqEq | Token::BangEq | Token::Less | Token::LessEq | Token::Greater
+            | Token::GreaterEq | Token::In | Token::Plus | Token::Minus | Token::Star
+            | Token::Slash | Token::SlashSlash | Token::Percent => self.enclosed,
+            _ => false,
+        };
+        if carries_on {
+            self.pos += lines;
+        }
+        self.peek()
+    }
+
+    /// What follows an operator can be on the next line.
+    fn advance_past_operator(&mut self) {
+        self.advance();
+        self.skip_newlines();
+    }
 
     fn binary(left: Expr, op: BinaryOp, right: Expr) -> Expr {
         let span = left.span.to(right.span);

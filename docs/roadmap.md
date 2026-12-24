@@ -183,6 +183,25 @@ Designed in D28:
 - [x] Several questions to Z3 at once
 - [x] Random programs, compared with running them on every small input
 
+## Milestone 13 — What the first programs missed (in progress)
+
+Three agents that didn't know Aura wrote nine programs with only its skill. All of them
+worked, and this is what they had to work around.
+
+Library and fixes, designed in D30:
+
+- [x] `%`, the order of strings, `sort`, `remove` and slices, in every stage and in
+      contracts
+- [x] Long conditions that break at `and` and `or`
+- [x] Facts that the verifier missed about `split(s, "")` and the length of a list
+- [x] The gaps in the skill
+
+Next, each with its own design:
+
+- [ ] Records: values with named fields
+- [ ] Conditions with a name, to use in several contracts
+- [ ] The same trial again, with other agents and other programs
+
 ## Known problems
 
 - [ ] In the REPL, deep recursion inside nested blocks and expressions can
@@ -194,12 +213,14 @@ Designed in D28:
 
 Things worth considering later, no commitment:
 
-- User-defined types / structs
 - Pattern matching
 - A module / import system
 - Recursion with termination proofs
-- Slices, removing items from a list or keys from a map
-- Ordering strings, upper and lower case, removing spaces
+- `words(s)`: the parts between spaces, however many there are
+- Upper and lower case, removing spaces
+- Sorting by something else than the item itself, once there are records
+- "If a then b" in clauses, and counting items in them
+- Showing in `E406` the values before the turn that breaks the invariant
 - Files, and the arguments of the command
 - Joining strings where they are: `s = s + t` in a loop copies `s` each time
 - Knowing without an invariant that `xs[i] = v` keeps the length of `xs`

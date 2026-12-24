@@ -2,6 +2,7 @@
 //! and reads the answers. Aura only needs it when there is something to
 //! prove.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Write};
 use std::process::{Command, Stdio};
 
@@ -18,8 +19,9 @@ pub struct Question {
     pub goal: String,
     /// How much work it is worth.
     pub effort: u32,
-    /// The terms to evaluate in a counterexample.
-    pub values: Vec<String>,
+    /// The terms to evaluate in a counterexample, and whether each one is a
+    /// string.
+    pub values: Vec<(String, bool)>,
 }
 
 pub enum Answer {
@@ -39,17 +41,34 @@ pub fn ask(questions: &[Question]) -> Result<Vec<Answer>, String> {
     for (i, (question, texts)) in simple.iter().enumerate() {
         // Without knowing what joining does, only a proof means something.
         let joins = question.script.contains("(join ") || question.goal.contains("(join ");
-        if joins && !matches!(answers[i], Answer::Proven) {
+        let fine = match &mut answers[i] {
+            Answer::Proven => true,
+            _ if joins => false,
+            Answer::Refuted(values) => {
+                name_texts(values, texts, questions[i].values.iter().map(|(_, string)| *string).collect())
+            }
+            Answer::Unknown => true,
+        };
+        if !fine {
             again.push(i);
-        } else if let Answer::Refuted(values) = &mut answers[i] {
-            name_texts(values, texts);
         }
     }
-    let second: Vec<&Question> = again.iter().map(|&i| &questions[i]).collect();
+    let second: Vec<Question> = again.iter().map(|&i| with_strings(&questions[i])).collect();
+    let second: Vec<&Question> = second.iter().collect();
     for (i, answer) in again.into_iter().zip(ask_together(&second)?) {
         answers[i] = answer;
     }
     Ok(answers)
+}
+
+/// The question as it is, with Z3's strings.
+fn with_strings(question: &Question) -> Question {
+    Question {
+        script: format!("(define-fun text_ ((t String)) Bool true)\n{}", question.script),
+        goal: question.goal.clone(),
+        effort: question.effort,
+        values: question.values.clone(),
+    }
 }
 
 /// The same question with a type `Text` in the place of Z3's strings, and the
@@ -57,28 +76,53 @@ pub fn ask(questions: &[Question]) -> Result<Vec<Answer>, String> {
 ///
 /// Z3's theory of strings goes round in circles with lists and maps of them,
 /// and all that most clauses do with a string is to ask if it is another one.
-/// For that, a type of which nothing is known gives the same answers.
+/// For that, a type of which nothing is known gives the same answers. When it
+/// asks which one goes first, a string is a number that says so (D30).
 fn without_texts(question: &Question) -> (Question, Vec<String>) {
     let mut texts = Vec::new();
     let goal = replace_texts(&question.goal, &mut texts);
     let script = replace_texts(&question.script, &mut texts);
-    let mut values: Vec<String> = question.values.iter().map(|v| replace_texts(v, &mut texts)).collect();
+    let mut values: Vec<(String, bool)> =
+        question.values.iter().map(|(v, string)| (replace_texts(v, &mut texts), *string)).collect();
+    let ordered = [&script, &goal].iter().any(|text| text.contains("(before ") || text.contains("(upto "));
     let mut before = String::new();
     if script.contains("Text") || !texts.is_empty() {
-        before.push_str("(declare-sort Text 0)\n(declare-fun join (Text Text) Text)\n");
         let names: Vec<String> = (0..texts.len()).map(|i| format!("text_{}", i)).collect();
+        before.push_str(if ordered { ORDER } else { "(declare-sort Text 0)\n(define-fun text_ ((t Text)) Bool true)\n" });
+        before.push_str("(declare-fun join (Text Text) Text)\n");
         for name in &names {
             before.push_str(&format!("(declare-const {} Text)\n", name));
         }
-        if names.len() > 1 {
+        if ordered {
+            let mut known: Vec<(String, &str)> = vec![(String::new(), "0")];
+            known.extend(texts.iter().map(|text| content(text)).zip(names.iter().map(String::as_str)));
+            known.sort();
+            for pair in known.windows(2) {
+                let same = pair[0].0 == pair[1].0;
+                before.push_str(&format!("(assert ({} {} {}))\n", if same { "=" } else { "<" }, pair[0].1, pair[1].1));
+            }
+        } else if names.len() > 1 {
             before.push_str(&format!("(assert (distinct {}))\n", names.join(" ")));
         }
         // Their values too: the model gives every string a made-up name.
         if !values.is_empty() {
-            values.extend(names);
+            values.extend(names.into_iter().map(|name| (name, true)));
         }
     }
     (Question { script: before + &script, goal, values, effort: question.effort }, texts)
+}
+
+/// A string as its place in the order. The empty one is the first, 0.
+const ORDER: &str = "\
+(define-sort Text () Int)
+(define-fun text_ ((t Text)) Bool (<= 0 t))
+(define-fun before ((a Text) (b Text)) Bool (< a b))
+(define-fun upto ((a Text) (b Text)) Bool (<= a b))
+";
+
+/// What a string of a formula says.
+fn content(text: &str) -> String {
+    unescape(&text[1..text.len() - 1].replace("\"\"", "\""))
 }
 
 /// Replace every string and every mention of their type in a formula.
@@ -104,6 +148,8 @@ fn replace_texts(formula: &str, texts: &mut Vec<String>) -> String {
         match word {
             "String" => out.push_str("Text"),
             "str.++" => out.push_str("join"),
+            "str.<" => out.push_str("before"),
+            "str.<=" => out.push_str("upto"),
             _ if c == '"' => {
                 let i = texts.iter().position(|text| text == word).unwrap_or_else(|| {
                     texts.push(word.to_string());
@@ -119,13 +165,33 @@ fn replace_texts(formula: &str, texts: &mut Vec<String>) -> String {
 }
 
 /// Turn the names that the model makes up (`Text!val!3`) into strings: the
-/// ones the question mentions, or "a", "b" and so on.
-fn name_texts(values: &mut Vec<String>, texts: &[String]) {
-    let made_up = values.split_off(values.len().saturating_sub(texts.len()));
+/// ones the question mentions, or "a", "b" and so on. `strings` says which values
+/// are strings. After them come the names of `texts`. If the order matters each
+/// name is a number, and it fails if there are no strings in that order.
+fn name_texts(values: &mut Vec<String>, texts: &[String], strings: Vec<bool>) -> bool {
+    if strings.is_empty() {
+        return true;
+    }
+    let made_up = values.split_off(strings.len());
+    let found = values.iter_mut().zip(strings).filter(|(_, string)| *string).map(|(value, _)| value);
+    let found: Vec<&mut String> = found.collect();
+    if found.is_empty() {
+        return true;
+    }
+    if found.iter().all(|value| value.parse::<i128>().is_ok()) {
+        let known = made_up.iter().cloned().zip(texts.iter().map(|text| content(text)));
+        let Some(names) = in_order(&found, known.collect()) else { return false };
+        for value in found {
+            if let Some(text) = value.parse().ok().and_then(|place: i128| names.get(&place)) {
+                *value = crate::contract::quoted(text);
+            }
+        }
+        return true;
+    }
     let mut names: Vec<(String, String)> = made_up
         .into_iter()
         .zip(texts)
-        .map(|(name, text)| (name, literal(&Sexp::Str(text[1..text.len() - 1].replace("\"\"", "\"")))))
+        .map(|(name, text)| (name, crate::contract::quoted(&content(text))))
         .collect();
     let mut unused = (0..).map(|n: u32| {
         let letter = char::from(b'a' + (n % 26) as u8);
@@ -134,7 +200,7 @@ fn name_texts(values: &mut Vec<String>, texts: &[String]) {
             round => format!("\"{}{}\"", letter, round),
         }
     });
-    for value in values.iter_mut().filter(|value| value.starts_with("Text!val!")) {
+    for value in found {
         let known = names.iter().find(|(name, _)| name == value).map(|(_, text)| text.clone());
         *value = known.unwrap_or_else(|| {
             let text = unused
@@ -144,6 +210,40 @@ fn name_texts(values: &mut Vec<String>, texts: &[String]) {
             text
         });
     }
+    true
+}
+
+/// A string for each place in the order. `known` has the ones that the question
+/// mentions, with their places.
+fn in_order(places: &[&mut String], known: Vec<(String, String)>) -> Option<BTreeMap<i128, String>> {
+    let mut names = BTreeMap::from([(0, String::new())]);
+    for (place, text) in known {
+        names.insert(place.parse().ok()?, text);
+    }
+    let mut unknown: BTreeSet<i128> = places.iter().filter_map(|place| place.parse().ok()).collect();
+    unknown.retain(|place| !names.contains_key(place));
+    while let Some(&first) = unknown.first() {
+        let (_, low) = names.range(..first).next_back()?;
+        let high = names.range(first..).next().map(|(place, text)| (*place, text.clone()));
+        let between: Vec<i128> = match &high {
+            Some((end, _)) => unknown.range(..end).copied().collect(),
+            None => unknown.iter().copied().collect(),
+        };
+        // What goes between two strings starts like the first one.
+        let new = [('a', 26), ('A', 26), ('0', 10), (' ', 8)].into_iter().find_map(|(first, size)| {
+            let letter = |n: usize| char::from(first as u8 + (n % size) as u8);
+            let name = |n: usize| match between.len() <= size {
+                true => format!("{}{}", low, letter(n)),
+                false => format!("{}{}{}", low, letter(n / size), letter(n)),
+            };
+            let new: Vec<String> = (0..between.len()).map(name).collect();
+            let fits = high.as_ref().is_none_or(|(_, high)| new.last() < Some(high));
+            (fits && between.len() <= size * size).then_some(new)
+        })?;
+        unknown.retain(|place| !between.contains(place));
+        names.extend(between.into_iter().zip(new));
+    }
+    Some(names)
 }
 
 /// Several `z3` at once when there is much to ask. Each question starts from
@@ -181,7 +281,8 @@ fn ask_z3(questions: &[&Question]) -> Result<Vec<Answer>, String> {
             question.effort, TIMEOUT, question.script, question.goal
         ));
         if !question.values.is_empty() {
-            script.push_str(&format!("(get-value ({}))\n", question.values.join(" ")));
+            let terms: Vec<&str> = question.values.iter().map(|(term, _)| term.as_str()).collect();
+            script.push_str(&format!("(get-value ({}))\n", terms.join(" ")));
         }
     }
     let output = run(script)?;

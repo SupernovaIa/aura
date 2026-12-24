@@ -99,6 +99,12 @@ pub enum ExprKind {
         list: Box<Expr>,
         index: Box<Expr>,
     },
+    /// `list[start..end]`
+    Slice {
+        list: Box<Expr>,
+        start: Box<Expr>,
+        end: Box<Expr>,
+    },
     /// `{ ... }`: a new scope; evaluates to its last expression (D2).
     Block(Vec<Expr>),
     /// `if cond { ... } else { ... }`. Without `else`, evaluates to `nil`.
@@ -276,7 +282,7 @@ pub enum UnaryOp {
     Not,    // not x
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LogicalOp {
     And,
     Or,
@@ -289,6 +295,7 @@ pub enum BinaryOp {
     Mul,
     Div,      // /  (true division)
     FloorDiv, // // (floor division)
+    Mod,      // %  (its remainder)
     Equal,
     NotEqual,
     Less,

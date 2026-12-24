@@ -101,6 +101,7 @@ fn code(condition: If) -> u8 {
 /// The instructions with a number inside, by the digit that tells them apart.
 const ADD: R = 0;
 const SUB: R = 5;
+const AND: R = 4;
 const XOR: R = 6;
 const CMP: R = 7;
 
@@ -382,6 +383,43 @@ impl Asm {
         self.asr(RDX, RDX, 63);
         self.adds(RAX, RAX, RDX);
         self.mov(d, RAX);
+    }
+
+    /// `d = a % b`, with the sign of `b` (D30). It works with every number but 0.
+    pub fn floor_mod(&mut self, d: R, a: R, b: R) {
+        let (divide, done) = (self.label(), self.label());
+        // Nothing is ever left, and the machine fails with the smallest number.
+        self.number(RDX, 0);
+        self.cmp_const(b, -1);
+        self.b_if(If::NotEqual, divide);
+        self.b(done);
+        self.land(divide);
+        self.divide(a, b);
+        self.cbz(RDX, done);
+        self.mov(RAX, RDX);
+        self.regs(INT, &[0x31], b, RAX);
+        self.cmp_const(RAX, 0);
+        self.b_if(If::GreaterEqual, done);
+        self.adds(RDX, RDX, b);
+        self.land(done);
+        self.mov(d, RDX);
+    }
+
+    /// The same, with `k > 0`.
+    pub fn floor_mod_const(&mut self, d: R, a: R, k: i32) {
+        if k.count_ones() == 1 {
+            // What is left are the lowest bits, also with a negative `a`.
+            self.mov(d, a);
+            return self.with_number(AND, d, k - 1);
+        }
+        let done = self.label();
+        self.number(B, i64::from(k));
+        self.divide(a, B);
+        self.cmp_const(RDX, 0);
+        self.b_if(If::GreaterEqual, done);
+        self.adds(RDX, RDX, B);
+        self.land(done);
+        self.mov(d, RDX);
     }
 
     /// `d = a >> k`, keeping the sign.

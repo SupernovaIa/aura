@@ -140,6 +140,24 @@ impl Table {
         self.values.len() - 1
     }
 
+    /// Take out the pair at this place. The ones after it move one back.
+    pub fn remove(&mut self, place: usize) {
+        fn shift<K: Eq + std::hash::Hash>(places: &mut HashMap<K, usize, Quick>, gone: usize) {
+            places.retain(|_, place| *place != gone);
+            places.values_mut().filter(|place| **place > gone).for_each(|place| *place -= 1);
+        }
+        match &mut self.places {
+            Places::Numbers(places) => shift(places, place),
+            Places::Texts(places) => shift(places, place),
+        }
+        for list in [&mut self.keys, &mut self.values] {
+            match list {
+                Object::Numbers(_) => drop(list.numbers_mut().remove(place)),
+                _ => drop(list.objects_mut().remove(place)),
+            }
+        }
+    }
+
     /// The same pairs, in any order.
     pub fn equals(&self, other: &Table, floats: bool) -> bool {
         self.keys.len() == other.keys.len()

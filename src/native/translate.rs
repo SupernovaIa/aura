@@ -114,6 +114,7 @@ fn calls(instr: Instr) -> Calls {
     match instr {
         Int(..) | Float(..) | Move(..) | ToFloat(..) | Add(..) | Sub(..) | Mul(..)
         | FloorDiv(..) | Negate(..) | AddConst(..) | MulConst(..) | FloorDivConst(..)
+        | Mod(..) | ModConst(..)
         | AddFloat(..) | SubFloat(..) | MulFloat(..) | DivFloat(..) | FloorDivFloat(..)
         | NegateFloat(..) | Equal(..) | NotEqual(..) | Less(..) | LessEqual(..)
         | EqualFloat(..) | LessFloat(..) | LessEqualFloat(..) | Not(..) | Return(..)
@@ -470,6 +471,20 @@ impl Translator<'_> {
                 } else {
                     self.asm.floor_div_const(to, a, k);
                 }
+                self.put_int(d, to);
+            }
+            Instr::Mod(d, a, b) => {
+                let (a, b) = (self.int(a, A), self.int(b, B));
+                let (zero, back) = self.detour(Rare::Fail(Failed::DivisionByZero), pc);
+                self.asm.cbz(b, zero);
+                self.asm.land(back);
+                let to = self.int_for(d);
+                self.asm.floor_mod(to, a, b);
+                self.put_int(d, to);
+            }
+            Instr::ModConst(d, a, k) => {
+                let (a, to) = (self.int(a, A), self.int_for(d));
+                self.asm.floor_mod_const(to, a, k);
                 self.put_int(d, to);
             }
 

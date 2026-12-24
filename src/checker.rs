@@ -478,6 +478,24 @@ impl Checker {
                 let list_ty = self.expr(list, true);
                 self.place(list_ty, index, list.span)
             }
+            ExprKind::Slice { list, start, end } => {
+                let list_ty = self.typed(list, true, wanted);
+                self.expect_int(start, "Where a slice starts");
+                self.expect_int(end, "Where a slice ends");
+                match list_ty {
+                    Ty::List(_) => list_ty,
+                    ty if ty.is_open() => ty,
+                    ty => {
+                        let message = format!("Only a list has slices, and this is {}", ty.a());
+                        let mut error = Diagnostic::new(Code::E218, list.span, message);
+                        if ty == Ty::String {
+                            error = error.with_help("split it first: `split(s, \"\")` gives its characters");
+                        }
+                        self.error(error);
+                        Ty::Unknown
+                    }
+                }
+            }
             ExprKind::Quantifier { all, header, body } => {
                 if !self.in_clause {
                     let keyword = if *all { "forall" } else { "exists" };
@@ -680,7 +698,8 @@ impl Checker {
         let texts = Type::list(Type::String);
         let (count, result) = match name {
             "len" | "int" => (1, Ty::Int),
-            "keys" => (1, Ty::Unknown),
+            "keys" | "sort" => (1, Ty::Unknown),
+            "remove" => (2, Ty::Unknown),
             "str" => (1, Ty::String),
             "float" => (1, Ty::Float),
             "is_int" | "is_float" => (1, Ty::Bool),
@@ -701,6 +720,9 @@ impl Checker {
                 format!("'{}' takes {} argument{}, got {}", name, count, s, args.len()),
             ));
             return result;
+        }
+        if let ("remove", [from, what]) = (name, types.as_slice()) {
+            return self.remove(*from, *what, args);
         }
         for (i, (ty, arg)) in types.into_iter().zip(args).enumerate() {
             if ty.is_open() {
@@ -725,6 +747,8 @@ impl Checker {
                     arg.span,
                     format!("`keys` takes a map, and this is {}", ty.a()),
                 )),
+                ("sort", _, Ty::List(Type::Int | Type::Float | Type::String)) => return ty,
+                ("sort", ..) => self.takes(name, "a list of Int, Float or String", ty, arg.span),
                 ("str", _, Ty::Nil) => self.takes(name, "a value", ty, arg.span),
                 ("str", ..)
                 | ("int", _, Ty::String | Ty::Float)
@@ -739,6 +763,28 @@ impl Checker {
             }
         }
         result
+    }
+
+    /// `remove(map, key)` or `remove(list, index)`.
+    fn remove(&mut self, from: Ty, what: Ty, args: &[Expr]) -> Ty {
+        match from {
+            Ty::Map((key, _)) => self.expect_key(what, *key, args[1].span),
+            Ty::List(_) if what.fits(Ty::Int) => {}
+            Ty::List(_) => self.error(
+                Diagnostic::new(
+                    Code::E219,
+                    args[1].span,
+                    format!("An index must be an Int, found {}", what.a()),
+                )
+                .with_help("`remove` takes the position of the item, not the item"),
+            ),
+            ty if ty.is_open() => {}
+            ty => {
+                self.takes("remove", "a list or a map", ty, args[0].span);
+                return Ty::Unknown;
+            }
+        }
+        from
     }
 
     fn takes(&mut self, name: &str, what: &str, found: Ty, span: Span) {
@@ -1042,12 +1088,14 @@ impl Checker {
             Add if matches!(left, Ty::List(_)) && left == right => left,
             Add | Sub | Mul | FloorDiv if numbers => promoted,
             Div if numbers => Ty::Float,
-            Add | Sub | Mul | Div | FloorDiv => {
+            Mod if left == Ty::Int && right == Ty::Int => Ty::Int,
+            Add | Sub | Mul | Div | FloorDiv | Mod => {
                 let verb = match op {
                     Add => "add",
                     Sub => "subtract",
                     Mul => "multiply",
                     Div => "divide",
+                    Mod => "take the remainder of",
                     _ => "floor-divide",
                 };
                 let mut error = Diagnostic::new(
@@ -1061,12 +1109,16 @@ impl Checker {
                     error = error.with_help("to add one item, put it in a list: `xs + [item]`");
                 } else if matches!(op, Add) && (left == Ty::String || right == Ty::String) {
                     error = error.with_help("to join it to a String, convert it: `str(x)`");
+                } else if matches!(op, Mod) && numbers {
+                    error = error.with_help("`%` works between two Ints");
                 }
                 self.error(error);
                 Ty::Unknown
             }
             Equal | NotEqual if left == right || numbers => Ty::Bool,
-            Less | LessEqual | Greater | GreaterEqual if numbers => Ty::Bool,
+            Less | LessEqual | Greater | GreaterEqual if numbers || left == Ty::String && right == left => {
+                Ty::Bool
+            }
             Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual => {
                 let symbol = match op {
                     Equal => "==",
@@ -1079,7 +1131,7 @@ impl Checker {
                 let help = if matches!(op, Equal | NotEqual) {
                     "values of different types are never equal"
                 } else {
-                    "only numbers can be ordered"
+                    "only two numbers or two Strings can be ordered"
                 };
                 self.error(
                     Diagnostic::new(
