@@ -1332,6 +1332,56 @@ as the program writes them.
 named conditions), matching on them, sorting from largest to smallest, and structs that contain
 themselves.
 
+### D32 — Predicates *(2026-12-24)*
+
+A predicate is a condition with a name, to use in contracts:
+
+```
+predicate ordered(xs: [Int]) {
+  forall i in 0..len(xs): forall j in i..len(xs): xs[i] <= xs[j]
+}
+
+fn insert(xs: [Int], x: Int) -> [Int]
+  requires ordered(xs)
+  ensures ordered(result)
+```
+
+One of the first programs written by an agent (D30) had to write out "this list is in order" six
+times. That is noise for whoever reads the contracts, which is the part of a program that
+has to be read, and one of the copies can be slightly different.
+
+**The word is `predicate`,** as in Dafny, which agents know. It isn't a kind of `fn`: a
+function is code that runs and can fail, loop or stop the program, and a clause is a formula (D19). Letting a
+clause call functions would need to prove first that they always end.
+
+**It holds one condition,** with everything a clause can have (D19) and other predicates. It sees
+only its parameters, it is always a `Bool`, so it doesn't say so, and it has no contract of its own. Two
+conditions are joined with `and`: on two lines, one of them could seem to be ignored.
+
+**It is used only where a condition is proven:** `requires`, `ensures`, `invariant`, `assert`
+and other predicates. Anywhere else it is an error (`E409`), as with `forall`: running one can go
+through a list many times, and nobody would see it in the code.
+
+**It can't use itself,** not even through another one (`E410`). Proving something about any depth
+needs induction, which Z3 doesn't do.
+
+**It means what it says, written there.** The verifier puts the condition in the place of its
+name, with the arguments in the place of the parameters. So it proves exactly the same as with the
+condition written out, and a condition that can't be worked out (`xs[i]` with an `i` out of range)
+fails where the predicate is used, as if it were written there. Its Ints have no limits, as in
+any clause. The alternative was to give it to the solver as a function with a definition: shorter
+questions, but the solver has to decide when to look inside, and gives up more often.
+
+**An error shows both.** The message has the clause as it is written, `ensures ordered(result)`, with
+the values that break it, and the help says what the predicate means.
+
+It is declared at the top level, before or after its use, and shares its names with functions and
+structs. When running, `aura run` leaves nothing of it, as with the contracts. The REPL works it out.
+
+*Left out for now:* names for numbers inside functions (`1000000000` written five times is the
+same problem, but in ordinary code too), conditions that a struct always meets, and saying which part of
+a predicate fails.
+
 ## Values (current)
 
 | Type    | Notes                                   |
@@ -1386,5 +1436,5 @@ Design decisions gate implementation. Milestones 2 (control flow, D15),
 collections: lists (D23) and maps (D24). Milestone 10 is the library (D26), and
 native code (D25, D27) is milestone 11. Milestone 12 is finding where a program can stop
 (D28). The second half of milestone 11, x86-64, is designed in D29. Milestone 13, what the
-first programs written by agents missed, starts with D30.
+first programs written by agents missed, is in D30, D31 and D32.
 See [roadmap.md](roadmap.md).
