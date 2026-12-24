@@ -105,7 +105,7 @@ for e in sort(expenses, amount) { print e.name }  # in order of one field
 # Text: `str` of anything; `int` and `float` of a String, asking first
 print "total: " + str(count)
 let n = if is_int("42") { int("42") } else { 0 }
-let parts = split("a,b", ",")  # ["a", "b"]; split(s, "") gives the characters
+let parts = split("a,b", ",")  # ["a", "b"]; split(s, "") gives the code points
 print join(parts, " and ")
 
 # The lines of the standard input, all at once: `aura run prog.aura < data.txt`
@@ -160,12 +160,14 @@ The rules that matter:
 - `+` adds numbers, or joins two strings or two lists. Nothing converts automatically:
   use `str(x)`, `int(x)` and `float(x)`.
 - `int(s)` takes only digits with an optional `-`; `float(s)` also a point and an
-  exponent. No spaces. `is_int(s)` is also false for a number that doesn't fit in 64 bits.
+  exponent. No spaces. `is_int(s)` is also false for a number that doesn't fit in 64 bits, and
+  true for `"-0"` and `"007"`: to refuse them, ask also for `str(int(s)) == s`.
   `int` of a Float drops its decimals.
 - `split` gives the empty parts too: `split("a  b", " ")` is `["a", "", "b"]`, and
   `split("", ",")` is `[""]`. Only `split("", "")` is empty.
-- `input()` gives the same list every time, without the ends of line (`\n` or `\r\n`). It
-  can't ask and wait for an answer.
+- `input()` gives the same list every time, without the ends of line (`\n` or `\r\n`). With no
+  input it is `[]`, and the end of the last line doesn't add an empty one. It can't ask and wait
+  for an answer.
 - Functions live at the top level only, in any order (a call may come before
   the declaration). A function sees its parameters and the other functions,
   never variables declared outside it. Parameters are immutable. Calls are
@@ -192,6 +194,8 @@ The rules that matter:
 - `sort(es, amount)` sorts structs by one field, an `Int`, `Float` or `String`. Those with the same
   value keep their order, so to sort by age and then by name inside each age:
   `sort(sort(ps, name), age)`. The field is written as it is, never in quotes or in a variable.
+- To sort a number from largest to smallest, give the struct a field with the number negated
+  and sort by it. Going through the result from its end also reverses those with the same value.
 - A map key is an `Int`, a `String` or a `Bool`. Keys keep the order they were
   added in. `keys(m)` is a list, and the only way to go through a map; for another order,
   `sort(keys(m))`. `in` works on maps, not on lists.
@@ -255,6 +259,9 @@ fn first_half(xs: [Int]) -> [Int]
   it as a step when the solver gives up (`E408`).
 - `exists` is the hardest for the solver. If it gives up on one, say where the item is
   (`xs[at] == x`) instead of that it is somewhere.
+- When items move by a distance that isn't fixed, give it a name and say where each one is now
+  before asking for more: `let shift = first + 1 - next`, and then
+  `assert forall k in next..len(old): new[k + shift] == old[k]`.
 - When every item moves one place, say it from the side that you will read later, or from
   both: `out[k + 1] == xs[k]` and `out[k] == xs[k - 1]`. Building the list with slices needs
   no loop:
@@ -349,7 +356,7 @@ that aren't true just to silence it.
 
 ## Not in Aura yet
 
-Sorting from largest to smallest (go through the result from its end), upper and lower case, files, command arguments, function
+Sorting from largest to smallest, upper and lower case, files, command arguments, function
 values, methods, types with several shapes, `match` and modules don't exist. Don't invent them: if
 a task needs one, say so.
 

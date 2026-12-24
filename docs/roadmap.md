@@ -209,9 +209,18 @@ Predicates, designed in D32:
 - [x] Errors that say what they mean
 - [x] Random programs with clauses moved to predicates, which must give the same
 
-Next:
+The same trial again, with three other agents and nine other programs:
 
-- [ ] The same trial again, with other agents and other programs
+- [x] All nine worked. The three agents used structs and predicates without being asked, and
+      nobody needed parallel lists or repeated a condition
+- [x] A question that Z3 refused, when a clause was about only one field of a struct
+
+Next, what the second trial missed:
+
+- [ ] `E408` that says what is missing: the loop with no invariant about a variable, or the
+      call whose contract says nothing, instead of always asking for an `assert`
+- [ ] A clause already proven settles the same clause written again
+- [ ] The values before the turn that breaks an invariant, in `E406`
 
 ## Known problems
 
@@ -227,14 +236,18 @@ Things worth considering later, no commitment:
 - Names for numbers that functions can see, such as a limit used in several contracts
 - Conditions that every value of a struct meets
 - Saying which part of a predicate fails
-- Pattern matching
+- Values that can be missing, types with several shapes, and pattern matching
 - A module / import system
 - Recursion with termination proofs
 - `words(s)`: the parts between spaces, however many there are
 - Upper and lower case, removing spaces
 - Sorting from largest to smallest
 - "If a then b" in clauses, and counting items in them
-- Showing in `E406` the values before the turn that breaks the invariant
+- A copy of a struct with some fields changed
+- Faster lists of structs: copying one costs about ten times more than one of `Int`s, because
+  each struct is on its own in memory
+- A limit on the lines of `input()`, so that counting them can't overflow for `--stops`
+- What `int` gives for a text of digits, in contracts: never negative without a `-`
 - Files, and the arguments of the command
 - Joining strings where they are: `s = s + t` in a loop copies `s` each time
 - Knowing without an invariant that `xs[i] = v` keeps the length of `xs`

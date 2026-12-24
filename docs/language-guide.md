@@ -463,7 +463,8 @@ it can't be the key of a map, and it can't contain itself, not even inside a lis
 
 ## Input
 
-`input()` gives the lines of the standard input, as a list of `String`s:
+`input()` gives the lines of the standard input, as a list of `String`s. With no input the list
+is empty:
 
 ```aura
 var sum = 0
