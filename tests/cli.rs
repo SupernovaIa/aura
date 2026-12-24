@@ -223,3 +223,19 @@ fn check_accepts_a_program_that_never_stops() {
     assert_eq!(text(&out.stderr), "");
     assert_eq!(out.status.code(), Some(0));
 }
+
+#[test]
+fn the_repl_points_to_the_line_of_an_earlier_input() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aura"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = b"fn f(x: Int) -> Int\n  ensures result > x\n{ x }\nf(1)\n1 + \"a\"\n";
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let errors = text(&child.wait_with_output().unwrap().stderr);
+    assert!(errors.contains("<repl>:2:11\n  |\n2 |   ensures result > x\n"), "{errors}");
+    // And to the last one, counting from the start of the session.
+    assert!(errors.contains("<repl>:5:1\n  |\n5 | 1 + \"a\"\n"), "{errors}");
+}

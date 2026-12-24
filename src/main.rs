@@ -263,6 +263,9 @@ fn run_repl() {
     let mut interpreter = Interpreter::new();
     let stdin = io::stdin();
     let mut source = String::new();
+    // Everything run so far. An error can be in a function of an earlier
+    // input, so the lines are numbered through the whole session.
+    let mut session = String::new();
 
     loop {
         // A block left open keeps reading lines until its braces close.
@@ -293,12 +296,14 @@ fn run_repl() {
             continue;
         }
 
-        match run(&source, &mut interpreter) {
+        let numbered = "\n".repeat(session.lines().count()) + &source;
+        session.push_str(&source);
+        match run(&numbered, &mut interpreter) {
             // Echo the value of a bare expression; `print`, `let` and the
             // like evaluate to nil and stay quiet.
             Ok(Value::Nil) => {}
             Ok(value) => println!("{}", value),
-            Err(diagnostics) => eprint!("{}", diagnostic::render(&diagnostics, "<repl>", &source)),
+            Err(diagnostics) => eprint!("{}", diagnostic::render(&diagnostics, "<repl>", &session)),
         }
         source.clear();
     }
