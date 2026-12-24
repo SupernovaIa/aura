@@ -2563,3 +2563,4 @@ pub fn assignments(expr: &Expr, found: &mut Vec<String>) {
 fn indexed(list: Expr, index: &Expr, span: Span) -> Expr {
     let (list, index) = (Box::new(list), Box::new(index.clone()));
     Expr::new(ExprKind::Index { list, index }, span)
+}
