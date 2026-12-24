@@ -1211,7 +1211,7 @@ On Apple Silicon nothing changed: programs run as many instructions as before.
 
 Three agents that had never seen Aura wrote nine programs with only its skill. All nine
 worked. This is the first part of what they had to work around: `%`, ordering strings,
-sorting, removing and slices, and two mistakes in the tools. Records and named
+sorting, removing and slices, and two mistakes in the tools. Structs and named
 conditions, which they missed more, come later and each with its own design.
 
 **`%` is the remainder of `//`.** `a == a // b * b + a % b` always holds, so the result has the
@@ -1228,7 +1228,7 @@ and it is the same on every machine. It isn't how a dictionary sorts `"Ñ"`.
 `String`; a NaN stops the program, as comparing it does. A clause can use it. What the
 verifier knows about the result: it is in order, and it has the items of `xs`, each one
 as many times. Sorting by something else (the amount of an expense) waits for
-records: today what is sorted is a number or a text, with nothing attached.
+structs (D31): today what is sorted is a number or a text, with nothing attached.
 
 **`remove(m, k)`** gives the map without that key, and **`remove(xs, i)`** the list without the
 item at that position. As when reading, a key or a position that isn't there stops the
@@ -1267,6 +1267,71 @@ character and that there is at least one unless `s` is empty: it gave counterexa
 happen. `--stops` said that `len(xs) + 1` can overflow, with a list that fits in no memory: now it
 knows that a list takes 8 bytes for each item, and never more than 2^63. And when it
 can't decide whether a number overflows, the advice now says first that it may be real.
+
+### D31 — Structs *(2026-12-24)*
+
+A struct is a value with named fields, each one with its type:
+
+```
+struct Expense {
+  name: String
+  amount: Int
+}
+
+var e = Expense(name: "bread", amount: 3)
+e.amount = 4
+print e  # Expense(name: "bread", amount: 4)
+```
+
+It is what the first agents missed most (D30). Without it, a function that finds a value and
+where it ends returned `[value, position]`, and a list of expenses was two lists that nothing
+kept together.
+
+**The word is `struct`,** as in Rust, Go, C and Swift. Swift's is almost this one: it is made in
+the same way and it is a value. `record` would suggest Java's, which can't change.
+
+**It is a value**, like a list (D23): a copy is independent, a function can't change its caller's,
+and only a `var` can change. `e.amount = 4`, `es[i].amount = 4` and `a.b.c = 4` change what is
+inside.
+
+**Making one takes every field, with its name.** There are no default values, and no making it by
+position: in `Transfer("ana", "luis", 50)` nothing says who pays, and swapping two fields of the
+same type goes unnoticed. The names can go in any order, since they say it all. The values are
+worked out in the order they are written.
+
+**Declaring one** is for the top level only, before or after its use, as with functions. Fields go one per
+line; a comma after each one is also accepted, and `aura fmt` removes it. There has to be at least one,
+and none can be `nil`. A field can hold a list, a map or another struct, but a struct can't hold itself, not
+even inside a list: contracts about it would need to talk about any depth. That waits until
+something needs trees.
+
+**Operations.** `==` compares field by field, `str` and `print` write it as the program does,
+and lists and maps can hold structs. A struct isn't ordered with `<`, and can't be the key of a map. There
+are no methods: `area(r)`, as always.
+
+**`sort(es, amount)`** sorts a list of structs by one field, an `Int`, a `Float` or a `String`.
+Those with the same value keep the order they had, so sorting by name and then by amount
+sorts by both. The second argument is the name of a field, never a variable; it is the only
+place in Aura where a name means that. The alternatives were a function as a value, which Aura doesn't have
+(D16), or the name inside a string, which looks like data.
+
+**In contracts**, a field is used as in the code: `ensures result.amount >= 0`,
+`forall e in es: e.amount > 0`. It always exists, so there is nothing to prove before reading
+it. Making one also works in a clause.
+
+**A loop forgets only the fields that it changes.** If its body only has `e.amount = ...`,
+everything else about `e` is still known after the loop, with no invariant.
+
+**In the solver** a struct is a datatype with one constructor. Two are equal if their fields are, each
+with the equality of its type, so a NaN is still different from itself. A counterexample shows them
+as the program writes them.
+
+**When running**, a struct is one block with its fields, shared until someone changes it, like a
+list.
+
+*Left out for now:* default values, methods, conditions that a struct always meets (they come after
+named conditions), matching on them, sorting from largest to smallest, and structs that contain
+themselves.
 
 ## Values (current)
 

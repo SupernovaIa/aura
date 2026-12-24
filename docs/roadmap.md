@@ -198,7 +198,7 @@ Library and fixes, designed in D30:
 
 Next, each with its own design:
 
-- [ ] Records: values with named fields
+- [ ] Structs: values with named fields (D31)
 - [ ] Conditions with a name, to use in several contracts
 - [ ] The same trial again, with other agents and other programs
 
@@ -218,7 +218,7 @@ Things worth considering later, no commitment:
 - Recursion with termination proofs
 - `words(s)`: the parts between spaces, however many there are
 - Upper and lower case, removing spaces
-- Sorting by something else than the item itself, once there are records
+- Sorting from largest to smallest
 - "If a then b" in clauses, and counting items in them
 - Showing in `E406` the values before the turn that breaks the invariant
 - Files, and the arguments of the command
