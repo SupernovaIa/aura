@@ -1478,7 +1478,8 @@ is a plain `Int`: there is nothing to unwrap and no second name. What says it:
 An `ensures` says nothing inside its own function, which still has to make it true.
 
 It works for names and for their fields, `answer.steps`. An item of a list or the result of a call
-needs a name first. Changing a `var` forgets what was known of it, and a loop starts by
+needs a name first. A clause can't give names, and nothing changes while it is read, so there it works for
+items too: `xs[i] == nil or xs[i] > 0`. It has to be the same index, written the same way. Changing a `var` forgets what was known of it, and a loop starts by
 forgetting what its body changes.
 
 **An `Int` can go wherever an `Int?` is expected,** and so can `nil`. Not a `[Int]` where a `[Int?]` is.
@@ -1487,7 +1488,8 @@ The type is never guessed from a `nil`: `var best = nil` can't hold an `Int` lat
 
 **Operations.** `==` and `!=` compare two `T?`, or a `T?` and a `T`: `nil` is only equal to `nil`. `print`
 shows `nil`; `str` doesn't take it, because a text with a "nil" inside is almost always a mistake.
-Nothing inside a `T?` can be changed in place: copy it into a `var` and assign that.
+What is inside a `T?` can be changed in place where it surely isn't `nil`: `if lot != nil { lot.price = 3 }`.
+Not in an item, `lots[i].price`, which has no name: copy it into a `var` and assign that.
 
 **The known types come from the checker,** which writes down where a value becomes a `T?` and where
 one is read as a `T`. The interpreter needs neither: its values already know what they are.
@@ -1505,6 +1507,51 @@ where the program has just asked `k in m`, or the contract says so.
 *Rejected:* a type `Option` with `Some(x)` and `None`, which needs `match` to take the value out and
 gives everything two names. *Left out for now:* an operator with a value for when it is missing, `at ?? 0`
 (an `if` does it), and types with several shapes, with `match`, which would be for errors too.
+
+## D36 — Counterexamples with real texts
+
+`int`, `is_int`, `float`, `is_float`, `split` and `str` have no definition for the solver, only some facts
+(D26). It fills in the rest as it likes, so a counterexample could be impossible:
+
+```
+error[E404]: 'price' can break its `ensures result == nil or result <= 1000000` (result = 1000001) when text = "a"
+```
+
+In the third trial, two agents of three got one of these. One of them removed a contract that was true. The
+other had a real mistake, but with a value that said nothing about it.
+
+**A counterexample is checked with the real functions.** When there is one, Aura asks again, with two more
+facts: each text is one of a few, and what the functions give for those is what they really
+give. If there is a case, it is real as far as those functions go, and that is the one shown. If not, the
+solver knows too little to say that the clause fails: it is `E408`, "every case it found is
+impossible", and not `E404`.
+
+**The texts to try come from the first case.** If it takes `text` for the number 1000001, `"1000001"` is
+tried; if it splits `line` into `"add"` and that, `"add 1000001"`. With them go a few usual ones (`""`, `"0"`,
+`"-1"`, `"a b"`) and the parts of all of them, up to 200. No text of more than a few characters would be
+found by trying.
+
+**More facts about numbers.** The clause above is true if the text has six characters at most, and
+now it can be proven. For a text with `is_int` whose characters the program also looks at:
+
+- with `n` characters, up to 18, the number is between `-10^(n-1)` and `10^n`;
+- it is negative only if it starts with `-`, and the rest are digits;
+- from 1 to 18 digits are always an `Int` that isn't negative.
+
+These facts are only there in questions that mention both `is_int` and `split(s, "")`, so the others are the same
+as before.
+
+**What it doesn't do.** `join` isn't checked, nor `int` of a Float, nor what is said of every item with a
+`forall`. There the hint still says that the values may be impossible. A case can also be impossible
+because of a loop or a call, whose contract says too little (D20).
+
+*Tested* with random clauses about two texts. What is proven has to be so for every text of a list, and every
+counterexample without that hint has to break the clause when it runs. Of 500, 74 were proven, 342
+had a real counterexample and in 84 the solver didn't know. In another run, it said 22 times that every case it
+found was impossible, and one of those clauses could fail.
+
+*Rejected:* giving Z3 the definition with its own `str.to_int`. Its theory of strings goes round in circles
+with lists (D30), which is where `split` leaves the text.
 
 ## Values (current)
 
@@ -1561,5 +1608,5 @@ Design decisions gate implementation. Milestones 2 (control flow, D15),
 collections: lists (D23) and maps (D24). Milestone 10 is the library (D26), and
 native code (D25, D27) is milestone 11. Milestone 12 is finding where a program can stop
 (D28). The second half of milestone 11, x86-64, is designed in D29. Milestone 13, what the
-first programs written by agents missed, is in D30 to D35.
+first programs written by agents missed, is in D30 to D36.
 See [roadmap.md](roadmap.md).
