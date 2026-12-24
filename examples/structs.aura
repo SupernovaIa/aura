@@ -1,0 +1,83 @@
+# D31 — structs: values with named fields
+
+struct Expense {
+  name: String
+  amount: Int
+}
+
+var bread = Expense(name: "bread", amount: 3)
+let copy = bread
+bread.amount = 4
+print bread          # Expense(name: "bread", amount: 4)
+print copy.amount    # 3: a copy is independent
+print bread == copy  # false
+
+# In lists, and sorted by one of their fields
+var expenses = [bread, Expense(name: "cheese", amount: 9), Expense(name: "apples", amount: 4)]
+expenses[1].amount = 8
+for e in sort(expenses, amount) {
+  print e.name + ": " + str(e.amount)  # bread: 4, apples: 4, cheese: 8
+}
+print sort(expenses, name)[0].name  # apples
+
+# What a function gives when it has two things to say
+struct Found {
+  at: Int
+  times: Int
+}
+
+# Where `x` is for the first time, and how many times it is there
+fn find(xs: [Int], x: Int) -> Found
+  ensures 0 <= result.at and result.at <= len(xs)
+  ensures result.times == 0 or result.at < len(xs) and xs[result.at] == x
+  ensures forall i in 0..result.at: xs[i] != x
+{
+  var found = Found(at: len(xs), times: 0)
+  for i, y in xs
+    invariant 0 <= found.at and found.at <= len(xs)
+    invariant found.times >= 0
+    invariant found.times == 0 and found.at == len(xs) or found.at < i and xs[found.at] == x
+    invariant forall k in 0..i: xs[k] != x or found.times > 0 and found.at <= k
+  {
+    if x == y {
+      if found.times == 0 { found.at = i }
+      found.times = found.times + 1
+    }
+  }
+  found
+}
+
+print find([5, 7, 5, 7, 7], 7)  # Found(at: 1, times: 3)
+
+# Structs inside others, and a promise about every field
+struct Account {
+  owner: String
+  money: Int
+}
+
+struct Bank {
+  accounts: [Account]
+  moves: Int
+}
+
+fn pay(bank: Bank, from: Int, to: Int, amount: Int) -> Bank
+  requires 0 <= from and from < len(bank.accounts)
+  requires 0 <= to and to < len(bank.accounts) and from != to
+  requires 0 <= amount and amount <= bank.accounts[from].money
+  ensures len(result.accounts) == len(bank.accounts)
+  ensures result.accounts[from].money == bank.accounts[from].money - amount
+  ensures result.accounts[to].money == bank.accounts[to].money + amount
+  ensures forall i in 0..len(bank.accounts): result.accounts[i].owner == bank.accounts[i].owner
+{
+  var new = bank
+  new.accounts[from].money = new.accounts[from].money - amount
+  new.accounts[to].money = new.accounts[to].money + amount
+  new.moves = new.moves + 1
+  new
+}
+
+let bank = Bank(
+  accounts: [Account(owner: "ana", money: 50), Account(owner: "luis", money: 10)],
+  moves: 0,
+)
+print pay(bank, 0, 1, 20).accounts

@@ -1,0 +1,38 @@
+# Particles that move and bounce, in a list of structs
+struct Particle {
+  x: Float
+  y: Float
+  dx: Float
+  dy: Float
+  bounces: Int
+}
+
+fn moved(p: Particle) -> Particle {
+  var new = p
+  new.x = new.x + new.dx
+  new.y = new.y + new.dy
+  if new.x < 0.0 or new.x > 100.0 {
+    new.dx = -new.dx
+    new.bounces = new.bounces + 1
+  }
+  if new.y < 0.0 or new.y > 100.0 {
+    new.dy = -new.dy
+    new.bounces = new.bounces + 1
+  }
+  new
+}
+
+var particles: [Particle] = []
+for i in 0..100 {
+  particles = particles + [
+    Particle(x: float(i), y: 50.0, dx: 1.5, dy: float(i % 7) - 3.0, bounces: 0),
+  ]
+}
+for turn in 0..2000 {
+  for i, p in particles { particles[i] = moved(p) }
+  for i in 0..len(particles) { particles[i].x = particles[i].x + 0.001 }
+}
+var bounces = 0
+for p in particles { bounces = bounces + p.bounces }
+print bounces
+print sort(particles, x)[0]

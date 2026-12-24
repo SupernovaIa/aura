@@ -54,6 +54,11 @@ fn error(source: &str) -> String {
     describe(&diagnostics(source))
 }
 
+/// Whether the REPL waits for more after this.
+fn more(source: &str) -> bool {
+    crate::needs_more(source, &Interpreter::new())
+}
+
 /// The code and the start of the only error a program gives.
 fn located(source: &str) -> (Code, usize, usize) {
     let found = diagnostics(source);
@@ -953,9 +958,9 @@ fn a_loop_without_invariants_keeps_its_brace_on_the_line() {
 
 #[test]
 fn the_repl_waits_for_a_loops_clauses_and_body() {
-    assert!(crate::needs_more("while i < 3\n"));
-    assert!(crate::needs_more("while i < 3\n  invariant i < 4\n"));
-    assert!(!crate::needs_more("while i < 3\nprint 1\n"));
+    assert!(more("while i < 3\n"));
+    assert!(more("while i < 3\n  invariant i < 4\n"));
+    assert!(!more("while i < 3\nprint 1\n"));
 }
 
 #[test]
@@ -1086,10 +1091,10 @@ fn quantifiers_are_checked_as_they_run() {
 
 #[test]
 fn the_repl_waits_for_a_list_to_close() {
-    assert!(crate::needs_more("let xs = [1,\n"));
-    assert!(crate::needs_more("let xs = [1\n"));
-    assert!(crate::needs_more("for x in [1]\n"));
-    assert!(!crate::needs_more("let xs = [1]\n"));
+    assert!(more("let xs = [1,\n"));
+    assert!(more("let xs = [1\n"));
+    assert!(more("for x in [1]\n"));
+    assert!(!more("let xs = [1]\n"));
 }
 
 #[test]
@@ -1181,9 +1186,9 @@ fn maps_in_contracts_as_they_run() {
 
 #[test]
 fn the_repl_waits_for_a_map_to_close() {
-    assert!(crate::needs_more("let m = [1: 2,\n"));
-    assert!(crate::needs_more("let m = [1:\n"));
-    assert!(!crate::needs_more("let m = [:]\n"));
+    assert!(more("let m = [1: 2,\n"));
+    assert!(more("let m = [1:\n"));
+    assert!(!more("let m = [:]\n"));
 }
 
 #[test]
@@ -1416,4 +1421,182 @@ fn reversed(xs: [Int]) -> [Int]
     let expected = format!("if {a}\n  and {b}\n  and {c}\n  and x\n{{\n  print 1\n}}\n");
     let got = formatted(&source);
     assert!(got == expected || !got.contains("\n{"), "{}", got);
+}
+
+// --- Structs (D31) ---
+
+/// A program that has this struct in its first four lines.
+fn with_expense(source: &str) -> String {
+    format!("struct Expense {{\n  name: String\n  amount: Int\n}}\n{}", source)
+}
+
+#[test]
+fn structs() {
+    let source = with_expense(
+        "var e = Expense(amount: 3, name: \"bread\")\nlet old = e\ne.amount = e.amount + 1\nprint e\nprint old.amount\nprint e == old\nprint old == Expense(name: \"bread\", amount: 3)\nprint str(e) + \"!\"",
+    );
+    assert_eq!(
+        output(&source),
+        "Expense(name: \"bread\", amount: 4)\n3\nfalse\ntrue\nExpense(name: \"bread\", amount: 4)!\n"
+    );
+    // The declaration can come later, and commas are fine.
+    assert_eq!(output("print P(x: 1, y: 2.5).y\nstruct P { x: Int, y: Float, }"), "2.5\n");
+    // The values are worked out as they are written.
+    let source = with_expense(
+        "var n = 0\nlet e = Expense(amount: { n = n + 1\n n }, name: { n = n * 10\n str(n) })\nprint e\nfn make(n: Int) -> Expense {\n  Expense(name: \"x\", amount: if n > 0 { n } else { return Expense(name: \"none\", amount: 0) })\n}\nprint make(2)\nprint make(-2)",
+    );
+    assert_eq!(
+        output(&source),
+        "Expense(name: \"10\", amount: 1)\nExpense(name: \"x\", amount: 2)\nExpense(name: \"none\", amount: 0)\n"
+    );
+    // A function can't change the one of its caller.
+    let source = with_expense("fn f(e: Expense) -> Expense {\n  var new = e\n  new.name = \"f\"\n  new\n}\nlet e = Expense(name: \"a\", amount: 1)\nprint f(e).name + e.name");
+    assert_eq!(output(&source), "fa\n");
+    // A field can be a keyword of the libraries, and a NaN isn't equal to itself.
+    assert_eq!(output("struct S {\n  len: Float\n}\nlet inf = 1e308 * 10.0\nlet s = S(len: inf - inf)\nprint s == s\nprint s != s"), "false\ntrue\n");
+}
+
+#[test]
+fn structs_inside_other_values() {
+    let source = "\
+struct Point {
+  x: Int
+  y: Int
+}
+struct Line {
+  from: Point
+  points: [Point]
+  names: [String: Point]
+}
+let p = Point(x: 1, y: 2)
+var line = Line(from: p, points: [p, p], names: [\"a\": p])
+line.from.x = 10
+line.points[1].y = 20
+line.points = line.points + [Point(x: 0, y: 0)]
+line.names[\"a\"].x = 30
+line.names[\"b\"] = p
+print line
+print p
+var lines = [line]
+lines[0].points[0].x = 7
+print lines[0].points[0]
+print line.points[0]
+print lines == [line]
+print (if true { line } else { lines[0] }).from.y
+";
+    let shown = "Line(from: Point(x: 10, y: 2), points: [Point(x: 1, y: 2), Point(x: 1, y: 20), Point(x: 0, y: 0)], names: [\"a\": Point(x: 30, y: 2), \"b\": Point(x: 1, y: 2)])";
+    let rest = "Point(x: 1, y: 2)\nPoint(x: 7, y: 2)\nPoint(x: 1, y: 2)\nfalse\n2\n";
+    assert_eq!(output(source), format!("{}\n{}", shown, rest));
+    assert_eq!(located(&source.replace("points[1].y", "points[2].y")).0, Code::E306);
+    assert_eq!(located(&source.replace("names[\"a\"].x", "names[\"z\"].x")).0, Code::E307);
+}
+
+#[test]
+fn sorting_by_a_field() {
+    // Those with the same value keep their order.
+    let source = "\
+struct P {
+  name: String
+  age: Int
+  size: Float
+}
+let ps = [P(name: \"b\", age: 2, size: 1.5), P(name: \"a\", age: 2, size: 0.5), P(name: \"c\", age: 1, size: 1.5)]
+fn names(ps: [P]) -> String {
+  var out: [String] = []
+  for p in ps { out = out + [p.name] }
+  join(out, \"\")
+}
+let age = 0
+print names(sort(ps, age))
+print names(sort(ps, name))
+print names(sort(ps, size))
+print names(sort(sort(ps, name), age))
+print names(ps)
+";
+    assert_eq!(output(source), "cba\nabc\nabc\ncab\nbac\n");
+    let nan = "struct P {\n  x: Float\n}\nlet inf = 1e308 * 10.0\nprint sort([P(x: 1.0), P(x: inf - inf)], x)";
+    assert_eq!(located(nan).0, Code::E305);
+}
+
+#[test]
+fn struct_mistakes() {
+    let e = "let e = Expense(name: \"a\", amount: 1)\n";
+    for (source, code, line, column) in [
+        ("print e.total", Code::E224, 6, 9),
+        ("print 3.name", Code::E224, 6, 9),
+        ("print Expense(name: \"a\")", Code::E225, 6, 7),
+        ("print Expense(\"a\", 1)", Code::E225, 6, 15),
+        ("print Expense(name: \"a\", amount: 1, amount: 1)", Code::E225, 6, 37),
+        ("print Expense(name: \"a\", amount: 1.0)", Code::E215, 6, 34),
+        ("e.amount = 2", Code::E207, 6, 1),
+        ("var v = e\nv.amount = \"x\"", Code::E209, 7, 12),
+        ("print e < e", Code::E204, 6, 7),
+        ("let m = [e: 1]", Code::E223, 6, 10),
+        ("print sort([e])", Code::E215, 6, 12),
+        ("print sort([e], total)", Code::E224, 6, 17),
+        ("print sort([1], amount)", Code::E215, 6, 12),
+        ("print sort([e], \"amount\")", Code::E214, 6, 7),
+        ("print e.show()", Code::E104, 6, 9),
+        ("print Expense", Code::E201, 6, 7),
+        ("print Expense{name: \"a\"}", Code::E106, 6, 14),
+        ("if true {\n  struct B {\n    x: Int\n  }\n}", Code::E109, 7, 3),
+        ("fn Expense() {}", Code::E213, 6, 4),
+        ("struct Expense {\n  x: Int\n}", Code::E213, 6, 8),
+        ("struct String {\n  x: Int\n}", Code::E213, 6, 8),
+        ("struct B {\n  x: Nil\n}", Code::E220, 7, 6),
+        ("struct B {\n  x: Int\n  x: Int\n}", Code::E110, 8, 3),
+        ("struct B {\n}", Code::E104, 7, 1),
+        ("struct B {\n  x: Int = 3\n}", Code::E105, 7, 10),
+        ("struct B {\n  next: [B]\n}", Code::E226, 7, 3),
+        ("struct B {\n  x: C\n}", Code::E111, 7, 6),
+    ] {
+        let source = with_expense(&format!("{}{}", e, source));
+        assert_eq!(located(&source), (code, line, column), "{}", source);
+    }
+    // Two that contain each other.
+    let found = diagnostics("struct A {\n  b: [B]\n}\nstruct B {\n  a: [Int: A]\n}");
+    assert!(found.len() == 2 && found.iter().all(|d| d.code == Code::E226), "{}", describe(&found));
+    // What someone who knows another language would write.
+    assert!(error("class A {\n  x: Int\n}").contains("`struct`"));
+    assert!(error("struct A {\n  x: Int\n}\nprint A {x: 1}").contains("`A(x: ...)`"));
+    assert!(error("var xs = [1]\nxs.append(2)").contains("`xs = xs + [item]`"));
+    assert!(error("print \"a,b\".split(\",\")").contains("`split(...)`"));
+}
+
+#[test]
+fn structs_in_contracts_as_they_run() {
+    let source = with_expense(
+        "fn add(e: Expense, n: Int) -> Expense\n  requires e.amount >= 0\n  ensures result == Expense(name: e.name, amount: e.amount + n)\n{\n  Expense(name: e.name, amount: if n == 7 { 0 } else { e.amount + n })\n}\nassert forall x in sort([Expense(name: \"a\", amount: 1)], amount): x.amount > 0\n",
+    );
+    output(&(source.clone() + "print add(Expense(name: \"a\", amount: 1), 2)"));
+    assert_eq!(located(&(source.clone() + "add(Expense(name: \"a\", amount: -1), 2)")).0, Code::E403);
+    assert_eq!(located(&(source.clone() + "add(Expense(name: \"a\", amount: 1), 7)")).0, Code::E404);
+    // An amount that doesn't fit in the field.
+    assert_eq!(located(&(source + "add(Expense(name: \"a\", amount: 9223372036854775807), 7)")).0, Code::E405);
+}
+
+#[test]
+fn structs_in_the_repl() {
+    let mut repl = Interpreter::capturing();
+    let mut run = |source: &str| crate::run(source, &mut repl).map_err(|e| e[0].code);
+    assert!(run("struct P {\n  x: Int\n}").is_ok());
+    assert!(run("var p = P(x: 1)").is_ok());
+    assert!(run("p.x = 2").is_ok());
+    assert!(run("fn f(p: P) -> Int { p.x }").is_ok());
+    assert_eq!(run("f(p)"), Ok(Value::Int(2)));
+    assert_eq!(run("struct P {\n  y: Int\n}"), Err(Code::E213));
+    assert_eq!(run("p.y"), Err(Code::E224));
+    assert!(more("let e = P(\n"));
+    assert!(!more("struct P { x: Int }\n"));
+}
+
+#[test]
+fn fmt_structs() {
+    let source = "struct  P{x:Int,y : [ Int:String ]  # why\n}\nlet p=P( y:[:],x:1 )\nvar q=p\nq . x=2\nprint sort( [p] ,x )[0] . x";
+    let expected = "struct P {\n  x: Int\n  y: [Int: String]  # why\n}\n\nlet p = P(y: [:], x: 1)\nvar q = p\nq.x = 2\nprint sort([p], x)[0].x\n";
+    assert_eq!(formatted(source), expected);
+    let text = "\"".to_string() + &"a".repeat(60) + "\"";
+    let source = format!("let p = P(name: {text}, other: {text})\nstruct P {{\n  # one\n  name: String\n\n  other: String\n}}");
+    let expected = format!("let p = P(\n  name: {text},\n  other: {text},\n)\n\nstruct P {{\n  # one\n  name: String\n");
+    assert!(formatted(&source).starts_with(&expected), "{}", formatted(&source));
 }

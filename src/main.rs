@@ -289,7 +289,7 @@ fn run_repl() {
         source.push_str(&line);
         // Keep reading while a block is open or the input stops halfway (a
         // signature waiting for its body). A blank line runs it anyway.
-        if !blank && (open_braces(&source) > 0 || needs_more(&source)) {
+        if !blank && (open_braces(&source) > 0 || needs_more(&source, &interpreter)) {
             continue;
         }
 
@@ -318,9 +318,9 @@ fn open_braces(source: &str) -> i64 {
 }
 
 /// Whether the source only fails because it ends too early.
-fn needs_more(source: &str) -> bool {
+fn needs_more(source: &str, interpreter: &Interpreter) -> bool {
     match Lexer::new(source).tokenize() {
-        Ok(tokens) => match Parser::new(tokens).parse() {
+        Ok(tokens) => match Parser::after(tokens, interpreter.structs.clone()).parse() {
             Err(e) => e.message.ends_with("found end of input"),
             Ok(_) => false,
         },
@@ -334,7 +334,7 @@ fn needs_more(source: &str) -> bool {
 /// leaves half its declarations behind.
 fn compile(source: &str, interpreter: &Interpreter) -> Result<Vec<Expr>, Vec<Diagnostic>> {
     let tokens = Lexer::new(source).tokenize().map_err(|e| vec![e])?;
-    let items = Parser::new(tokens).parse().map_err(|e| vec![e])?;
+    let items = Parser::after(tokens, interpreter.structs.clone()).parse().map_err(|e| vec![e])?;
     checker::check(&items, interpreter.globals(), interpreter.functions())?;
     Ok(items)
 }

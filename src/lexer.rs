@@ -81,6 +81,7 @@ impl Lexer {
                     self.advance();
                     self.single(Token::DotDot)
                 }
+                '.' => self.single(Token::Dot),
                 '*' => self.single(Token::Star),
                 '%' => self.single(Token::Percent),
                 '/' => self.pair('/', Token::SlashSlash, Token::Slash),
@@ -107,15 +108,11 @@ impl Lexer {
                 c if c.is_alphabetic() || c == '_' => self.identifier(),
                 other => {
                     self.advance();
-                    let error = Diagnostic::new(
+                    return Err(Diagnostic::new(
                         Code::E101,
                         self.since(start),
                         format!("Unexpected character '{}'", other),
-                    );
-                    return Err(match other {
-                        '.' => error.with_help("there are no methods: `xs = xs + [item]` adds to a list and `len(xs)` counts its items"),
-                        _ => error,
-                    });
+                    ));
                 }
             };
             tokens.push(Spanned {
@@ -260,6 +257,7 @@ impl Lexer {
             "or" => Token::Or,
             "not" => Token::Not,
             "fn" => Token::Fn,
+            "struct" => Token::Struct,
             "return" => Token::Return,
             "requires" => Token::Requires,
             "ensures" => Token::Ensures,

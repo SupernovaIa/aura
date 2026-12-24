@@ -7,7 +7,9 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::ast::{BinaryOp, Expr, ExprKind, Function, Header, LogicalOp, Type, UnaryOp};
+use crate::ast::{
+    BinaryOp, Expr, ExprKind, FieldName, Function, Header, LogicalOp, Step, Struct, Type, UnaryOp,
+};
 use crate::contract;
 use crate::builtin;
 use crate::diagnostic::{Code, Diagnostic, Span};
@@ -23,6 +25,7 @@ enum Ty {
     Nil,
     List(&'static Type),
     Map(&'static (Type, Type)),
+    Struct(&'static Struct),
     /// `return`, `break` and `continue`: nothing comes out of them, so they
     /// fit wherever a value is expected (D17).
     Never,
@@ -41,6 +44,7 @@ impl From<Type> for Ty {
             Type::Nil => Ty::Nil,
             Type::List(item) => Ty::List(item),
             Type::Map(pair) => Ty::Map(pair),
+            Type::Struct(ty) => Ty::Struct(ty),
         }
     }
 }
@@ -56,6 +60,7 @@ impl Ty {
             Ty::Nil => Some(Type::Nil),
             Ty::List(item) => Some(Type::List(item)),
             Ty::Map(pair) => Some(Type::Map(pair)),
+            Ty::Struct(ty) => Some(Type::Struct(ty)),
             Ty::Never | Ty::Unknown => None,
         }
     }
@@ -64,6 +69,7 @@ impl Ty {
         let name = match self {
             Ty::List(item) => return Type::List(item).name(),
             Ty::Map(pair) => return Type::Map(pair).name(),
+            Ty::Struct(ty) => &ty.name,
             Ty::Int => "Int",
             Ty::Float => "Float",
             Ty::Bool => "Bool",
@@ -78,10 +84,13 @@ impl Ty {
     /// The name with an article, for messages: "an Int", "a String".
     fn a(self) -> String {
         match self {
-            Ty::Int => "an Int".to_string(),
             Ty::List(_) => format!("a list {}", self.name()),
             Ty::Map(_) => format!("a map {}", self.name()),
-            _ => format!("a {}", self.name()),
+            _ => {
+                let name = self.name();
+                let article = if name.starts_with(['A', 'E', 'I', 'O', 'U']) { "an" } else { "a" };
+                format!("{} {}", article, name)
+            }
         }
     }
 
@@ -142,6 +151,7 @@ pub fn check(
             .into_iter()
             .map(|function| (function.name.clone(), function))
             .collect(),
+        structs: Vec::new(),
         current: None,
         in_contract: false,
         in_clause: false,
@@ -159,6 +169,8 @@ struct Checker {
     /// Lexical scopes, innermost last, mirroring the interpreter's.
     scopes: Vec<HashMap<String, Binding>>,
     functions: HashMap<String, Rc<Function>>,
+    /// The structs of these items, for a hint.
+    structs: Vec<&'static Struct>,
     /// The function whose body is being checked, for `return`.
     current: Option<Rc<Function>>,
     /// Whether a function's contract is being checked, for the hint about
@@ -193,6 +205,12 @@ impl Checker {
             }
         }
         for item in items {
+            if let ExprKind::Struct(ty) = item.kind {
+                self.structs.push(ty);
+                self.declared(ty, item.span);
+            }
+        }
+        for item in items {
             match &item.kind {
                 ExprKind::Function(function) => self.function(function),
                 // A top-level item's value is never used (the REPL only
@@ -200,6 +218,22 @@ impl Checker {
                 _ => {
                     self.expr(item, false);
                 }
+            }
+        }
+    }
+
+    fn declared(&mut self, ty: &'static Struct, span: Span) {
+        if self.functions.contains_key(&ty.name) {
+            let message = format!("There is already a function called '{}'", ty.name);
+            self.error(Diagnostic::new(Code::E213, span, message));
+        }
+        for field in ty.fields() {
+            if holds(field.ty, ty, &mut Vec::new()) {
+                let message = format!("'{}' can't contain itself", ty.name);
+                self.error(
+                    Diagnostic::new(Code::E226, field.span, message)
+                        .with_help("keep them all in a list, and here the position of the other one"),
+                );
             }
         }
     }
@@ -455,11 +489,17 @@ impl Checker {
                 }
                 Ty::Nil
             }
-            ExprKind::AssignItem {
-                name,
-                indexes,
-                value,
-            } => self.assign_item(name, indexes, value, span),
+            ExprKind::AssignItem { name, path, value } => self.assign_item(name, path, value, span),
+            ExprKind::Field { value, field } => {
+                let ty = self.expr(value, true);
+                self.field(ty, field)
+            }
+            ExprKind::New { ty, fields } => self.new_struct(ty, fields, span),
+            ExprKind::SortBy { list, field } => {
+                let ty = self.expr(list, true);
+                self.sort_by(ty, field, list.span);
+                ty
+            }
             ExprKind::List { items, item } => {
                 let ty = self.list(items, wanted, span);
                 if let Ty::List(ty) = ty {
@@ -591,7 +631,7 @@ impl Checker {
             }
             ExprKind::Break | ExprKind::Continue => Ty::Never,
             // Checked by `program`; the parser keeps them at the top level.
-            ExprKind::Function(_) => Ty::Nil,
+            ExprKind::Function(_) | ExprKind::Struct(_) => Ty::Nil,
             ExprKind::Return(value) => {
                 let found = match value {
                     Some(value) => {
@@ -714,11 +754,14 @@ impl Checker {
             .collect();
         if types.len() != count {
             let s = if count == 1 { "" } else { "s" };
-            self.error(Diagnostic::new(
-                Code::E214,
-                span,
-                format!("'{}' takes {} argument{}, got {}", name, count, s, args.len()),
-            ));
+            let message = format!("'{}' takes {} argument{}, got {}", name, count, s, args.len());
+            let error = Diagnostic::new(Code::E214, span, message);
+            self.error(match (name, types.len()) {
+                ("sort", 2) => error.with_help(
+                    "to sort structs by a field, write its name, with nothing else: `sort(people, age)`",
+                ),
+                _ => error,
+            });
             return result;
         }
         if let ("remove", [from, what]) = (name, types.as_slice()) {
@@ -747,7 +790,21 @@ impl Checker {
                     arg.span,
                     format!("`keys` takes a map, and this is {}", ty.a()),
                 )),
-                ("sort", _, Ty::List(Type::Int | Type::Float | Type::String)) => return ty,
+                ("sort", _, Ty::List(item)) if item.has_order() => return ty,
+                ("sort", _, Ty::List(Type::Struct(of))) => {
+                    let names: Vec<String> = of
+                        .fields()
+                        .iter()
+                        .filter(|field| field.ty.has_order())
+                        .map(|field| format!("`sort(..., {})`", field.name))
+                        .collect();
+                    let message = format!("Structs like '{}' have no order of their own", of.name);
+                    let error = Diagnostic::new(Code::E215, arg.span, message);
+                    self.error(match names.is_empty() {
+                        true => error,
+                        false => error.with_help(format!("sort by one of its fields: {}", names.join(" or "))),
+                    });
+                }
                 ("sort", ..) => self.takes(name, "a list of Int, Float or String", ty, arg.span),
                 ("str", _, Ty::Nil) => self.takes(name, "a value", ty, arg.span),
                 ("str", ..)
@@ -790,6 +847,100 @@ impl Checker {
     fn takes(&mut self, name: &str, what: &str, found: Ty, span: Span) {
         let message = format!("`{}` takes {}, and this is {}", name, what, found.a());
         self.error(Diagnostic::new(Code::E215, span, message));
+    }
+
+    /// The type of what `.field` gives.
+    fn field(&mut self, ty: Ty, field: &FieldName) -> Ty {
+        let Ty::Struct(of) = ty else {
+            if !ty.is_open() {
+                let message = format!("Only a struct has fields, and this is {}", ty.a());
+                let error = Diagnostic::new(Code::E224, field.span, message);
+                self.error(match (ty, field.name.as_str()) {
+                    (Ty::List(_) | Ty::Map(_), "len" | "length" | "size" | "count") => {
+                        error.with_help("how many it has is `len(...)`")
+                    }
+                    _ => error,
+                });
+            }
+            return Ty::Unknown;
+        };
+        match of.field(&field.name) {
+            Some((_, ty)) => ty.into(),
+            None => {
+                self.no_field(of, field);
+                Ty::Unknown
+            }
+        }
+    }
+
+    fn no_field(&mut self, of: &Struct, field: &FieldName) {
+        let names: Vec<&str> = of.fields().iter().map(|field| field.name.as_str()).collect();
+        let message = format!("'{}' has no field '{}'", of.name, field.name);
+        self.error(
+            Diagnostic::new(Code::E224, field.span, message)
+                .with_help(format!("it has: {}", names.join(", "))),
+        );
+    }
+
+    /// `Name(field: value, ...)`: every field, once each.
+    fn new_struct(&mut self, ty: &'static Struct, fields: &[(FieldName, Expr)], span: Span) -> Ty {
+        for (i, (field, value)) in fields.iter().enumerate() {
+            let wanted = ty.field(&field.name).map(|(_, ty)| ty);
+            let found = self.typed(value, true, wanted);
+            let Some(wanted) = wanted.map(Ty::from) else {
+                self.no_field(ty, field);
+                continue;
+            };
+            if fields[..i].iter().any(|(other, _)| other.name == field.name) {
+                let message = format!("Field '{}' is given twice", field.name);
+                self.error(Diagnostic::new(Code::E225, field.span, message));
+            }
+            if !found.fits(wanted) {
+                let message = format!(
+                    "Field '{}' of '{}' must be {}, found {}",
+                    field.name,
+                    ty.name,
+                    wanted.a(),
+                    found.a()
+                );
+                self.error(Diagnostic::new(Code::E215, value.value_span(), message));
+            }
+        }
+        let missing: Vec<String> = ty
+            .fields()
+            .iter()
+            .filter(|field| fields.iter().all(|(given, _)| given.name != field.name))
+            .map(|field| format!("`{}: ...`", field.name))
+            .collect();
+        if !missing.is_empty() {
+            let message = format!("This '{}' doesn't have all its fields", ty.name);
+            self.error(
+                Diagnostic::new(Code::E225, span, message)
+                    .with_help(format!("add {}", missing.join(" and "))),
+            );
+        }
+        Ty::Struct(ty)
+    }
+
+    fn sort_by(&mut self, list: Ty, field: &FieldName, span: Span) {
+        let of = match list {
+            Ty::List(Type::Struct(of)) => of,
+            ty if ty.is_open() => return,
+            ty => {
+                self.takes("sort", "a list of structs when it has the name of a field", ty, span);
+                return;
+            }
+        };
+        match self.field(Ty::Struct(of), field).written() {
+            Some(ty) if !ty.has_order() => {
+                let message = format!("'{}' can't be sorted by '{}', which is {}", of.name, field.name, Ty::from(ty).a());
+                self.error(
+                    Diagnostic::new(Code::E215, field.span, message)
+                        .with_help("it has to be an Int, a Float or a String"),
+                );
+            }
+            _ => {}
+        }
     }
 
     /// The type of what `[index]` gives, and whether it is the right index.
@@ -996,11 +1147,14 @@ impl Checker {
         self.scopes.push(scope);
     }
 
-    fn assign_item(&mut self, name: &str, indexes: &[Expr], value: &Expr, span: Span) -> Ty {
+    fn assign_item(&mut self, name: &str, path: &[Step], value: &Expr, span: Span) -> Ty {
         let variable = self.lookup(name);
         let mut ty = variable.map_or(Ty::Unknown, |variable| variable.ty);
-        for index in indexes {
-            ty = self.place(ty, index, span);
+        for step in path {
+            ty = match step {
+                Step::Index(index) => self.place(ty, index, span),
+                Step::Field(field) => self.field(ty, field),
+            };
         }
         let found = self.typed(value, true, ty.written());
         if let Some(error) = self.immutable(name, variable, span) {
@@ -1171,6 +1325,12 @@ impl Checker {
     }
 
     fn undefined(&self, name: &str, span: Span) -> Diagnostic {
+        let known = self.structs.iter().find(|known| known.name == name);
+        if let Some(ty) = known {
+            let message = format!("'{}' is a struct, not a value", name);
+            let help = format!("make one: `{}`", ty.example());
+            return Diagnostic::new(Code::E201, span, message).with_help(help);
+        }
         let help = if self.in_contract {
             "a contract sees only the parameters and, in an `ensures`, `result`"
         } else {
@@ -1192,6 +1352,21 @@ fn is_bare(expr: &Expr) -> bool {
         ExprKind::List { items, .. } => items.iter().all(is_bare),
         ExprKind::Map { pairs, .. } => pairs.iter().all(|(_, value)| is_bare(value)),
         ExprKind::Block(items) => items.last().is_some_and(is_bare),
+        _ => false,
+    }
+}
+
+/// Whether values of type `ty` have a `wanted` somewhere inside.
+fn holds(ty: Type, wanted: &'static Struct, seen: &mut Vec<&'static Struct>) -> bool {
+    match ty {
+        Type::List(item) => holds(*item, wanted, seen),
+        Type::Map((_, value)) => holds(*value, wanted, seen),
+        Type::Struct(ty) if ty == wanted => true,
+        Type::Struct(ty) => {
+            let new = !seen.contains(&ty);
+            seen.push(ty);
+            new && ty.fields().iter().any(|field| holds(field.ty, wanted, seen))
+        }
         _ => false,
     }
 }

@@ -2,8 +2,8 @@
 //!
 //! A program is a sequence of items separated by newlines. Items are
 //! expressions (D2); `print`, `assert`, `let`/`var`, assignment, `break`, `continue`,
-//! `return` and `fn` are only allowed at item level, and `fn` only at the top
-//! level (D16).
+//! `return`, `fn` and `struct` are only allowed at item level, and the last two
+//! only at the top level (D16, D31).
 //!
 //! Precedence, from lowest to highest:
 //!   or         or
@@ -14,7 +14,7 @@
 //!   term       +  -
 //!   factor     *  /  //  %
 //!   unary      -
-//!   index      list[i], list[a..b]
+//!   index      list[i], list[a..b], value.field
 //!   primary    literals, variables, calls, groupings, lists, blocks, if,
 //!              while, for, forall, exists
 //!
@@ -27,7 +27,11 @@
 use std::cell::OnceCell;
 use std::rc::Rc;
 
-use crate::ast::{BinaryOp, Expr, ExprKind, Function, Header, LogicalOp, Param, Type, UnaryOp};
+use crate::ast::{
+    BinaryOp, Expr, ExprKind, FieldName, Function, Header, LogicalOp, Param, Step, Struct, Type,
+    UnaryOp,
+};
+use crate::builtin;
 use crate::diagnostic::{Code, Diagnostic, Pos, Span};
 use crate::token::{Spanned, Token};
 
@@ -48,11 +52,27 @@ pub struct Parser {
     /// Whether we are right inside parentheses, where a line can start with
     /// any operator.
     enclosed: bool,
+    /// The structs that exist: those from earlier REPL inputs, and all the ones
+    /// in this source, which can be used before their declaration.
+    structs: Vec<&'static Struct>,
 }
 
 impl Parser {
     pub fn new(tokens: Vec<Spanned>) -> Self {
+        Self::after(tokens, Vec::new())
+    }
+
+    /// A parser that knows the structs that earlier REPL inputs declared.
+    pub fn after(tokens: Vec<Spanned>, mut structs: Vec<&'static Struct>) -> Self {
+        for pair in tokens.windows(2) {
+            if let (Token::Struct, Token::Ident(name)) = (&pair[0].token, &pair[1].token)
+                && structs.iter().all(|known| known.name != *name)
+            {
+                structs.push(Struct::new(name.clone()));
+            }
+        }
         Parser {
+            structs,
             tokens,
             pos: 0,
             prev_end: Pos::default(),
@@ -167,6 +187,17 @@ impl Parser {
                 }
                 self.function(start)
             }
+            Token::Struct => {
+                if self.block_depth > 0 {
+                    return Err(self
+                        .error(
+                            Code::E109,
+                            "Structs are declared at the top level, not inside a block or function",
+                        )
+                        .with_help("move it out, to the top level of the file"));
+                }
+                self.declare_struct(start)
+            }
             _ => {
                 let expr = self.expression()?;
                 match self.check(&Token::Assign) {
@@ -177,21 +208,25 @@ impl Parser {
         }
     }
 
-    /// `name[i][j] = value`, once `name[i][j]` has been read as a value.
+    /// `name[i].field = value`, once `name[i].field` has been read as a value.
     fn assign_item(&mut self, place: Expr, start: Pos) -> Parsed<Expr> {
-        let mut indexes = Vec::new();
+        let mut path = Vec::new();
         let mut rest = place;
         let name = loop {
             match rest.kind {
                 ExprKind::Index { list, index } => {
-                    indexes.insert(0, *index);
+                    path.insert(0, Step::Index(*index));
                     rest = *list;
                 }
-                ExprKind::Variable(name) if !indexes.is_empty() => break name,
+                ExprKind::Field { value, field } => {
+                    path.insert(0, Step::Field(field));
+                    rest = *value;
+                }
+                ExprKind::Variable(name) if !path.is_empty() => break name,
                 _ => {
                     return Err(self
                         .error(Code::E106, "Expected end of line, found `=`")
-                        .with_help("only a variable or an item of one (`xs[i]`) can be assigned"));
+                        .with_help("only a variable, an item of one (`xs[i]`) or a field (`e.name`) can be assigned"));
                 }
             }
         };
@@ -199,7 +234,7 @@ impl Parser {
         let value = Box::new(self.expression()?);
         let kind = ExprKind::AssignItem {
             name,
-            indexes,
+            path,
             value,
         };
         Ok(self.node(kind, start))
@@ -241,6 +276,10 @@ impl Parser {
     fn function(&mut self, start: Pos) -> Parsed<Expr> {
         self.advance(); // 'fn'
         let (name, name_span) = self.ident("Expected a function name after `fn`")?;
+        if self.structs.iter().any(|known| known.name == name) {
+            let message = format!("There is already a struct called '{}'", name);
+            return Err(Diagnostic::new(Code::E213, name_span, message));
+        }
         self.expect(&Token::LParen, "Expected '(' after the function name")?;
 
         let mut params: Vec<Param> = Vec::new();
@@ -311,6 +350,60 @@ impl Parser {
         Ok(self.node(ExprKind::Function(Rc::new(function)), start))
     }
 
+    /// `struct Name { field: Type ... }`, with one field on each line or a comma
+    /// after each one.
+    fn declare_struct(&mut self, start: Pos) -> Parsed<Expr> {
+        self.advance(); // 'struct'
+        let (name, name_span) = self.ident("Expected a name after `struct`")?;
+        if Type::from_name(&name).is_some() || builtin::is_built_in(&name) {
+            let what = if builtin::is_built_in(&name) { "function" } else { "type" };
+            let message = format!("'{}' is a {} that Aura already has", name, what);
+            return Err(Diagnostic::new(Code::E213, name_span, message));
+        }
+        self.skip_newlines();
+        self.expect(&Token::LBrace, "Expected '{' after the name of the struct")?;
+        self.skip_newlines();
+        let mut fields: Vec<Param> = Vec::new();
+        while !self.check(&Token::RBrace) {
+            let (field, span) = self.ident("Expected the name of a field")?;
+            if fields.iter().any(|known| known.name == field) {
+                let message = format!("Field '{}' appears twice in '{}'", field, name);
+                return Err(Diagnostic::new(Code::E110, span, message));
+            }
+            self.expect(&Token::Colon, "Expected ':' and a type after the name of the field")?;
+            let (ty, _) = self.type_inside("A field")?;
+            fields.push(Param {
+                name: field,
+                ty,
+                span: Span {
+                    start: span.start,
+                    end: self.prev_end,
+                },
+            });
+            if self.check(&Token::Comma) {
+                self.advance();
+            } else if !self.at_terminator() {
+                let error = self.expected("Expected a new line after the field");
+                return Err(match self.check(&Token::Assign) {
+                    true => error.with_help("there are no default values: making one gives them all"),
+                    false => error,
+                });
+            }
+            self.skip_newlines();
+        }
+        if fields.is_empty() {
+            return Err(self.error(Code::E104, format!("'{}' has no fields", name)));
+        }
+        self.advance(); // '}'
+        let known = self.structs.iter().find(|known| known.name == name);
+        let new = known.expect("`after` has seen every struct");
+        if new.fields.set(fields).is_err() {
+            let message = format!("Struct '{}' is already declared", name);
+            return Err(Diagnostic::new(Code::E213, name_span, message));
+        }
+        Ok(self.node(ExprKind::Struct(new), start))
+    }
+
     /// The `requires`, `ensures` or `invariant` clauses, in a row.
     fn clauses(&mut self, keyword: &Token) -> Parsed<Vec<Expr>> {
         let mut clauses = Vec::new();
@@ -325,7 +418,7 @@ impl Parser {
     fn type_name(&mut self) -> Parsed<Type> {
         if self.check(&Token::LBracket) {
             self.advance();
-            let (item, span) = self.type_inside()?;
+            let (item, span) = self.type_inside("A list or a map")?;
             if !self.check(&Token::Colon) {
                 self.expect(&Token::RBracket, "Expected ']' after the type of the items")?;
                 return Ok(Type::list(item));
@@ -336,19 +429,20 @@ impl Parser {
                     .with_help("a key is an Int, a String or a Bool"));
             }
             self.advance();
-            let (value, _) = self.type_inside()?;
+            let (value, _) = self.type_inside("A list or a map")?;
             self.expect(&Token::RBracket, "Expected ']' after the type of the values")?;
             return Ok(Type::map(item, value));
         }
         let (name, span) = self.ident("Expected a type")?;
-        Type::from_name(&name).ok_or_else(|| {
+        let known = self.structs.iter().find(|known| known.name == name);
+        Type::from_name(&name).or(known.map(|known| Type::Struct(known))).ok_or_else(|| {
             Diagnostic::new(Code::E111, span, format!("Unknown type '{}'", name))
-                .with_help("the types are Int, Float, Bool, String and Nil, lists like [Int] and maps like [String: Int]")
+                .with_help("the types are Int, Float, Bool, String and Nil, lists like [Int], maps like [String: Int] and the structs of the program")
         })
     }
 
-    /// The type of what a list or a map holds.
-    fn type_inside(&mut self) -> Parsed<(Type, Span)> {
+    /// The type of what a list, a map or a field holds.
+    fn type_inside(&mut self, what: &str) -> Parsed<(Type, Span)> {
         let start = self.start();
         let ty = self.type_name()?;
         let span = Span {
@@ -356,7 +450,7 @@ impl Parser {
             end: self.prev_end,
         };
         if ty == Type::Nil {
-            return Err(Diagnostic::new(Code::E220, span, "A list or a map can't hold `nil`"));
+            return Err(Diagnostic::new(Code::E220, span, format!("{} can't hold `nil`", what)));
         }
         Ok((ty, span))
     }
@@ -413,16 +507,46 @@ impl Parser {
     }
 
     /// `(a, b)`: the arguments of a call, with newlines allowed inside.
-    fn arguments(&mut self) -> Parsed<Vec<Expr>> {
-        self.enclosing(false, Self::arguments_inside)
+    fn arguments(&mut self, of: &str) -> Parsed<Vec<Expr>> {
+        self.enclosing(false, |parser| {
+            parser.between_parentheses(|parser| {
+                if parser.names_what_follows() {
+                    let help = format!("write them in the order that '{}' has them, without names", of);
+                    let error = parser.error(Code::E104, "Only the fields of a struct go with their name");
+                    return Err(error.with_help(help));
+                }
+                parser.expression()
+            })
+        })
     }
 
-    fn arguments_inside(&mut self) -> Parsed<Vec<Expr>> {
+    /// `(a: 1, b: 2)`: the fields of a new struct.
+    fn fields(&mut self, ty: &'static Struct) -> Parsed<Vec<(FieldName, Expr)>> {
+        self.enclosing(false, |parser| {
+            parser.between_parentheses(|parser| {
+                if !parser.names_what_follows() {
+                    let error = parser.error(Code::E225, "Each field goes with its name");
+                    return Err(error.with_help(format!("write `{}`", ty.example())));
+                }
+                let (name, span) = parser.ident("Expected the name of a field")?;
+                parser.advance(); // ':'
+                parser.skip_newlines();
+                Ok((FieldName { name, span }, parser.expression()?))
+            })
+        })
+    }
+
+    /// Whether a name and a `:` come now.
+    fn names_what_follows(&self) -> bool {
+        matches!(self.peek(), Token::Ident(_)) && self.peek_at(1) == &Token::Colon
+    }
+
+    fn between_parentheses<T>(&mut self, one: impl Fn(&mut Self) -> Parsed<T>) -> Parsed<Vec<T>> {
         self.advance(); // '('
         let mut args = Vec::new();
         self.skip_newlines();
         while !self.check(&Token::RParen) {
-            args.push(self.expression()?);
+            args.push(one(self)?);
             self.skip_newlines();
             if self.check(&Token::Comma) {
                 self.advance();
@@ -554,12 +678,29 @@ impl Parser {
         self.index()
     }
 
-    /// `list[i]`, `grid[i][j]`, `list[a..b]`. The `[` goes on the same line: a line that
-    /// starts with one is a list of its own.
+    /// `list[i]`, `grid[i][j]`, `list[a..b]`, `value.field`. The `[` goes on the same line: a
+    /// line that starts with one is a list of its own.
     fn index(&mut self) -> Parsed<Expr> {
         let start = self.start();
         let mut expr = self.primary()?;
-        while self.check(&Token::LBracket) {
+        loop {
+            if self.check(&Token::Dot) {
+                self.advance();
+                let (name, span) = self.ident("Expected the name of a field after '.'")?;
+                if self.check(&Token::LParen) {
+                    let help = match name.as_str() {
+                        "append" | "push" | "add" => "to add to a list: `xs = xs + [item]`".to_string(),
+                        _ => format!("a function takes the value inside: `{}(...)`", name),
+                    };
+                    return Err(Diagnostic::new(Code::E104, span, "There are no methods").with_help(help));
+                }
+                let field = FieldName { name, span };
+                expr = self.node(ExprKind::Field { value: Box::new(expr), field }, start);
+                continue;
+            }
+            if !self.check(&Token::LBracket) {
+                break;
+            }
             self.advance();
             if self.check(&Token::DotDot) {
                 return Err(self.open_slice("starts", "xs[0..n]"));
@@ -599,8 +740,20 @@ impl Parser {
             Token::Nil => ExprKind::Nil,
             Token::Ident(name) if self.peek_at(1) == &Token::LParen => {
                 self.advance(); // name
-                let args = self.arguments()?;
-                return Ok(self.node(ExprKind::Call { name, args }, start));
+                if let Some(ty) = self.structs.iter().copied().find(|known| known.name == name) {
+                    let fields = self.fields(ty)?;
+                    return Ok(self.node(ExprKind::New { ty, fields }, start));
+                }
+                let mut args = self.arguments(&name)?;
+                // The name of a field, and never of a variable: see D31.
+                let kind = match (name.as_str(), args.as_slice()) {
+                    ("sort", [_, Expr { kind: ExprKind::Variable(field), span }]) => {
+                        let field = FieldName { name: field.clone(), span: *span };
+                        ExprKind::SortBy { list: Box::new(args.swap_remove(0)), field }
+                    }
+                    _ => ExprKind::Call { name, args },
+                };
+                return Ok(self.node(kind, start));
             }
             Token::Ident(name) => ExprKind::Variable(name),
             Token::LParen => {
@@ -820,10 +973,24 @@ impl Parser {
                     Code::E106,
                     format!("Expected end of line, found {}", self.peek().describe()),
                 )
-                .with_help(match self.peek() {
-                    Token::Colon => "a map is written with brackets: `[\"a\": 1]`",
-                    _ => "put each item on its own line",
-                }))
+                .with_help(self.hint()))
+        }
+    }
+
+    /// What someone probably wanted to write on a line that doesn't end.
+    fn hint(&self) -> String {
+        let before = match self.pos.checked_sub(1).map(|i| &self.tokens[i].token) {
+            Some(Token::Ident(name)) => name.as_str(),
+            _ => "",
+        };
+        let known = self.structs.iter().find(|known| known.name == before);
+        match (self.peek(), known, before) {
+            (Token::Colon, ..) => "a map is written with brackets: `[\"a\": 1]`".to_string(),
+            (Token::LBrace, Some(ty), _) => format!("a struct is made with parentheses: `{}`", ty.example()),
+            (Token::Ident(_), _, "class" | "record" | "type") => {
+                "a type with fields is declared with `struct`".to_string()
+            }
+            _ => "put each item on its own line".to_string(),
         }
     }
 

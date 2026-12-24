@@ -196,9 +196,15 @@ Library and fixes, designed in D30:
 - [x] Facts that the verifier missed about `split(s, "")` and the length of a list
 - [x] The gaps in the skill
 
+Structs, designed in D31:
+
+- [x] Values with named fields, in every stage and in contracts
+- [x] `sort` by a field
+- [x] A loop that only forgets the fields it changes
+- [x] Random programs with structs, for the verifier and the VM
+
 Next, each with its own design:
 
-- [ ] Structs: values with named fields (D31)
 - [ ] Conditions with a name, to use in several contracts
 - [ ] The same trial again, with other agents and other programs
 

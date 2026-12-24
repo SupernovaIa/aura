@@ -16,7 +16,9 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::ast::{BinaryOp, Expr, ExprKind, Function, Header, LogicalOp, Type, UnaryOp};
+use crate::ast::{
+    BinaryOp, Expr, ExprKind, FieldName, Function, Header, LogicalOp, Step, Struct, Type, UnaryOp,
+};
 use crate::builtin;
 use crate::bytecode::{Instr, Program, Reg, Routine};
 use crate::diagnostic::Span;
@@ -110,12 +112,21 @@ struct Taken {
     objects: Reg,
 }
 
-/// An item that is out of its list while it changes.
+/// Something that is out of its list, map or struct while it changes.
 struct Moved {
     outer: Value,
-    /// Its position in a list, or its place in a map.
-    index: Reg,
+    place: Place,
     item: Value,
+}
+
+/// Where a value is inside another.
+#[derive(Clone, Copy)]
+enum Place {
+    /// The register with its position in a list, or its place in a map. In a
+    /// path that is still to be followed, the index as the program gives it.
+    Item(Reg),
+    /// The number of a field.
+    Field(u32),
 }
 
 struct Loop {
@@ -387,8 +398,8 @@ impl<'a> Compiler<'a> {
                     Type::Float => Instr::PrintFloat(self.reg(value, span)),
                     Type::Bool => Instr::PrintBool(self.reg(value, span)),
                     Type::String => Instr::PrintText(self.reg(value, span)),
-                    Type::List(_) | Type::Map(_) => {
-                        let ty = self.shown_type(value.ty);
+                    Type::List(_) | Type::Map(_) | Type::Struct(_) => {
+                        let ty = self.type_number(value.ty);
                         Instr::PrintList(self.reg(value, span), ty)
                     }
                 };
@@ -423,11 +434,35 @@ impl<'a> Compiler<'a> {
                 self.drop_lists(&[value], before, variable, span);
                 Some(NIL)
             }
-            ExprKind::AssignItem {
-                name,
-                indexes,
-                value,
-            } => self.assign_item(name, indexes, value, span),
+            ExprKind::AssignItem { name, path, value } => self.assign_item(name, path, value, span),
+            ExprKind::Field { value, field } => {
+                let before = self.taken;
+                let outer = self.expr(value, None)?;
+                let a = self.reg(outer, span);
+                let (k, ty) = field_of(outer.ty, field);
+                self.taken = before;
+                let (d, value) = self.target(ty, into);
+                let instr = match is_object(ty) {
+                    true => Instr::GetFieldObject(d, a, k),
+                    false => Instr::GetFieldNumber(d, a, k),
+                };
+                self.emit(instr, field.span);
+                self.drop_lists(&[outer], before, value, span);
+                Some(value)
+            }
+            ExprKind::New { ty, fields } => self.new_struct(ty, fields, span, into),
+            ExprKind::SortBy { list, field } => {
+                let before = self.taken;
+                let list = self.expr(list, None)?;
+                let a = self.reg(list, span);
+                let Type::List(item) = list.ty else { unreachable!("the checker made sure") };
+                let (k, by) = field_of(*item, field);
+                self.taken = before;
+                let (d, value) = self.target(list.ty, into);
+                self.emit(Instr::SortBy(d, a, k, by == Type::Float), field.span);
+                self.drop_lists(&[list], before, value, span);
+                Some(value)
+            }
             ExprKind::List { items, item } => {
                 let before = self.taken;
                 for item in items {
@@ -558,7 +593,7 @@ impl<'a> Compiler<'a> {
                 }
                 None
             }
-            ExprKind::Function(_) => Some(NIL),
+            ExprKind::Function(_) | ExprKind::Struct(_) => Some(NIL),
             ExprKind::Return(value) => {
                 let value = match value {
                     Some(value) => self.expr(value, None)?,
@@ -620,6 +655,45 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// `Name(field: value, ...)`. The values are read in the order they are
+    /// written, and the struct is made once all of them are there.
+    fn new_struct(
+        &mut self,
+        ty: &'static Struct,
+        fields: &[(FieldName, Expr)],
+        span: Span,
+        into: Option<Reg>,
+    ) -> Eval {
+        // `into` can't be read by a field: a struct doesn't fit in itself.
+        let (d, new) = self.target(Type::Struct(ty), into);
+        let before = self.taken;
+        let mut values = Vec::new();
+        for (i, (field, value)) in fields.iter().enumerate() {
+            let later: Vec<&Expr> = fields[i + 1..].iter().map(|(_, value)| value).collect();
+            let value = self.hold(value, &later)?;
+            values.push((field, Value { at: At::Reg(self.reg(value, span)), ..value }));
+        }
+        let shape = self.type_number(new.ty);
+        self.emit(Instr::NewStruct { d, ty: shape }, span);
+        for (field, value) in &values {
+            let (k, _) = field_of(new.ty, field);
+            self.set_field(d, k, *value, span);
+        }
+        self.taken = before;
+        let values: Vec<Value> = values.into_iter().map(|(_, value)| value).collect();
+        self.drop_lists(&values, before, NIL, span);
+        Some(new)
+    }
+
+    fn set_field(&mut self, of: Reg, k: u32, value: Value, span: Span) {
+        let b = self.reg(value, span);
+        let instr = match is_object(value.ty) {
+            true => Instr::SetFieldObject(of, k, b),
+            false => Instr::SetFieldNumber(of, k, b),
+        };
+        self.emit(instr, span);
+    }
+
     /// A call to one of the functions about text, `sort` or `remove`.
     fn about_text(&mut self, name: &str, args: &[Expr], into: Option<Reg>) -> Eval {
         let before = self.taken;
@@ -650,7 +724,7 @@ impl<'a> Compiler<'a> {
             ("str", Type::Int, _) => Instr::TextOfInt(d, a),
             ("str", Type::Float, _) => Instr::TextOfFloat(d, a),
             ("str", Type::Bool, _) => Instr::TextOfBool(d, a),
-            ("str", ty, _) => Instr::TextOfList(d, a, self.shown_type(ty)),
+            ("str", ty, _) => Instr::TextOfList(d, a, self.type_number(ty)),
             ("int", Type::Float, _) => Instr::IntOfFloat(d, a),
             ("int", ..) => Instr::IntOfText(d, a),
             ("float", Type::Int, _) => Instr::ToFloat(d, a),
@@ -670,9 +744,8 @@ impl<'a> Compiler<'a> {
         Some(value)
     }
 
-    /// Where a type is in the program, for the instructions that turn a list or a
-    /// map into text.
-    fn shown_type(&mut self, ty: Type) -> u32 {
+    /// Where a type is in the program, for the instructions that need one.
+    fn type_number(&mut self, ty: Type) -> u32 {
         let types = &mut self.shared.types;
         let i = types.iter().position(|other| *other == ty).unwrap_or_else(|| {
             types.push(ty);
@@ -800,11 +873,8 @@ impl<'a> Compiler<'a> {
                 value
             } else {
                 let (d, value) = self.target(Type::Bool, into);
-                let mut item = left.ty;
-                while let Type::List(inner) | Type::Map((_, inner)) = item {
-                    item = *inner;
-                }
-                self.emit(Instr::EqualList(d, a, b, item == Type::Float), span);
+                let ty = u16::try_from(self.type_number(left.ty)).expect("few types");
+                self.emit(Instr::EqualList(d, a, b, ty), span);
                 if matches!(op, NotEqual) {
                     self.emit(Instr::Not(d, d), span);
                 }
@@ -1089,8 +1159,8 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// The same for a list inside another: `lists[i] = lists[i] + [a]`.
-    fn push_inside(&mut self, name: &str, indexes: &[Expr], value: &Expr) -> bool {
+    /// The same for a list inside something else: `lists[i] = lists[i] + [a]`.
+    fn push_inside(&mut self, name: &str, path: &[Step], value: &Expr) -> bool {
         let ExprKind::Binary {
             left,
             op: BinaryOp::Add,
@@ -1103,18 +1173,26 @@ impl<'a> Compiler<'a> {
         // The left side must be the same place, with indexes that are names
         // or numbers, so they are worth the same both times.
         let mut place = left.as_ref();
-        for index in indexes.iter().rev() {
-            let ExprKind::Index { list, index: other } = &place.kind else { return false };
-            let same = match (&index.kind, &other.kind) {
-                (ExprKind::Variable(a), ExprKind::Variable(b)) => a == b,
-                (ExprKind::Int(a), ExprKind::Int(b)) => a == b,
-                (ExprKind::Str(a), ExprKind::Str(b)) => a == b,
-                _ => false,
+        for step in path.iter().rev() {
+            let (outer, same) = match (step, &place.kind) {
+                (Step::Index(index), ExprKind::Index { list, index: other }) => {
+                    let same = match (&index.kind, &other.kind) {
+                        (ExprKind::Variable(a), ExprKind::Variable(b)) => a == b,
+                        (ExprKind::Int(a), ExprKind::Int(b)) => a == b,
+                        (ExprKind::Str(a), ExprKind::Str(b)) => a == b,
+                        _ => false,
+                    };
+                    (list, same)
+                }
+                (Step::Field(field), ExprKind::Field { value, field: other }) => {
+                    (value, field.name == other.name)
+                }
+                _ => return false,
             };
             if !same {
                 return false;
             }
-            place = list;
+            place = outer;
         }
         let mut assigned = Vec::new();
         assignments(right, &mut assigned);
@@ -1128,18 +1206,17 @@ impl<'a> Compiler<'a> {
         let before = self.taken;
         // Read it only to stop here if an index is out of range, before
         // running the items.
-        if let Some(list) = self.expr(left, None) {
+        if path.iter().any(|step| matches!(step, Step::Index(_)))
+            && let Some(list) = self.expr(left, None)
+        {
             self.taken = before;
             self.drop_lists(&[list], before, NIL, left.span);
         }
         let values: Vec<Value> = items.iter().filter_map(|item| self.expr(item, None)).collect();
-        let mut positions = Vec::new();
-        for index in indexes {
-            if let Some(position) = self.expr(index, None) {
-                positions.push((self.reg(position, index.span), index.span));
-            }
-        }
-        let (list, taken) = self.take_out(self.lookup(name), &positions);
+        let Some(places) = self.places(name, path, &[]) else {
+            unreachable!("its indexes are names and numbers")
+        };
+        let (list, taken) = self.take_out(self.lookup(name), &places);
         let list = self.reg(list, value.span);
         self.add_items(list, &values, value.span);
         self.taken = before;
@@ -1148,40 +1225,77 @@ impl<'a> Compiler<'a> {
         true
     }
 
-    /// Take the item at `positions` out of a list or a map, and out of the ones
-    /// it is in, so it has one owner and can change where it is. Gives its
-    /// register and what `put_back` needs.
-    fn take_out(&mut self, list: Value, positions: &[(Reg, Span)]) -> (Value, Vec<Moved>) {
-        let mut outer = list;
-        let mut taken = Vec::new();
-        for (index, span) in positions {
-            let from = self.reg(outer, *span);
-            let (index, item) = match outer.ty {
-                Type::List(item) => {
-                    let (d, value) = self.target(*item, None);
-                    self.emit(Instr::TakeObject(d, from, *index), *span);
-                    (*index, value)
+    /// Work out the indexes of a path that starts at this variable. They are
+    /// read after `later` has run.
+    fn places(&mut self, name: &str, path: &[Step], later: &[&Expr]) -> Option<Vec<(Place, Span)>> {
+        let mut ty = self.lookup(name).ty;
+        let mut places = Vec::new();
+        for (i, step) in path.iter().enumerate() {
+            match step {
+                Step::Field(field) => {
+                    let (k, inside) = field_of(ty, field);
+                    ty = inside;
+                    places.push((Place::Field(k), field.span));
                 }
-                Type::Map((key, item)) => {
-                    let place = self.find(from, *key, *index, *span);
+                Step::Index(index) => {
+                    let mut after: Vec<&Expr> = Vec::new();
+                    after.extend(path[i + 1..].iter().filter_map(|step| match step {
+                        Step::Index(index) => Some(index),
+                        Step::Field(_) => None,
+                    }));
+                    after.extend(later);
+                    let position = self.hold(index, &after)?;
+                    places.push((Place::Item(self.reg(position, index.span)), index.span));
+                    ty = match ty {
+                        Type::List(item) | Type::Map((_, item)) => *item,
+                        _ => unreachable!("the checker made sure"),
+                    };
+                }
+            }
+        }
+        Some(places)
+    }
+
+    /// Take what is at the end of a path out of what it is in, step by step,
+    /// so it has one owner and can change where it is. Gives its register and
+    /// what `put_back` needs.
+    fn take_out(&mut self, value: Value, places: &[(Place, Span)]) -> (Value, Vec<Moved>) {
+        let mut outer = value;
+        let mut taken = Vec::new();
+        for (place, span) in places {
+            let from = self.reg(outer, *span);
+            let (place, item) = match (outer.ty, *place) {
+                (Type::Struct(of), Place::Field(k)) => {
+                    let (d, value) = self.target(of.fields()[k as usize].ty, None);
+                    self.emit(Instr::TakeField(d, from, k), *span);
+                    (Place::Field(k), value)
+                }
+                (Type::List(item), Place::Item(index)) => {
+                    let (d, value) = self.target(*item, None);
+                    self.emit(Instr::TakeObject(d, from, index), *span);
+                    (Place::Item(index), value)
+                }
+                (Type::Map((key, item)), Place::Item(index)) => {
+                    let place = self.find(from, *key, index, *span);
                     let (d, value) = self.target(*item, None);
                     self.emit(Instr::TakeValue(d, from, place), *span);
-                    (place, value)
+                    (Place::Item(place), value)
                 }
                 _ => unreachable!("the checker made sure"),
             };
-            taken.push(Moved { outer, index, item });
+            taken.push(Moved { outer, place, item });
             outer = item;
         }
         (outer, taken)
     }
 
     fn put_back(&mut self, taken: Vec<Moved>, before: Taken, span: Span) {
-        for Moved { outer, index, item } in taken.into_iter().rev() {
+        for Moved { outer, place, item } in taken.into_iter().rev() {
             let (outer_reg, reg) = (self.reg(outer, span), self.reg(item, span));
-            let instr = match outer.ty {
-                Type::Map(_) => Instr::PutObject(outer_reg, index, reg),
-                _ => Instr::SetObject(outer_reg, index, reg),
+            let instr = match (outer.ty, place) {
+                (_, Place::Field(k)) => Instr::SetFieldObject(outer_reg, k, reg),
+                (Type::Map(_), Place::Item(place)) => Instr::PutObject(outer_reg, place, reg),
+                (_, Place::Item(index)) => Instr::SetObject(outer_reg, index, reg),
             };
             self.emit(instr, span);
             self.drop_lists(&[item], before, NIL, span);
@@ -1215,32 +1329,27 @@ impl<'a> Compiler<'a> {
         self.emit(instr, span);
     }
 
-    /// `name[i][j] = value`. To change an item of an item, take it out,
-    /// change it and put it back: inside the list it would have two owners.
-    fn assign_item(&mut self, name: &str, indexes: &[Expr], value: &Expr, span: Span) -> Eval {
-        if self.push_inside(name, indexes, value) {
+    /// `name[i].field = value`. To change something inside an item, take the
+    /// item out, change it and put it back: in the list it would have two owners.
+    fn assign_item(&mut self, name: &str, path: &[Step], value: &Expr, span: Span) -> Eval {
+        if self.push_inside(name, path, value) {
             return Some(NIL);
         }
         let before = self.taken;
-        let mut positions = Vec::new();
-        for (i, index) in indexes.iter().enumerate() {
-            let mut later: Vec<&Expr> = indexes[i + 1..].iter().collect();
-            later.push(value);
-            let position = self.hold(index, &later)?;
-            positions.push((self.reg(position, index.span), index.span));
-        }
+        let places = self.places(name, path, &[value])?;
         let value = self.expr(value, None)?;
         let new = self.reg(value, span);
-        let (last, outer) = positions.split_last().expect("there is always an index");
-        let (list, taken) = self.take_out(self.lookup(name), outer);
-        let list_reg = self.reg(list, span);
-        match (list.ty, is_object(value.ty)) {
-            (Type::Map((key, _)), _) => self.put(list_reg, *key, last.0, value, span),
-            (_, true) => {
-                self.emit(Instr::SetObject(list_reg, last.0, new), last.1);
+        let ((last, last_span), outer) = places.split_last().expect("a path has steps");
+        let (inside, taken) = self.take_out(self.lookup(name), outer);
+        let reg = self.reg(inside, span);
+        match (inside.ty, *last, is_object(value.ty)) {
+            (_, Place::Field(k), _) => self.set_field(reg, k, value, *last_span),
+            (Type::Map((key, _)), Place::Item(index), _) => self.put(reg, *key, index, value, span),
+            (_, Place::Item(index), true) => {
+                self.emit(Instr::SetObject(reg, index, new), *last_span);
             }
-            (_, false) => {
-                self.emit(Instr::SetNumber(list_reg, last.0, new), last.1);
+            (_, Place::Item(index), false) => {
+                self.emit(Instr::SetNumber(reg, index, new), *last_span);
             }
         }
         self.taken = before;
@@ -1359,6 +1468,17 @@ impl<'a> Compiler<'a> {
     }
 }
 
+/// The number of a field in a struct, and its type.
+fn field_of(ty: Type, field: &FieldName) -> (u32, Type) {
+    match ty {
+        Type::Struct(of) => {
+            let (at, ty) = of.field(&field.name).expect("the checker made sure");
+            (at as u32, ty)
+        }
+        _ => unreachable!("the checker made sure"),
+    }
+}
+
 fn opposite(op: BinaryOp) -> BinaryOp {
     use BinaryOp::*;
     match op {
@@ -1412,6 +1532,10 @@ fn finishes(expr: &Expr) -> bool {
             list: left,
             index: right,
         } => finishes(left) && finishes(right),
+        ExprKind::Field { value: inner, .. } | ExprKind::SortBy { list: inner, .. } => {
+            finishes(inner)
+        }
+        ExprKind::New { fields, .. } => fields.iter().all(|(_, value)| finishes(value)),
         ExprKind::Slice { list, start, end } => finishes(list) && finishes(start) && finishes(end),
         ExprKind::Call { args: parts, .. } | ExprKind::List { items: parts, .. } => {
             parts.iter().all(finishes)

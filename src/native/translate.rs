@@ -118,9 +118,10 @@ fn calls(instr: Instr) -> Calls {
         | AddFloat(..) | SubFloat(..) | MulFloat(..) | DivFloat(..) | FloorDivFloat(..)
         | NegateFloat(..) | Equal(..) | NotEqual(..) | Less(..) | LessEqual(..)
         | EqualFloat(..) | LessFloat(..) | LessEqualFloat(..) | Not(..) | Return(..)
-        | ReturnObject(..) | ReturnNil => Calls::Never,
+        | ReturnObject(..) | ReturnNil | GetFieldNumber(..) => Calls::Never,
         Len(..) | GetNumber(..) | SetNumber(..) | PushNumber(..) | MoveObject(..) | Drop(..)
-        | GetObject(..) | TakeObject(..) | SetObject(..) | PushObject(..) => Calls::Rarely,
+        | GetObject(..) | TakeObject(..) | SetObject(..) | PushObject(..) | GetFieldObject(..)
+        | TakeField(..) | SetFieldNumber(..) | SetFieldObject(..) => Calls::Rarely,
         _ if instr.target().is_some() => Calls::Never,
         _ => Calls::Always,
     }
@@ -682,6 +683,55 @@ impl Translator<'_> {
                 self.asm.land(back);
             }
 
+            Instr::GetFieldNumber(d, a, k) => {
+                self.list(a);
+                let number = self.field(k) + 8;
+                if let Home::Float(to) = self.plan.homes[d as usize] {
+                    self.asm.ldr_float(to, PLACE, number);
+                } else {
+                    let to = self.int_for(d);
+                    self.asm.ldr(to, PLACE, number);
+                    self.put_int(d, to);
+                }
+            }
+            Instr::SetFieldNumber(d, k, b) => {
+                let (rare, back) = self.detour(Rare::Apply, pc);
+                self.own_list(d, rare);
+                let number = self.field(k) + 8;
+                if let Home::Float(from) = self.plan.homes[b as usize] {
+                    self.asm.str_float(from, PLACE, number);
+                } else {
+                    let from = self.int(b, C);
+                    self.asm.str(from, PLACE, number);
+                }
+                self.asm.land(back);
+            }
+            Instr::GetFieldObject(d, a, k) => {
+                let (rare, back) = self.detour(Rare::Apply, pc);
+                self.list(a);
+                let object = self.field(k);
+                self.release(OBJECTS, d * OBJECT_SIZE, rare);
+                self.share((PLACE, object), (OBJECTS, d * OBJECT_SIZE));
+                self.asm.land(back);
+            }
+            Instr::TakeField(d, a, k) => {
+                let (rare, back) = self.detour(Rare::Apply, pc);
+                self.own_list(a, rare);
+                let object = self.field(k);
+                self.release(OBJECTS, d * OBJECT_SIZE, rare);
+                self.copy_object((PLACE, object), (OBJECTS, d * OBJECT_SIZE));
+                self.asm.clear(PLACE, object);
+                self.asm.land(back);
+            }
+            Instr::SetFieldObject(d, k, b) => {
+                let (rare, back) = self.detour(Rare::Apply, pc);
+                self.own_list(d, rare);
+                let object = self.field(k);
+                self.release(PLACE, object, rare);
+                self.share((OBJECTS, b * OBJECT_SIZE), (PLACE, object));
+                self.asm.land(back);
+            }
+
             _ => self.apply(pc),
         }
     }
@@ -801,6 +851,13 @@ impl Translator<'_> {
     fn item_address(&mut self, i: R) {
         self.asm.ldr(PLACE, B, self.layout.items);
         self.asm.add_items(PLACE, i, OBJECT_SIZE);
+    }
+
+    /// Leave in `PLACE` the address of the fields of the struct in `B`, and
+    /// give how far from it this one is.
+    fn field(&mut self, k: u32) -> u32 {
+        self.asm.ldr(PLACE, B, self.layout.items);
+        k * OBJECT_SIZE
     }
 
     // --- Objects, by their address and an offset ---

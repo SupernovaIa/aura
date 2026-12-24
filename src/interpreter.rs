@@ -9,7 +9,9 @@ use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
-use crate::ast::{BinaryOp, Expr, ExprKind, Function, Header, LogicalOp, Type, UnaryOp};
+use crate::ast::{
+    BinaryOp, Expr, ExprKind, FieldName, Function, Header, LogicalOp, Step, Struct, Type, UnaryOp,
+};
 use crate::builtin;
 use crate::checker::Global;
 use crate::contract;
@@ -34,6 +36,8 @@ pub enum Value {
     /// which each key was added. Finding one looks at them all: it is simple,
     /// and the VM is the fast one.
     Map(Type, Type, Rc<Vec<(Value, Value)>>),
+    /// The values of the fields, in the order of the declaration.
+    Struct(&'static Struct, Rc<Vec<Value>>),
 }
 
 /// Equality promotes across the numeric types (`1 == 1.0` is true), matching
@@ -47,6 +51,7 @@ impl PartialEq for Value {
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Nil, Value::Nil) => true,
             (Value::List(_, a), Value::List(_, b)) => a == b,
+            (Value::Struct(_, a), Value::Struct(_, b)) => a == b,
             // The same pairs, in any order.
             (Value::Map(_, _, a), Value::Map(_, _, b)) => {
                 a.len() == b.len() && a.iter().all(|pair| b.contains(pair))
@@ -88,6 +93,14 @@ impl fmt::Display for Value {
                 }
                 write!(f, "]")
             }
+            Value::Struct(ty, values) => {
+                write!(f, "{}(", ty.name)?;
+                for (i, (field, value)) in ty.fields().iter().zip(values.iter()).enumerate() {
+                    let comma = if i > 0 { ", " } else { "" };
+                    write!(f, "{}{}: {}", comma, field.name, contract::literal(value))?;
+                }
+                write!(f, ")")
+            }
         }
     }
 }
@@ -116,6 +129,7 @@ impl Value {
             Value::Nil => Type::Nil,
             Value::List(item, _) => Type::list(*item),
             Value::Map(key, value, _) => Type::map(*key, *value),
+            Value::Struct(ty, _) => Type::Struct(ty),
         }
     }
 
@@ -163,6 +177,14 @@ fn internal(span: Span, message: impl Into<String>) -> Signal {
         Diagnostic::new(Code::E300, span, message)
             .with_help("this is a bug in Aura: the type checker should have caught it"),
     )
+}
+
+/// `sort(list, field)`, `None` if this isn't a list of structs with it.
+pub fn sorted_by(list: &Value, field: &FieldName) -> Option<Result<Value, Diagnostic>> {
+    let Value::List(ty @ Type::Struct(of), items) = list else { return None };
+    let (at, _) = of.field(&field.name)?;
+    let sorted = builtin::sort(items.to_vec(), Some(at), field.span);
+    Some(sorted.map(|items| Value::List(*ty, Rc::new(items))))
 }
 
 /// Where the value of a key goes in a map, adding the key at the end if it is
@@ -214,6 +236,8 @@ pub struct Interpreter {
     /// Declared functions. They live outside the scopes: functions are not
     /// values (D16).
     functions: HashMap<String, Rc<Function>>,
+    /// Declared structs, for the parser of the next REPL input.
+    pub structs: Vec<&'static Struct>,
     /// How many calls are in progress.
     depth: usize,
     /// Skip contracts, as the VM does (used by tests to compare them).
@@ -229,6 +253,7 @@ impl Default for Interpreter {
         Interpreter {
             scopes: vec![HashMap::new()],
             functions: HashMap::new(),
+            structs: Vec::new(),
             depth: 0,
             trusting: false,
             captured: None,
@@ -299,6 +324,11 @@ impl Interpreter {
                     .insert(function.name.clone(), Rc::clone(function));
             }
         }
+
+        self.structs.extend(items.iter().filter_map(|item| match item.kind {
+            ExprKind::Struct(ty) => Some(ty),
+            _ => None,
+        }));
 
         let mut last = Value::Nil;
         for item in items {
@@ -491,11 +521,29 @@ impl Interpreter {
                 }
                 Ok(Value::Nil)
             }
-            ExprKind::AssignItem {
-                name,
-                indexes,
-                value,
-            } => self.assign_item(name, indexes, value, span),
+            ExprKind::AssignItem { name, path, value } => self.assign_item(name, path, value, span),
+            ExprKind::Field { value, field } => match self.evaluate(value)? {
+                Value::Struct(ty, values) => match ty.field(&field.name) {
+                    Some((at, _)) => Ok(values[at].clone()),
+                    None => Err(internal(field.span, "This field doesn't exist")),
+                },
+                _ => Err(internal(span, "Only a struct has fields")),
+            },
+            ExprKind::New { ty, fields } => {
+                let mut values = vec![Value::Nil; ty.fields().len()];
+                for (field, value) in fields {
+                    let value = self.evaluate(value)?;
+                    match ty.field(&field.name) {
+                        Some((at, wanted)) if value.has_type(wanted) => values[at] = value,
+                        _ => return Err(internal(field.span, "This field doesn't exist, or has another type")),
+                    }
+                }
+                Ok(Value::Struct(ty, Rc::new(values)))
+            }
+            ExprKind::SortBy { list, field } => {
+                let list = self.evaluate(list)?;
+                Ok(sorted_by(&list, field).ok_or_else(|| internal(span, "This can't be sorted"))??)
+            }
             ExprKind::List { items, item } => {
                 let mut values = Vec::with_capacity(items.len());
                 for item in items {
@@ -561,7 +609,7 @@ impl Interpreter {
             ExprKind::Break => Err(Signal::Break),
             ExprKind::Continue => Err(Signal::Continue),
             // Registered by `run` before anything executes.
-            ExprKind::Function(_) => Ok(Value::Nil),
+            ExprKind::Function(_) | ExprKind::Struct(_) => Ok(Value::Nil),
             ExprKind::Return(value) => {
                 let value = match value {
                     Some(value) => self.evaluate(value)?,
@@ -589,10 +637,13 @@ impl Interpreter {
 
     /// The indexes are evaluated first, then the value, and then the item is
     /// written in whatever the variable holds by then.
-    fn assign_item(&mut self, name: &str, indexes: &[Expr], value: &Expr, span: Span) -> Eval {
+    fn assign_item(&mut self, name: &str, path: &[Step], value: &Expr, span: Span) -> Eval {
         let mut positions = Vec::new();
-        for index in indexes {
-            positions.push((self.evaluate(index)?, index.span));
+        for step in path {
+            positions.push(match step {
+                Step::Index(index) => (Ok(self.evaluate(index)?), index.span),
+                Step::Field(field) => (Err(&field.name), field.span),
+            });
         }
         let value = self.evaluate(value)?;
         let Some(Binding { value: place, mutable: true }) = self.lookup_mut(name) else {
@@ -603,7 +654,14 @@ impl Interpreter {
         let count = positions.len();
         for (n, (index, index_span)) in positions.into_iter().enumerate() {
             place = match (place, index) {
-                (Value::List(item, items), Value::Int(i)) => {
+                (Value::Struct(of, values), Err(field)) => match of.field(field) {
+                    Some((at, field)) => {
+                        ty = field;
+                        &mut Rc::make_mut(values)[at]
+                    }
+                    None => return Err(internal(index_span, "This field doesn't exist")),
+                },
+                (Value::List(item, items), Ok(Value::Int(i))) => {
                     ty = *item;
                     let len = items.len();
                     match usize::try_from(i).ok().filter(|i| *i < len) {
@@ -611,7 +669,7 @@ impl Interpreter {
                         None => return Err(out_of_range(i, len, index_span).into()),
                     }
                 }
-                (Value::Map(_, value, pairs), key) => {
+                (Value::Map(_, value, pairs), Ok(key)) => {
                     ty = *value;
                     // Only the last index can add a key: `m[new][0] = 1` has
                     // nothing to change.

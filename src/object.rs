@@ -1,4 +1,5 @@
-//! What the object registers hold: strings, lists and maps (D22, D23, D24).
+//! What the object registers hold: strings, lists, maps and structs (D22, D23,
+//! D24, D31).
 //!
 //! The VM and the native code share them. A value is shared by every register
 //! and collection that holds it, and copied when one of them changes it while
@@ -21,9 +22,12 @@ pub enum Object {
     Text(Rc<str>),
     /// A list of Int, Float or Bool.
     Numbers(Rc<Vec<u64>>),
-    /// A list of anything else.
+    /// A list of anything else, or the fields of a struct.
     Objects(Rc<Vec<Object>>),
     Map(Rc<Table>),
+    /// A field of a struct that is an Int, Float or Bool. It is never in a
+    /// register, nor in a list: only here does a number sit among objects.
+    Number(u64),
 }
 
 impl From<&str> for Object {
@@ -158,8 +162,8 @@ impl Table {
         }
     }
 
-    /// The same pairs, in any order.
-    pub fn equals(&self, other: &Table, floats: bool) -> bool {
+    /// The same pairs, in any order. `ty` is the type of the values.
+    fn equals(&self, other: &Table, ty: Type) -> bool {
         self.keys.len() == other.keys.len()
             && (0..self.keys.len()).all(|i| {
                 let place = match &self.keys {
@@ -168,9 +172,9 @@ impl Table {
                 };
                 place.is_some_and(|j| match &self.values {
                     Object::Numbers(values) => {
-                        same(values[i], other.values.numbers()[j], floats)
+                        same(values[i], other.values.numbers()[j], ty == Type::Float)
                     }
-                    values => values.objects()[i].equals(&other.values.objects()[j], floats),
+                    values => values.objects()[i].equals(&other.values.objects()[j], ty),
                 })
             })
     }
@@ -238,6 +242,14 @@ impl Object {
         }
     }
 
+    /// The number in a field of a struct.
+    pub fn number(&self) -> u64 {
+        match self {
+            Object::Number(number) => *number,
+            _ => unreachable!("the compiler knows this field is a number"),
+        }
+    }
+
     pub fn len(&self) -> usize {
         match self {
             Object::Numbers(items) => items.len(),
@@ -246,28 +258,45 @@ impl Object {
         }
     }
 
-    pub fn equals(&self, other: &Object, floats: bool) -> bool {
-        match self {
-            Object::Numbers(items) if floats => {
+    /// Whether two values of this type are equal.
+    pub fn equals(&self, other: &Object, ty: Type) -> bool {
+        match (self, ty) {
+            (Object::Numbers(items), Type::List(Type::Float)) => {
                 let other = other.numbers();
                 items.len() == other.len()
                     && items.iter().zip(other).all(|(a, b)| same(*a, *b, true))
             }
-            Object::Numbers(items) => **items == *other.numbers(),
-            Object::Objects(items) => {
+            (Object::Numbers(items), _) => **items == *other.numbers(),
+            (Object::Objects(items), Type::List(item)) => {
                 let other = other.objects();
                 items.len() == other.len()
-                    && items.iter().zip(other).all(|(a, b)| a.equals(b, floats))
+                    && items.iter().zip(other).all(|(a, b)| a.equals(b, *item))
             }
-            Object::Map(table) => table.equals(other.map(), floats),
+            (Object::Objects(values), Type::Struct(of)) => {
+                let pairs = values.iter().zip(other.objects());
+                pairs.zip(of.fields()).all(|((a, b), field)| a.equals(b, field.ty))
+            }
+            (Object::Number(a), ty) => same(*a, other.number(), ty == Type::Float),
+            (Object::Map(table), Type::Map((_, value))) => table.equals(other.map(), *value),
             _ => self.text() == other.text(),
         }
     }
 
     /// The same value as the tree-walker has it, to print it.
     pub fn value(&self, ty: Type) -> Value {
+        let number = |n: u64, ty| match ty {
+            Type::Float => Value::Float(f64::from_bits(n)),
+            Type::Bool => Value::Bool(n != 0),
+            _ => Value::Int(n as i64),
+        };
         let item = match ty {
             Type::List(item) => item,
+            Type::Struct(of) => {
+                let fields = self.objects().iter().zip(of.fields());
+                let values = fields.map(|(value, field)| value.value(field.ty)).collect();
+                return Value::Struct(of, Rc::new(values));
+            }
+            Type::Int | Type::Float | Type::Bool => return number(self.number(), ty),
             Type::Map((key, value)) => {
                 let table = self.map();
                 let list = |object: &Object, ty| match object.value(Type::list(ty)) {
@@ -280,14 +309,7 @@ impl Object {
             _ => return Value::Str(self.text().to_string()),
         };
         let items = match self {
-            Object::Numbers(items) => items
-                .iter()
-                .map(|&n| match item {
-                    Type::Float => Value::Float(f64::from_bits(n)),
-                    Type::Bool => Value::Bool(n != 0),
-                    _ => Value::Int(n as i64),
-                })
-                .collect(),
+            Object::Numbers(items) => items.iter().map(|&n| number(n, *item)).collect(),
             _ => self.objects().iter().map(|object| object.value(*item)).collect(),
         };
         Value::List(*item, Rc::new(items))

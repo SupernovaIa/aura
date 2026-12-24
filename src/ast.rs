@@ -75,11 +75,11 @@ pub enum ExprKind {
         name: String,
         value: Box<Expr>,
     },
-    /// `name[i] = <expr>` or `name[i][j] = <expr>`: change one item of the
-    /// list a `var` holds.
+    /// `name[i] = <expr>`, `name.field = <expr>` or `name[i].field[j] = <expr>`:
+    /// change something inside what a `var` holds.
     AssignItem {
         name: String,
-        indexes: Vec<Expr>,
+        path: Vec<Step>,
         value: Box<Expr>,
     },
     /// `[a, b, c]`. The checker writes down the type of its items, which an
@@ -105,6 +105,24 @@ pub enum ExprKind {
         start: Box<Expr>,
         end: Box<Expr>,
     },
+    /// `value.field`, of a struct (D31).
+    Field {
+        value: Box<Expr>,
+        field: FieldName,
+    },
+    /// `Name(field: value, ...)`: every field, in the order they are written.
+    New {
+        ty: &'static Struct,
+        fields: Vec<(FieldName, Expr)>,
+    },
+    /// `sort(list, field)`, of a list of structs.
+    SortBy {
+        list: Box<Expr>,
+        field: FieldName,
+    },
+    /// `struct Name { field: Type ... }`, top level only. The parser already
+    /// knows them all before it starts, so the item itself does nothing.
+    Struct(&'static Struct),
     /// `{ ... }`: a new scope; evaluates to its last expression (D2).
     Block(Vec<Expr>),
     /// `if cond { ... } else { ... }`. Without `else`, evaluates to `nil`.
@@ -144,6 +162,68 @@ pub enum ExprKind {
     },
     /// `return` or `return <expr>`, only inside a function.
     Return(Option<Box<Expr>>),
+}
+
+/// One step from a value to something inside it.
+#[derive(Debug, Clone)]
+pub enum Step {
+    /// `[index]`, of a list or a map.
+    Index(Expr),
+    /// `.field`
+    Field(FieldName),
+}
+
+#[derive(Debug, Clone)]
+pub struct FieldName {
+    pub name: String,
+    pub span: Span,
+}
+
+/// A type with named fields. There is one for each declaration, kept until the
+/// program ends, so two are the same type only if they are the same one.
+pub struct Struct {
+    pub name: String,
+    /// In the order of the declaration. Empty until it has been read.
+    pub fields: OnceCell<Vec<Param>>,
+}
+
+impl Struct {
+    pub fn new(name: String) -> &'static Struct {
+        Box::leak(Box::new(Struct { name, fields: OnceCell::new() }))
+    }
+
+    pub fn fields(&self) -> &[Param] {
+        self.fields.get().map_or(&[], Vec::as_slice)
+    }
+
+    /// How to make one: `Name(field: ..., other: ...)`.
+    pub fn example(&self) -> String {
+        let names = self.fields().iter().map(|field| field.name.as_str());
+        let mut fields: Vec<String> = names.map(|name| format!("{}: ...", name)).collect();
+        if fields.is_empty() {
+            // Its declaration comes later.
+            fields.push("field: ...".to_string());
+        }
+        format!("{}({})", self.name, fields.join(", "))
+    }
+
+    /// The position and the type of a field.
+    pub fn field(&self, name: &str) -> Option<(usize, Type)> {
+        let at = self.fields().iter().position(|field| field.name == name)?;
+        Some((at, self.fields()[at].ty))
+    }
+}
+
+impl PartialEq for Struct {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl std::fmt::Debug for Struct {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.name)
+    }
 }
 
 /// What a `for`, a `forall` or an `exists` goes through (D23):
@@ -192,6 +272,7 @@ pub struct Function {
     pub body: Expr,
 }
 
+/// A parameter of a function, or a field of a struct.
 #[derive(Debug)]
 pub struct Param {
     pub name: String,
@@ -211,6 +292,7 @@ pub enum Type {
     List(&'static Type),
     /// `[String: Int]`: a map, with the types of its keys and its values.
     Map(&'static (Type, Type)),
+    Struct(&'static Struct),
 }
 
 /// The one copy of `value` that is kept until the program ends.
@@ -247,8 +329,14 @@ impl Type {
         matches!(self, Type::Int | Type::String | Type::Bool)
     }
 
+    /// Whether there are other values inside.
     pub fn is_collection(&self) -> bool {
-        matches!(self, Type::List(_) | Type::Map(_))
+        matches!(self, Type::List(_) | Type::Map(_) | Type::Struct(_))
+    }
+
+    /// Whether a list of them can be sorted.
+    pub fn has_order(&self) -> bool {
+        matches!(self, Type::Int | Type::Float | Type::String)
     }
 
     pub fn from_name(name: &str) -> Option<Type> {
@@ -266,6 +354,7 @@ impl Type {
         let name = match self {
             Type::List(item) => return format!("[{}]", item.name()),
             Type::Map((key, value)) => return format!("[{}: {}]", key.name(), value.name()),
+            Type::Struct(ty) => &ty.name,
             Type::Int => "Int",
             Type::Float => "Float",
             Type::Bool => "Bool",

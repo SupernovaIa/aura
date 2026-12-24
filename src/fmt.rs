@@ -19,12 +19,15 @@
 //! - A condition that doesn't fit takes one line per side of its `and`s or
 //!   its `or`s, which go at the start of each line, one level in. A `forall` or an
 //!   `exists` that doesn't fit has its condition below, one level in.
+//! - Each field of a struct's declaration goes on its own line, without commas.
 //! - At most one blank line in a row, never at the start or end of a block,
-//!   and always one around each function.
+//!   and always one around each function and each struct.
 //! - A trailing comment is kept on its line. Trailing comments on
 //!   consecutive lines line up, two spaces after the longest line's code.
 
-use crate::ast::{BinaryOp, Expr, ExprKind, Function, Header, LogicalOp, Type, UnaryOp};
+use crate::ast::{
+    BinaryOp, Expr, ExprKind, FieldName, Function, Header, LogicalOp, Step, Struct, Type, UnaryOp,
+};
 use crate::diagnostic::{Diagnostic, Pos, Span};
 use crate::lexer::Lexer;
 use crate::parser::Parser;
@@ -115,7 +118,15 @@ fn parse(source: &str) -> Result<(Vec<Expr>, Vec<Comment>), Diagnostic> {
 /// The AST without its positions, to compare two layouts of one program.
 /// Spans print as `@line:col-line:col` (see `Span`'s `Debug`).
 pub fn shape(items: &[Expr]) -> String {
-    let debug = format!("{:?}", items);
+    // A type shows only its name, so what it has goes apart.
+    let structs: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item.kind {
+            ExprKind::Struct(ty) => Some(ty.fields()),
+            _ => None,
+        })
+        .collect();
+    let debug = format!("{:?} {:?}", items, structs);
     let mut out = String::with_capacity(debug.len());
     let mut chars = debug.chars().peekable();
     while let Some(c) = chars.next() {
@@ -167,6 +178,7 @@ fn has_construct(expr: &Expr) -> bool {
         | ExprKind::If { .. }
         | ExprKind::While { .. }
         | ExprKind::For { .. }
+        | ExprKind::Struct(_)
         | ExprKind::Function(_) => true,
         ExprKind::Unary { right, .. } => has_construct(right),
         ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
@@ -185,9 +197,15 @@ fn has_construct(expr: &Expr) -> bool {
         ExprKind::Slice { list, start, end } => {
             [list, start, end].into_iter().any(|part| has_construct(part))
         }
-        ExprKind::AssignItem { indexes, value, .. } => {
-            indexes.iter().any(has_construct) || has_construct(value)
+        ExprKind::AssignItem { path, value, .. } => {
+            let mut indexes = path.iter().filter_map(|step| match step {
+                Step::Index(index) => Some(index),
+                Step::Field(_) => None,
+            });
+            indexes.any(has_construct) || has_construct(value)
         }
+        ExprKind::Field { value, .. } | ExprKind::SortBy { list: value, .. } => has_construct(value),
+        ExprKind::New { fields, .. } => fields.iter().any(|(_, value)| has_construct(value)),
         _ => false,
     }
 }
@@ -324,7 +342,7 @@ impl Formatter {
         let mut after_function = false;
 
         // Separates two elements: a blank line if the source had one, or
-        // always around a function.
+        // always around a function or a struct.
         let gap = |out: &mut String, this: &Self, last: Option<usize>, next: usize, force: bool| {
             if let Some(last) = last
                 && (force || this.blank_between(last, next))
@@ -334,7 +352,7 @@ impl Formatter {
         };
 
         for item in items {
-            let is_function = matches!(item.kind, ExprKind::Function(_));
+            let is_function = matches!(item.kind, ExprKind::Function(_) | ExprKind::Struct(_));
             let mut force = is_function || after_function;
             while let Some(c) = self.next_comment() {
                 if c.span.start >= item.span.start {
@@ -383,6 +401,7 @@ impl Formatter {
             | ExprKind::For { .. }
             | ExprKind::List { .. }
             | ExprKind::Map { .. }
+            | ExprKind::New { .. }
             | ExprKind::Call { .. } => {
                 if let Some(flat) = self.flat(expr)
                     && col + width(&flat) <= WIDTH
@@ -392,6 +411,21 @@ impl Formatter {
                 self.expanded(expr, level, col)
             }
             ExprKind::Function(function) => self.function(function, expr.span),
+            ExprKind::Struct(ty) => self.declared(ty, expr.span),
+            ExprKind::Field { value, field } => {
+                format!("{}.{}", self.expr(value, level, col), field.name)
+            }
+            ExprKind::SortBy { list, field } => match self.fitting(expr, col) {
+                Some(flat) => flat,
+                None => {
+                    let elements = [(Ok(&**list), list.span), (Err(&field.name), field.span)];
+                    let list = self.list(&elements, level, expr.span.end, |f, part, level| match part {
+                        Ok(list) => f.expr(list, level, level * INDENT.len()),
+                        Err(field) => field.to_string(),
+                    });
+                    format!("sort({})", list)
+                }
+            },
             ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) => self.text(expr.span),
             ExprKind::Bool(b) => b.to_string(),
             ExprKind::Nil => "nil".to_string(),
@@ -435,15 +469,16 @@ impl Formatter {
                 }
                 text + "]"
             }
-            ExprKind::AssignItem {
-                name,
-                indexes,
-                value,
-            } => {
+            ExprKind::AssignItem { name, path, value } => {
                 let mut place = name.clone();
-                for index in indexes {
+                for step in path {
                     let index_col = advance(col, &place) + 1;
-                    place = format!("{}[{}]", place, self.expr(index, level, index_col));
+                    match step {
+                        Step::Index(index) => {
+                            place = format!("{}[{}]", place, self.expr(index, level, index_col));
+                        }
+                        Step::Field(field) => place.push_str(&format!(".{}", field.name)),
+                    }
                 }
                 place.push_str(" = ");
                 let col = advance(col, &place);
@@ -570,14 +605,25 @@ impl Formatter {
             ExprKind::Slice { list, start, end } => {
                 format!("{}[{}..{}]", self.flat(list)?, self.flat(start)?, self.flat(end)?)
             }
-            ExprKind::AssignItem {
-                name,
-                indexes,
-                value,
-            } => {
+            ExprKind::Field { value, field } => format!("{}.{}", self.flat(value)?, field.name),
+            ExprKind::SortBy { list, field } => format!("sort({}, {})", self.flat(list)?, field.name),
+            ExprKind::New { ty, fields } => {
+                if self.comment_in(expr.span) {
+                    return None;
+                }
+                let fields: Option<Vec<String>> = fields
+                    .iter()
+                    .map(|(field, value)| Some(format!("{}: {}", field.name, self.flat(value)?)))
+                    .collect();
+                format!("{}({})", ty.name, fields?.join(", "))
+            }
+            ExprKind::AssignItem { name, path, value } => {
                 let mut text = name.clone();
-                for index in indexes {
-                    text.push_str(&format!("[{}]", self.flat(index)?));
+                for step in path {
+                    text.push_str(&match step {
+                        Step::Index(index) => format!("[{}]", self.flat(index)?),
+                        Step::Field(field) => format!(".{}", field.name),
+                    });
                 }
                 format!("{} = {}", text, self.flat(value)?)
             }
@@ -617,7 +663,7 @@ impl Formatter {
             ExprKind::Assign { name, value } => format!("{} = {}", name, self.flat(value)?),
             ExprKind::Return(None) => "return".to_string(),
             ExprKind::Return(Some(value)) => format!("return {}", self.flat(value)?),
-            ExprKind::Function(_) => return None,
+            ExprKind::Function(_) | ExprKind::Struct(_) => return None,
             ExprKind::Call { name, args } => {
                 if self.comment_in(expr.span) {
                     return None;
@@ -737,7 +783,19 @@ impl Formatter {
                 // An empty one is only here because of a comment inside.
                 format!("[{}{}]", list, if pairs.is_empty() { ":" } else { "" })
             }
-            _ => unreachable!("only blocks, if, loops, lists, maps and calls expand"),
+            ExprKind::New { ty, fields } => {
+                let elements: Vec<(&(FieldName, Expr), Span)> = fields
+                    .iter()
+                    .map(|given| (given, given.0.span.to(given.1.span)))
+                    .collect();
+                let list = self.list(&elements, level, expr.span.end, |f, (field, value), level| {
+                    let name = format!("{}: ", field.name);
+                    let value = f.expr(value, level, level * INDENT.len() + width(&name));
+                    name + &value
+                });
+                format!("{}({})", ty.name, list)
+            }
+            _ => unreachable!("only blocks, if, loops, lists, maps, structs and calls expand"),
         }
     }
 
@@ -753,6 +811,31 @@ impl Formatter {
         text.push_str(&self.items(items, level + 1, Some(block.span.end)));
         text.push_str(&format!("{}}}", indent(level)));
         text
+    }
+
+    /// `struct Name {`, its fields, one per line, and `}`.
+    fn declared(&mut self, ty: &Struct, span: Span) -> String {
+        let mut text = format!("struct {} {{", ty.name);
+        // The line of the source where what is already written ends.
+        let mut last = span.start.line;
+        for (i, field) in ty.fields().iter().enumerate() {
+            if field.span.start.line > last {
+                text.push_str(&self.trailing(last));
+            }
+            text.push('\n');
+            if i > 0 && self.blank_between(last, field.span.start.line) {
+                text.push('\n');
+            }
+            text.push_str(&self.comments_before(field.span.start, 1));
+            text.push_str(&format!("{}{}: {}", INDENT, field.name, field.ty.name()));
+            last = field.span.end.line;
+        }
+        if span.end.line > last {
+            text.push_str(&self.trailing(last));
+        }
+        text.push('\n');
+        text.push_str(&self.comments_before(span.end, 1));
+        text + "}"
     }
 
     /// The elements of a split list, one per line with a trailing comma,

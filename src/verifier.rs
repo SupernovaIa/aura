@@ -16,14 +16,17 @@
 //!
 //! A list is an array of items, one per integer, and a size (D23). What the
 //! array has outside the size means nothing, and nothing can look at it. A map
-//! is the list of its keys, where each one is in it, and their values (D24).
+//! is the list of its keys, where each one is in it, and their values (D24). A
+//! struct is a datatype with one constructor (D31).
 //!
 //! The code at the top level is verified like the body of a function.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::ast::{BinaryOp, Expr, ExprKind, Function, Header, LogicalOp, Type, UnaryOp};
+use crate::ast::{
+    BinaryOp, Expr, ExprKind, FieldName, Function, Header, LogicalOp, Step, Struct, Type, UnaryOp,
+};
 use crate::builtin;
 use crate::contract;
 use crate::diagnostic::{Code, Diagnostic, Pos, Span};
@@ -49,15 +52,23 @@ pub fn verify(items: &[Expr], stops: bool) -> Result<(), Failure> {
         })
         .collect();
 
+    let structs: Vec<&'static Struct> = items
+        .iter()
+        .filter_map(|item| match item.kind {
+            ExprKind::Struct(ty) => Some(ty),
+            _ => None,
+        })
+        .collect();
+
     let mut claims = Vec::new();
     for item in items {
         if let ExprKind::Function(function) = &item.kind {
-            let mut verifier = Verifier::new(&functions, Some(function), stops);
+            let mut verifier = Verifier::new(&functions, &structs, Some(function), stops);
             verifier.function(function);
             claims.append(&mut verifier.claims);
         }
     }
-    let mut verifier = Verifier::new(&functions, None, stops);
+    let mut verifier = Verifier::new(&functions, &structs, None, stops);
     let _ = verifier.block(items);
     claims.append(&mut verifier.claims);
 
@@ -243,7 +254,8 @@ struct Term {
     smt: String,
     ty: Type,
     /// The items of a list written as one (`[a, b]`), which make it simpler
-    /// to work with than a list of which only the size is known.
+    /// to work with than a list of which only the size is known. Of a struct,
+    /// its fields, when they are known one by one.
     items: Option<Vec<String>>,
 }
 
@@ -287,6 +299,11 @@ impl Term {
                     items.iter().map(|item| Term::new(item.clone(), *ty).value()).collect();
                 Some(Value::List(*ty, Rc::new(values?)))
             }
+            Type::Struct(of) => {
+                self.items.as_ref()?;
+                let values: Option<Vec<Value>> = fields(self).iter().map(Term::value).collect();
+                Some(Value::Struct(of, Rc::new(values?)))
+            }
             _ => None,
         }
     }
@@ -320,6 +337,7 @@ fn sort(ty: Type) -> String {
     let name = match ty {
         Type::List(item) => return format!("(Seq_ {})", sort(*item)),
         Type::Map((key, value)) => return format!("(Map_ {} {})", sort(*key), sort(*value)),
+        Type::Struct(of) => return format!("s_{}", of.name),
         Type::Int => "Int",
         Type::Float => "(_ FloatingPoint 11 53)",
         Type::Bool | Type::Nil => "Bool",
@@ -404,7 +422,81 @@ fn filler(ty: Type) -> String {
             &constant(*key, *value, &filler(*value)),
             ty,
         ),
+        Type::Struct(of) => new(of, of.fields().iter().map(|field| filler(field.ty)).collect()).smt,
     }
+}
+
+// --- Structs ---
+
+/// A struct from the values of its fields, in the order of the declaration.
+fn new(of: &'static Struct, fields: Vec<String>) -> Term {
+    Term {
+        smt: format!("(new_{} {})", of.name, fields.join(" ")),
+        ty: Type::Struct(of),
+        items: Some(fields),
+    }
+}
+
+/// The name of the function that gives a field: by position, so no name in the
+/// program can look like another thing here.
+fn getter(of: &Struct, at: usize) -> String {
+    format!("s_{}${}", of.name, at)
+}
+
+/// The values of all the fields.
+fn fields(value: &Term) -> Vec<Term> {
+    let Type::Struct(of) = value.ty else { unreachable!("the checker made sure") };
+    let one = |(at, field): (usize, &crate::ast::Param)| match &value.items {
+        Some(items) => Term::new(items[at].as_str(), field.ty),
+        None => Term::new(format!("({} {})", getter(of, at), value.smt), field.ty),
+    };
+    of.fields().iter().enumerate().map(one).collect()
+}
+
+fn field(value: &Term, name: &FieldName) -> Term {
+    fields(value).swap_remove(place_of(value.ty, name))
+}
+
+fn place_of(ty: Type, field: &FieldName) -> usize {
+    match ty {
+        Type::Struct(of) => of.field(&field.name).expect("the checker made sure").0,
+        _ => unreachable!("the checker made sure"),
+    }
+}
+
+/// Say what each struct that a question mentions is, the ones inside others
+/// first.
+fn declare_structs(structs: &[&'static Struct], mentions: impl Fn(&str) -> bool) -> String {
+    fn declare(ty: Type, done: &mut Vec<&'static Struct>, found: &mut String) {
+        match ty {
+            Type::List(item) => declare(*item, done, found),
+            Type::Map((_, value)) => declare(*value, done, found),
+            Type::Struct(of) if !done.contains(&of) => {
+                done.push(of);
+                of.fields().iter().for_each(|field| declare(field.ty, done, found));
+                let parts = of.fields().iter().enumerate();
+                let parts: Vec<String> = parts
+                    .map(|(at, field)| format!("({} {})", getter(of, at), sort(field.ty)))
+                    .collect();
+                found.push_str(&format!(
+                    "(declare-datatypes (({} 0)) (((new_{} {}))))\n",
+                    sort(ty),
+                    of.name,
+                    parts.join(" ")
+                ));
+            }
+            _ => {}
+        }
+    }
+    let mut found = String::new();
+    let mut done = Vec::new();
+    for of in structs {
+        let ty = Type::Struct(of);
+        if mentions(&sort(ty)) || mentions(&format!("new_{}", of.name)) {
+            declare(ty, &mut done, &mut found);
+        }
+    }
+    found
 }
 
 // --- Maps ---
@@ -514,6 +606,10 @@ fn equal(left: &Term, right: &Term) -> String {
         Type::Float => return format!("(fp.eq {} {})", l, r),
         Type::List(inner) => *inner,
         Type::Map((_, value)) => return same_pairs(l, r, *value),
+        Type::Struct(_) if !is_plain(left.ty) => {
+            let pairs = fields(left).into_iter().zip(fields(right));
+            return pairs.fold("true".to_string(), |all, (a, b)| and(&all, &equal(&a, &b)));
+        }
         _ => return format!("(= {} {})", l, r),
     };
     let same = |index: &str| {
@@ -533,22 +629,55 @@ fn equal(left: &Term, right: &Term) -> String {
     }
 }
 
-/// `list[path...] = value`: the list, or the map, with that one item changed.
-fn changed(list: &str, ty: Type, path: &[String], value: &str) -> String {
-    let Some((index, rest)) = path.split_first() else {
-        return value.to_string();
+/// Whether two values of this type are equal exactly when the solver says that
+/// they are the same one.
+fn is_plain(ty: Type) -> bool {
+    match ty {
+        Type::Struct(of) => of.fields().iter().all(|field| is_plain(field.ty)),
+        Type::Float | Type::List(_) | Type::Map(_) => false,
+        _ => true,
+    }
+}
+
+/// One step from a value to something inside it.
+enum Place {
+    /// Of a list or a map.
+    Item(Term),
+    /// Of a struct: its position.
+    Field(usize),
+}
+
+/// What is there, and what must be true for it to be.
+fn follow(from: &Term, place: &Place) -> (String, Term) {
+    match place {
+        Place::Item(index) => at(from, index),
+        Place::Field(at) => ("true".to_string(), fields(from).swap_remove(*at)),
+    }
+}
+
+/// `whole.path = value`: the same list, map or struct with that one change.
+fn changed(whole: &Term, path: &[Place], value: &Term) -> Term {
+    let Some((place, rest)) = path.split_first() else {
+        return value.clone();
     };
-    let inner = match ty {
-        Type::List(inner) => inner,
-        Type::Map((_, inner)) => {
-            let new = changed(&value_of(list, index), *inner, rest, value);
-            return put(list, ty, index, &new);
+    let smt = &whole.smt;
+    match (whole.ty, place) {
+        (Type::List(inner), Place::Item(index)) => {
+            let new = changed(&Term::new(item(smt, &index.smt), *inner), rest, value).smt;
+            let array = format!("(store (items {}) {} {})", smt, index.smt, new);
+            Term::new(seq(&array, &size(smt), whole.ty), whole.ty)
+        }
+        (Type::Map((_, inner)), Place::Item(key)) => {
+            let new = changed(&Term::new(value_of(smt, &key.smt), *inner), rest, value).smt;
+            Term::new(put(smt, whole.ty, &key.smt, &new), whole.ty)
+        }
+        (Type::Struct(of), Place::Field(at)) => {
+            let mut fields = fields(whole);
+            fields[*at] = changed(&fields[*at], rest, value);
+            new(of, fields.into_iter().map(|field| field.smt).collect())
         }
         _ => unreachable!("the checker made sure"),
-    };
-    let new = changed(&item(list, index), *inner, rest, value);
-    let array = format!("(store (items {}) {} {})", list, index, new);
-    seq(&array, &size(list), ty)
+    }
 }
 
 /// What is true of every value of a type: Ints and sizes have limits.
@@ -557,6 +686,10 @@ fn limits(value: &str, ty: Type) -> Option<String> {
         Type::Int => Some(in_range(value)),
         // It isn't before the empty one, when the order matters (D30).
         Type::String => Some(format!("(text_ {})", value)),
+        Type::Struct(_) => fields(&Term::new(value, ty))
+            .iter()
+            .filter_map(|field| limits(&field.smt, field.ty))
+            .reduce(|all, one| and(&all, &one)),
         Type::List(inner) => {
             let sizes = size_in_range(value);
             let q = bound(&[value]);
@@ -637,6 +770,10 @@ fn written(smt: &str, ty: Type, most: usize) -> String {
             }
             map(&written(&keys, Type::list(*key), most), &place, &vals, ty)
         }
+        Type::Struct(of) => {
+            let fields = fields(&Term::new(smt, ty));
+            new(of, fields.iter().map(|field| inside(&field.smt, field.ty)).collect()).smt
+        }
         _ => smt.to_string(),
     }
 }
@@ -656,6 +793,10 @@ fn parts(smt: &str, ty: Type, most: usize) -> Vec<(String, Type)> {
             }
             return found;
         }
+        Type::Struct(_) => {
+            let fields = fields(&Term::new(smt, ty));
+            return fields.iter().flat_map(|field| parts(&field.smt, field.ty, most)).collect();
+        }
         _ => return vec![(smt.to_string(), ty)],
     };
     let mut found = vec![(size(smt), Type::Int)];
@@ -668,6 +809,7 @@ fn parts(smt: &str, ty: Type, most: usize) -> Vec<(String, Type)> {
 fn has_maps(ty: Type) -> bool {
     match ty {
         Type::List(inner) => has_maps(*inner),
+        Type::Struct(of) => of.fields().iter().any(|field| has_maps(field.ty)),
         ty => matches!(ty, Type::Map(_)),
     }
 }
@@ -696,12 +838,24 @@ fn small(smt: &str, ty: Type, most: usize, near: bool) -> Vec<String> {
             }
             found
         }
+        Type::Struct(_) => {
+            let fields = fields(&Term::new(smt, ty));
+            fields.iter().flat_map(|field| small(&field.smt, field.ty, most, near)).collect()
+        }
         _ => Vec::new(),
     }
 }
 
 /// A value as Aura writes it, from the values of its `parts`.
 fn shown(ty: Type, most: usize, values: &mut impl Iterator<Item = String>) -> String {
+    if let Type::Struct(of) = ty {
+        let fields: Vec<String> = of
+            .fields()
+            .iter()
+            .map(|field| format!("{}: {}", field.name, shown(field.ty, most, values)))
+            .collect();
+        return format!("{}({})", of.name, fields.join(", "));
+    }
     let mut next = || values.next().unwrap_or_else(|| "?".to_string());
     if !ty.is_collection() {
         return next();
@@ -833,14 +987,21 @@ fn declare_texts(script: &str, goal: &str) -> String {
         let key = sort.split(' ').nth(1).unwrap_or("");
         found.push_str(&format!("(declare-fun |remove {}| ({} {}) {})\n", sort, sort, key, sort));
     }
-    for item in ["Int", "String", "(_ FloatingPoint 11 53)"] {
-        let list = format!("(Seq_ {})", item);
-        let name = format!("(|sort {}| ", list);
-        if script.contains(&name) || goal.contains(&name) {
-            found.push_str(&format!("(declare-fun |sort {list}| ({list}) {list})\n"));
-            for way in ["came", "goes"] {
-                found.push_str(&format!("(declare-fun |{way} {list}| ({list} Int) Int)\n"));
+    let mut sorted: Vec<&str> = Vec::new();
+    for text in [script, goal] {
+        for rest in text.split("(|sort ").skip(1) {
+            let name = rest.split('|').next().unwrap_or("");
+            if !sorted.contains(&name) {
+                sorted.push(name);
             }
+        }
+    }
+    for name in sorted {
+        // The type of the list and, with structs, the position of a field.
+        let list = &name[..name.rfind(')').map_or(0, |end| end + 1)];
+        found.push_str(&format!("(declare-fun |sort {name}| ({list}) {list})\n"));
+        for way in ["came", "goes"] {
+            found.push_str(&format!("(declare-fun |{way} {name}| ({list} Int) Int)\n"));
         }
     }
     found
@@ -866,7 +1027,7 @@ fn about_text(name: &str, args: &[Term]) -> (String, Term) {
         };
     }
     match name {
-        "sort" => return sorted(&args[0]),
+        "sort" => return sorted(&args[0], None),
         "remove" => return without(&args[0], &args[1]),
         _ => {}
     }
@@ -931,7 +1092,7 @@ fn text_facts(name: &str, args: &[Term], result: &Term) -> Vec<String> {
                 ),
             ]
         }
-        ("sort", _) => sorted_facts(&args[0], result),
+        ("sort", _) => sorted_facts(&args[0], None, result),
         ("remove", _) => removed_facts(&args[0], &args[1], result),
         _ => Vec::new(),
     }
@@ -964,6 +1125,22 @@ fn clause_facts(expr: &Expr, names: &dyn Fn(&str) -> Term, facts: &mut Vec<Strin
         }
         ExprKind::List { items, .. } => {
             items.iter().for_each(|item| clause_facts(item, names, facts));
+        }
+        ExprKind::Field { value, .. } => clause_facts(value, names, facts),
+        ExprKind::New { fields, .. } => {
+            fields.iter().for_each(|(_, value)| clause_facts(value, names, facts));
+        }
+        ExprKind::SortBy { list, field } => {
+            clause_facts(list, names, facts);
+            let (_, list) = formula(list, names);
+            if !about_many(&[&list.smt]) {
+                let (works, result) = sorted(&list, Some(field));
+                let known = sorted_facts(&list, Some(field), &result);
+                facts.extend(known.into_iter().map(|fact| match works.as_str() {
+                    "true" => fact,
+                    _ => format!("(=> {} {})", works, fact),
+                }));
+            }
         }
         ExprKind::Map { pairs, .. } => {
             for (key, value) in pairs {
@@ -1284,34 +1461,58 @@ fn about_many(parts: &[&String]) -> bool {
     words.into_iter().any(|word| word.starts_with("i_"))
 }
 
-/// How much `sort` knows about its result, and what must be true for it to work.
-fn sorted(list: &Term) -> (String, Term) {
-    let works = match list.ty {
+/// The name of a list in `sort`: its type, and the field that gives the order.
+fn sorting(list: &Term, by: Option<&FieldName>) -> String {
+    match (list.ty, by) {
+        (Type::List(item), Some(field)) => format!("{} {}", sort(list.ty), place_of(*item, field)),
+        _ => sort(list.ty),
+    }
+}
+
+/// What `sort` compares of the item at a position.
+fn compared(list: &str, ty: Type, by: Option<&FieldName>, index: &str) -> Term {
+    let one = Term::new(item(list, index), ty);
+    by.map_or(one.clone(), |name| field(&one, name))
+}
+
+/// The result of `sort`, and what must be true for it to work.
+fn sorted(list: &Term, by: Option<&FieldName>) -> (String, Term) {
+    let Type::List(ty) = list.ty else { unreachable!("the checker made sure") };
+    let q = bound(&[&list.smt]);
+    let one = compared(&list.smt, *ty, by, &q);
+    let works = match one.ty {
         // A NaN has no place in the order.
-        Type::List(Type::Float) => {
-            let q = bound(&[&list.smt]);
-            let fine = not(&format!("(fp.isNaN {})", item(&list.smt, &q)));
+        Type::Float => {
+            let fine = not(&format!("(fp.isNaN {})", one.smt));
             format!("(forall (({q} Int)) (=> {} {fine}))", within("0", &q, &size(&list.smt)))
         }
         _ => "true".to_string(),
     };
-    (works, Term::new(format!("(|sort {}| {})", sort(list.ty), list.smt), list.ty))
+    (works, Term::new(format!("(|sort {}| {})", sorting(list, by), list.smt), list.ty))
 }
 
 /// The result of `sort` is in order, and it is the same items: each one comes
 /// from one position of the list, and each position goes to one of the result.
-fn sorted_facts(list: &Term, result: &Term) -> Vec<String> {
+/// By a field, those with the same value also keep the order they had.
+fn sorted_facts(list: &Term, by: Option<&FieldName>, result: &Term) -> Vec<String> {
     let Type::List(ty) = list.ty else { return Vec::new() };
     let (l, r) = (&list.smt, &result.smt);
     let i = bound(&[l, r]);
     let j = bound(&[&i]);
     let count = size(r);
-    let one = |list: &str, index: &str| Term::new(item(list, index), *ty);
-    let (_, ordered) = binary(&one(r, &i), BinaryOp::LessEqual, &one(r, &j));
-    let place = |way: &str| format!("(|{} {}| {} {})", way, sort(list.ty), l, i);
+    let (first, second) = (compared(r, *ty, by, &i), compared(r, *ty, by, &j));
+    let (_, ordered) = binary(&first, BinaryOp::LessEqual, &second);
+    let place = |way: &str, i: &str| format!("(|{} {}| {} {})", way, sorting(list, by), l, i);
+    let kept = match by {
+        Some(_) => {
+            let earlier = format!("(< {} {})", place("came", &i), place("came", &j));
+            format!("(=> {} {})", equal(&first, &second), earlier)
+        }
+        None => "true".to_string(),
+    };
     let pair = |from: &str, to: &str, way: &str, back: &str| {
-        let there = place(way);
-        let again = place(back).replace(&format!(" {})", i), &format!(" {})", there));
+        let there = place(way, &i);
+        let again = place(back, &there);
         format!(
             "(forall (({i} Int)) (! (=> {} (and {} (= {} {}) (= {again} {i}))) :pattern ({})))",
             within("0", &i, &count),
@@ -1325,7 +1526,7 @@ fn sorted_facts(list: &Term, result: &Term) -> Vec<String> {
         format!("(= {} {})", count, size(l)),
         format!(
             "(forall (({i} Int) ({j} Int)) (! (=> (and (<= 0 {i}) (< {i} {j}) (< {j} {count})) {}) :pattern ({} {})))",
-            ordered.smt,
+            and(&ordered.smt, &kept),
             item(r, &i),
             item(r, &j)
         ),
@@ -1438,6 +1639,28 @@ fn formula(expr: &Expr, names: &dyn Fn(&str) -> Term) -> (String, Term) {
             let ty = *item.get().expect("the checker knows its type");
             (works, list(values, ty))
         }
+        ExprKind::Field { value, field: name } => {
+            let (works, value) = formula(value, names);
+            (works, field(&value, name))
+        }
+        ExprKind::New { ty, fields } => {
+            let mut works = fine();
+            let mut values = vec![String::new(); fields.len()];
+            for (name, value) in fields {
+                let (value_works, value) = formula(value, names);
+                works = and(&works, &value_works);
+                if value.ty == Type::Int && value.number().is_none() {
+                    works = and(&works, &in_range(&value.smt));
+                }
+                values[place_of(Type::Struct(ty), name)] = value.smt;
+            }
+            (works, new(ty, values))
+        }
+        ExprKind::SortBy { list, field } => {
+            let (list_works, list) = formula(list, names);
+            let (works, value) = sorted(&list, Some(field));
+            (and(&list_works, &works), value)
+        }
         ExprKind::Index { list, index } => {
             let (list_works, list) = formula(list, names);
             let (index_works, index) = formula(index, names);
@@ -1548,6 +1771,7 @@ type Each<'a> = (Option<(String, Term)>, Option<(&'a str, Term)>);
 
 struct Verifier<'a> {
     functions: &'a HashMap<String, Rc<Function>>,
+    structs: &'a [&'static Struct],
     /// `None` for the code at the top level.
     current: Option<&'a Function>,
     /// Whether to prove that operations can't stop the program.
@@ -1566,11 +1790,13 @@ struct Verifier<'a> {
 impl<'a> Verifier<'a> {
     fn new(
         functions: &'a HashMap<String, Rc<Function>>,
+        structs: &'a [&'static Struct],
         current: Option<&'a Function>,
         stops: bool,
     ) -> Self {
         Verifier {
             functions,
+            structs,
             current,
             stops,
             declarations: format!(
@@ -1707,7 +1933,8 @@ impl<'a> Verifier<'a> {
             script.push_str(&format!("(assert {})\n", fact));
         }
         let texts = declare_texts(&script, &goal);
-        script.insert_str(0, &texts);
+        let structs = declare_structs(self.structs, |name| script.contains(name) || goal.contains(name));
+        script.insert_str(0, &(structs + &texts));
         let mentions = |words: [&str; 2]| {
             words.iter().any(|word| script.contains(word) || goal.contains(word))
         };
@@ -1771,7 +1998,9 @@ impl<'a> Verifier<'a> {
     fn result(&self, expr: &Expr, value: &Term) -> Names {
         match &expr.kind {
             ExprKind::Grouping(inner) => self.result(inner, value),
-            ExprKind::Call { .. } | ExprKind::Index { .. } if value.value().is_none() => {
+            ExprKind::Call { .. } | ExprKind::Index { .. } | ExprKind::Field { .. }
+                if value.value().is_none() && !is_field_of_variable(expr) =>
+            {
                 vec![(contract::text(expr), value.clone())]
             }
             _ => Vec::new(),
@@ -1915,6 +2144,12 @@ impl<'a> Verifier<'a> {
             return Term::new(a.smt, a.ty);
         }
         let ty = a.ty;
+        if let Type::Struct(of) = ty {
+            // Field by field, so what is the same on both paths stays known.
+            let pairs = fields(&a).into_iter().zip(fields(&b));
+            let fields = pairs.map(|(a, b)| self.choose(first, a, b).smt).collect();
+            return self.named(new(of, fields));
+        }
         self.named(Term::new(format!("(ite {} {} {})", first, a.smt, b.smt), ty))
     }
 
@@ -2043,40 +2278,76 @@ impl<'a> Verifier<'a> {
                 self.assign(name, value);
                 Some(Term::nil())
             }
-            ExprKind::AssignItem {
-                name,
-                indexes,
-                value,
-            } => {
-                let mut path = Vec::new();
-                for index in indexes {
-                    let index = self.expr(index)?;
-                    path.push(self.named(index));
+            ExprKind::AssignItem { name, path, value } => {
+                let whole = self.lookup(name);
+                let mut places = Vec::new();
+                let mut ty = whole.ty;
+                for step in path {
+                    let place = match step {
+                        Step::Index(index) => {
+                            let index = self.expr(index)?;
+                            Place::Item(self.named(index))
+                        }
+                        Step::Field(field) => Place::Field(place_of(ty, field)),
+                    };
+                    ty = match (ty, &place) {
+                        (Type::Struct(of), Place::Field(at)) => of.fields()[*at].ty,
+                        (Type::List(inner) | Type::Map((_, inner)), _) => *inner,
+                        _ => unreachable!("the checker made sure"),
+                    };
+                    places.push(place);
                 }
                 let value = self.expr(value)?;
                 let value = self.named(value);
-                let list = self.lookup(name);
-                let mut place = list.clone();
-                for (i, index) in path.iter().enumerate() {
-                    let (works, inner) = at(&place, index);
+                let whole = self.lookup(name);
+                let mut inside = whole.clone();
+                // `name[a].b`, up to each step.
+                let mut text = Expr::new(ExprKind::Variable(name.clone()), expr.span);
+                for (i, (step, place)) in path.iter().zip(&places).enumerate() {
+                    let (works, next) = follow(&inside, place);
+                    let longer = stepped(text.clone(), step, expr.span);
                     // The last index can add a key to a map.
-                    if i + 1 < path.len() || matches!(place.ty, Type::List(_)) {
-                        // `name[a][b]`, up to this index.
-                        let mut changed = Expr::new(ExprKind::Variable(name.clone()), expr.span);
-                        for index in &indexes[..i] {
-                            changed = indexed(changed, index, expr.span);
-                        }
-                        let operation = indexed(changed.clone(), &indexes[i], expr.span);
-                        self.must_have(&works, &place, &operation, &changed, &indexes[i]);
+                    if let Step::Index(index) = step
+                        && (i + 1 < path.len() || matches!(inside.ty, Type::List(_)))
+                    {
+                        self.must_have(&works, &inside, &longer, &text, index);
                         self.assume(works);
                     }
-                    place = inner;
+                    (inside, text) = (next, longer);
                 }
-                let path: Vec<String> = path.into_iter().map(|index| index.smt).collect();
-                let new = changed(&list.smt, list.ty, &path, &value.smt);
-                let new = self.named(Term::new(new, list.ty));
+                let new = self.named(changed(&whole, &places, &value));
                 self.assign(name, new);
                 Some(Term::nil())
+            }
+            ExprKind::Field { value, field: name } => {
+                let value = self.expr(value)?;
+                let value = self.named(value);
+                let value = field(&value, name);
+                match value.smt.starts_with('(') {
+                    true => Some(self.checked("true".to_string(), value)),
+                    false => Some(value),
+                }
+            }
+            ExprKind::New { ty, fields } => {
+                let mut values = vec![String::new(); fields.len()];
+                for (name, value) in fields {
+                    let value = self.expr(value)?;
+                    values[place_of(Type::Struct(ty), name)] = self.named(value).smt;
+                }
+                Some(new(ty, values))
+            }
+            ExprKind::SortBy { list, field } => {
+                let term = self.expr(list)?;
+                let term = self.named(term);
+                let (works, value) = sorted(&term, Some(field));
+                let says = ["can compare a NaN", "never compares a NaN"];
+                let seen = self.seen(&[list]);
+                self.can_stop(&works, Code::E305, expr, says, seen);
+                let value = self.checked(works, value);
+                for fact in sorted_facts(&term, Some(field), &value) {
+                    self.assume(fact);
+                }
+                Some(value)
             }
             ExprKind::List { items, item } => {
                 let mut values = Vec::new();
@@ -2226,7 +2497,7 @@ impl<'a> Verifier<'a> {
                 self.end_of_turn();
                 None
             }
-            ExprKind::Function(_) => Some(Term::nil()),
+            ExprKind::Function(_) | ExprKind::Struct(_) => Some(Term::nil()),
             ExprKind::Return(value) => {
                 let result = match value {
                     Some(value) => self.expr(value)?,
@@ -2260,7 +2531,9 @@ impl<'a> Verifier<'a> {
         }
         if value.ty.is_collection() && value.items.is_none() {
             let value = self.named(value);
-            self.assume(format!("(<= 0 {} {})", count(&value.smt, value.ty), i64::MAX));
+            if !matches!(value.ty, Type::Struct(_)) {
+                self.assume(format!("(<= 0 {} {})", count(&value.smt, value.ty), i64::MAX));
+            }
             return value;
         }
         value
@@ -2392,19 +2665,29 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    /// Forget what a loop changes, to stand at the start of any turn.
+    /// Forget what a loop changes, to stand at the start of any turn. If it only
+    /// changes some fields of a struct, the rest is still known.
     fn forget(&mut self, parts: &[&Expr]) {
-        let mut assigned = Vec::new();
+        let mut found = Vec::new();
         for part in parts {
-            assignments(part, &mut assigned);
+            changes(part, &mut found);
         }
-        for name in assigned {
+        for (name, path) in found {
             // A name declared inside the loop isn't in scope yet.
-            let known = self.visible().iter().any(|(other, _)| *other == name);
+            let known = self.visible().iter().any(|(other, _)| other == name);
             if known {
-                let value = self.lookup(&name);
-                let value = self.unknown(value.ty);
-                self.assign(&name, value);
+                let whole = self.lookup(name);
+                let mut places = Vec::new();
+                let mut ty = whole.ty;
+                for field in path {
+                    let Type::Struct(of) = ty else { unreachable!("the checker made sure") };
+                    let at = place_of(ty, field);
+                    ty = of.fields()[at].ty;
+                    places.push(Place::Field(at));
+                }
+                let value = self.unknown(ty);
+                let value = self.named(changed(&whole, &places, &value));
+                self.assign(name, value);
                 self.state.loose = true;
             }
         }
@@ -2472,6 +2755,26 @@ impl<'a> Verifier<'a> {
 
 /// The names assigned anywhere inside an expression, once each.
 pub fn assignments(expr: &Expr, found: &mut Vec<String>) {
+    let mut all = Vec::new();
+    changes(expr, &mut all);
+    for (name, _) in all {
+        if !found.iter().any(|other| other == name) {
+            found.push(name.to_string());
+        }
+    }
+}
+
+/// What an expression assigns anywhere inside it, once each: a name, and the
+/// fields that lead to what changes. `e.items[i] = 0` changes `e.items`.
+fn changes<'a>(expr: &'a Expr, found: &mut Vec<(&'a str, Vec<&'a FieldName>)>) {
+    let mut add = |name: &'a str, path: Vec<&'a FieldName>| {
+        let same = |other: &[&FieldName]| {
+            other.len() == path.len() && other.iter().zip(&path).all(|(a, b)| a.name == b.name)
+        };
+        if !found.iter().any(|(other, fields)| *other == name && same(fields)) {
+            found.push((name, path));
+        }
+    };
     match &expr.kind {
         ExprKind::Int(_)
         | ExprKind::Float(_)
@@ -2484,54 +2787,58 @@ pub fn assignments(expr: &Expr, found: &mut Vec<String>) {
         | ExprKind::Assert(_)
         | ExprKind::Quantifier { .. }
         | ExprKind::Function(_)
+        | ExprKind::Struct(_)
         | ExprKind::Return(None) => {}
         ExprKind::Assign { name, value } => {
-            assignments(value, found);
-            if !found.contains(name) {
-                found.push(name.clone());
-            }
+            add(name, Vec::new());
+            changes(value, found);
         }
-        ExprKind::AssignItem {
-            name,
-            indexes,
-            value,
-        } => {
-            for index in indexes {
-                assignments(index, found);
+        ExprKind::AssignItem { name, path, value } => {
+            let fields = path.iter().map_while(|step| match step {
+                Step::Field(field) => Some(field),
+                Step::Index(_) => None,
+            });
+            add(name, fields.collect());
+            for step in path {
+                if let Step::Index(index) = step {
+                    changes(index, found);
+                }
             }
-            assignments(value, found);
-            if !found.contains(name) {
-                found.push(name.clone());
-            }
+            changes(value, found);
+        }
+        ExprKind::New { fields, .. } => {
+            fields.iter().for_each(|(_, value)| changes(value, found));
         }
         ExprKind::Unary { right: inner, .. }
         | ExprKind::Grouping(inner)
+        | ExprKind::Field { value: inner, .. }
+        | ExprKind::SortBy { list: inner, .. }
         | ExprKind::Print(inner)
         | ExprKind::Declare { value: inner, .. }
-        | ExprKind::Return(Some(inner)) => assignments(inner, found),
+        | ExprKind::Return(Some(inner)) => changes(inner, found),
         ExprKind::Binary { left, right, .. }
         | ExprKind::Logical { left, right, .. }
         | ExprKind::Index {
             list: left,
             index: right,
         } => {
-            assignments(left, found);
-            assignments(right, found);
+            changes(left, found);
+            changes(right, found);
         }
         ExprKind::Slice { list, start, end } => {
-            [list, start, end].into_iter().for_each(|part| assignments(part, found));
+            [list, start, end].into_iter().for_each(|part| changes(part, found));
         }
         ExprKind::Map { pairs, .. } => {
             for (key, value) in pairs {
-                assignments(key, found);
-                assignments(value, found);
+                changes(key, found);
+                changes(value, found);
             }
         }
         ExprKind::Block(items)
         | ExprKind::Call { args: items, .. }
         | ExprKind::List { items, .. } => {
             for item in items {
-                assignments(item, found);
+                changes(item, found);
             }
         }
         ExprKind::If {
@@ -2539,28 +2846,42 @@ pub fn assignments(expr: &Expr, found: &mut Vec<String>) {
             then_branch,
             else_branch,
         } => {
-            assignments(condition, found);
-            assignments(then_branch, found);
+            changes(condition, found);
+            changes(then_branch, found);
             if let Some(else_branch) = else_branch {
-                assignments(else_branch, found);
+                changes(else_branch, found);
             }
         }
         ExprKind::For { header, body, .. } => {
-            assignments(&header.over, found);
+            changes(&header.over, found);
             if let Some(end) = &header.end {
-                assignments(end, found);
+                changes(end, found);
             }
-            assignments(body, found);
+            changes(body, found);
         }
         ExprKind::While { condition, body, .. } => {
-            assignments(condition, found);
-            assignments(body, found);
+            changes(condition, found);
+            changes(body, found);
         }
     }
 }
 
-/// `list[index]`, to talk about it.
-fn indexed(list: Expr, index: &Expr, span: Span) -> Expr {
-    let (list, index) = (Box::new(list), Box::new(index.clone()));
-    Expr::new(ExprKind::Index { list, index }, span)
+/// `value[index]` or `value.field`, to talk about it.
+fn stepped(value: Expr, step: &Step, span: Span) -> Expr {
+    let value = Box::new(value);
+    let kind = match step {
+        Step::Index(index) => ExprKind::Index { list: value, index: Box::new(index.clone()) },
+        Step::Field(field) => ExprKind::Field { value, field: field.clone() },
+    };
+    Expr::new(kind, span)
+}
+
+/// `e.a.b`: a counterexample already shows it with the variable.
+fn is_field_of_variable(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Field { value, .. } => {
+            matches!(value.kind, ExprKind::Variable(_)) || is_field_of_variable(value)
+        }
+        _ => false,
+    }
 }

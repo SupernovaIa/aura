@@ -1,0 +1,32 @@
+# What a proof about structs doesn't let through (D31)
+struct Task {
+  name: String
+  done: Bool
+  hours: Int
+}
+
+fn finish(t: Task) -> Task
+  ensures result.done and result.name == t.name
+  ensures result.hours == t.hours
+{
+  Task(name: t.name, done: true, hours: 0)
+}
+
+fn total(tasks: [Task]) -> Int
+  requires forall t in tasks: t.hours >= 0
+  ensures result >= 0
+{
+  var sum = Task(name: "all", done: false, hours: 0)
+  for t in tasks { sum.hours = sum.hours + t.hours }
+  sum.hours
+}
+
+fn shortest(tasks: [Task]) -> Task
+  requires len(tasks) > 0
+  ensures forall t in tasks: result.hours <= t.hours
+{
+  sort(tasks, name)[0]
+}
+
+finish(Task(name: "a", done: false, hours: 2))
+print total([Task(name: "a", done: false, hours: -1)])

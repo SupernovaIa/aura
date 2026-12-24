@@ -19,11 +19,11 @@ NEWLINE    = "\n"                          (item separator)
 
 Keywords (reserved, not usable as identifiers): `true`, `false`, `nil`,
 `print`, `let`, `var`, `if`, `else`, `while`, `for`, `in`, `invariant`,
-`forall`, `exists`, `break`, `continue`, `and`, `or`, `not`, `fn`, `return`, `requires`, `ensures`,
+`forall`, `exists`, `break`, `continue`, `and`, `or`, `not`, `fn`, `struct`, `return`, `requires`, `ensures`,
 `assert`.
 
 Type names in signatures are plain identifiers: `Int`, `Float`, `Bool`,
-`String`, `Nil`. `len` is an ordinary identifier that already names a function.
+`String`, `Nil`, and the names of the structs. `len` is an ordinary identifier that already names a function.
 
 A lone `!` is a lexing error that points to `not` (D15); `!=` is fine.
 
@@ -40,23 +40,26 @@ items       = ( item ( NEWLINE+ item )* )? ;
 item        = "print" expression
             | "assert" expression
             | ( "let" | "var" ) IDENT ( ":" TYPE )? "=" expression
-            | IDENT ( "[" expression "]" )* "=" expression
+            | IDENT ( "[" expression "]" | "." IDENT )* "=" expression
             | "break" | "continue"              -- only inside a loop
             | "return" expression?              -- only inside a function
-            | function                          -- only at the top level
+            | function | struct                 -- only at the top level
             | expression ;
 
 function    = "fn" IDENT "(" NEWLINE* params? ")" ( "->" TYPE )? NEWLINE* contract block ;
 contract    = ( "requires" expression NEWLINE* )* ( "ensures" expression NEWLINE* )* ;
 params      = param ( NEWLINE* "," NEWLINE* param )* ( NEWLINE* "," )? NEWLINE* ;
 param       = IDENT ":" TYPE ;
-TYPE        = "Int" | "Float" | "Bool" | "String" | "Nil" | "[" TYPE "]" ;
+struct      = "struct" IDENT NEWLINE* "{" NEWLINE* param
+              ( ( NEWLINE | "," ) NEWLINE* param )* ","? NEWLINE* "}" ;
+TYPE        = "Int" | "Float" | "Bool" | "String" | "Nil" | "[" TYPE "]"
+            | "[" TYPE ":" TYPE "]" | IDENT ;       -- the name of a struct
 ```
 
 Contract clauses, invariants and asserts are parsed as any expression; the checker then
 limits what they contain (D19).
 
-Functions are registered before the program runs, so a call may come before
+Functions and structs are registered before the program runs, so they can be used before
 the declaration.
 
 ## Expressions
@@ -75,15 +78,18 @@ term        = factor ( ( "+" | "-" ) factor )* ;
 factor      = unary ( ( "*" | "/" | "//" | "%" ) unary )* ;
 unary       = "-" unary
             | index ;
-index       = primary ( "[" expression ( ".." expression )? "]" )* ;
+index       = primary ( "[" expression ( ".." expression )? "]" | "." IDENT )* ;
 primary     = INT | FLOAT | STRING | IDENT
             | "true" | "false" | "nil"
-            | call
+            | call | new
             | "(" expression ")"
             | list | map | block | if | while | for
             | quantifier ;                      -- only in contracts
 
 call        = IDENT "(" elements ")" ;
+new         = IDENT "(" NEWLINE* field ( NEWLINE* "," NEWLINE* field )*
+              ( NEWLINE* "," )? NEWLINE* ")" ;      -- the name of a struct
+field       = IDENT ":" NEWLINE* expression ;
 list        = "[" elements "]" ;
 map         = "[" NEWLINE* ":" NEWLINE* "]"
             | "[" NEWLINE* pair ( NEWLINE* "," NEWLINE* pair )*
@@ -111,3 +117,5 @@ Binary operators are left-associative; unary operators are right-associative.
 `not` binds looser than comparisons, as in Python: `not a == b` is
 `not (a == b)`. The condition of a `forall` or an `exists` extends as far as it
 can. A `[` indexes only what comes before it on the same line.
+
+In `sort(list, name)`, the second argument is the name of a field, not an expression (D31).

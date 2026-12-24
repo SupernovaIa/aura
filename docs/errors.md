@@ -58,7 +58,8 @@ let x = )
 ```
 
 Check for a missing value or an extra closing bracket. A slice needs both ends:
-`xs[1..len(xs)]`, not `xs[1..]`.
+`xs[1..len(xs)]`, not `xs[1..]`. There are no methods: `split(s, ",")`, not `s.split(",")`. Only the
+fields of a struct go with their name, never the arguments of a function.
 
 ## E105 — Expected token
 
@@ -80,7 +81,8 @@ semicolons.
 print 1 print 2
 ```
 
-Put each item on its own line.
+Put each item on its own line. To declare a type with fields the word is `struct`, not `class`,
+and making one takes parentheses: `Point(x: 1, y: 2)`.
 
 ## E107 — `break` or `continue` outside a loop
 
@@ -100,9 +102,9 @@ return 1
 `return` only works inside a function body. At the top level, the last item
 is the program's value.
 
-## E109 — Function inside a block or function
+## E109 — Function or struct inside a block or function
 
-Functions are declared at the top level only (D16).
+Functions and structs are declared at the top level only (D16, D31).
 
 ```aura
 if true {
@@ -110,21 +112,21 @@ if true {
 }
 ```
 
-Move the function out, to the top level of the file. It can still be called
+Move it out, to the top level of the file. It can still be used
 from anywhere, even before its declaration.
 
-## E110 — Repeated parameter
+## E110 — Repeated parameter or field
 
 ```aura
 fn add(a: Int, a: Int) -> Int { a }
 ```
 
-Give each parameter its own name.
+Give each one its own name.
 
 ## E111 — Unknown type
 
 The types are `Int`, `Float`, `Bool`, `String` and `Nil`, lists of them, like
-`[Int]`, and maps, like `[String: Int]`.
+`[Int]`, maps, like `[String: Int]`, and the structs that the program declares.
 
 ```aura
 fn f(x: Number) { }
@@ -262,14 +264,15 @@ print square(3)
 
 Declare it with `fn`, at the top level of the file.
 
-## E213 — Function declared twice
+## E213 — Function or struct declared twice
 
 ```aura
 fn f() { }
 fn f() { }
 ```
 
-Give each function its own name. There is no overloading.
+Give each one its own name. There is no overloading. A struct can't have the name of a function
+or of a type that Aura already has either.
 
 ## E214 — Wrong number of arguments
 
@@ -293,7 +296,10 @@ print half(3)
 
 Pass a value of the parameter's type: `half(3.0)`. The functions that Aura brings
 give it too: `sort` takes a list of `Int`, `Float` or `String`, and `remove` a list or
-a map.
+a map. To sort structs, say by which field: `sort(people, age)`.
+
+This is also the code when a field gets a value of another type: `Point(x: 1.5, y: 2)`, if `x` is
+an `Int`.
 
 ## E216 — Wrong return type
 
@@ -349,7 +355,8 @@ Use an `Int`. `//` between two `Int`s gives one, and `/` never does.
 ## E220 — Item of the wrong type
 
 Every item of a list has the same type, and so does every value of a map. None
-is `nil`. There is no promotion: an `Int` doesn't fit in a list of `Float`s.
+is `nil`, and neither is the field of a struct. There is no promotion: an `Int` doesn't fit in a
+list of `Float`s.
 
 ```aura
 let xs = [1.5, 2]
@@ -391,6 +398,51 @@ let names = [1.5: "one and a half"]
 ```
 
 Use one of those three types.
+
+## E224 — No such field
+
+The struct has no field with that name, or the value isn't a struct.
+
+```aura
+struct Point {
+  x: Int
+  y: Int
+}
+
+let p = Point(x: 1, y: 2)
+print p.z
+```
+
+Use one of its fields: the hint says which ones there are.
+
+## E225 — A struct made wrong
+
+Making a struct takes all of its fields, each one once and with its name (D31).
+
+```aura
+struct Point {
+  x: Int
+  y: Int
+}
+
+let p = Point(1, 2)
+```
+
+Write them all, in any order: `Point(x: 1, y: 2)`. There are no default values.
+
+## E226 — A struct that contains itself
+
+Not directly, nor inside a list, a map or another struct (D31).
+
+```aura
+struct Tree {
+  value: Int
+  children: [Tree]
+}
+```
+
+Keep them all in one list, and in each one the positions of the others:
+`children: [Int]`.
 
 ## E300 — Internal type error
 

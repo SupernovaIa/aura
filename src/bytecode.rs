@@ -2,9 +2,9 @@
 //!
 //! A register machine. Each call has its own registers, in two files: one of
 //! 64-bit numbers (`Int`, `Float` as its bits, `Bool` as 0 or 1) and one of
-//! objects (strings and lists, which live elsewhere and are shared until one
-//! of their owners changes them). The compiler knows every type, so registers carry no tag and each
-//! instruction works on one type. `nil` takes no register at all.
+//! objects (strings, lists, maps and structs, which live elsewhere and are
+//! shared until one of their owners changes them). The compiler knows every
+//! type, so registers carry no tag and each instruction works on one type. `nil` takes no register at all.
 //!
 //! In the comments, `d` is where the result goes, `a` and `b` are operands,
 //! `k` is a number inside the instruction and `to` is a position in the code.
@@ -75,9 +75,11 @@ pub enum Instr {
     Sort(Reg, Reg, bool),
     /// `a` without its item at `b`.
     RemoveItem(Reg, Reg, Reg),
-    /// Of lists or maps. The last one says whether the numbers in it are
-    /// Floats (keys never are).
-    EqualList(Reg, Reg, Reg, bool),
+    /// List `a` in order of the field `k` of its structs. The last one says
+    /// whether it is a Float.
+    SortBy(Reg, Reg, u32, bool),
+    /// Of lists, maps or structs. The last one is their type, as in `PrintList`.
+    EqualList(Reg, Reg, Reg, u16),
     // Maps. A value is reached through its place, a number that says where the
     // map keeps the pair. `Number` or `Text` is about the key.
     /// An empty map; whether its keys and its values are objects.
@@ -104,6 +106,18 @@ pub enum Instr {
     /// Map `a` without key `b`, as in `FindNumber` and `FindText`.
     RemoveNumber(Reg, Reg, Reg, bool),
     RemoveText(Reg, Reg, Reg),
+
+    // Structs. `k` is the position of a field in the declaration.
+    /// A struct of this type, still without values.
+    NewStruct { d: Reg, ty: u32 },
+    /// `d = a.k`
+    GetFieldNumber(Reg, Reg, u32),
+    GetFieldObject(Reg, Reg, u32),
+    /// Like `TakeObject`.
+    TakeField(Reg, Reg, u32),
+    /// `d.k = b`
+    SetFieldNumber(Reg, u32, Reg),
+    SetFieldObject(Reg, u32, Reg),
 
     // Text. Converting stops the program if there is no such number.
     TextOfInt(Reg, Reg),
@@ -217,6 +231,7 @@ impl Instr {
                 (Some((d, I)), [None, None])
             }
             FloatOfText(d, _) => (Some((d, F)), [None, None]),
+            GetFieldNumber(d, ..) => (Some((d, Any)), [None, None]),
             IntOfFloat(d, a) => (Some((d, I)), [Some((a, F)), None]),
             GetNumber(d, _, b) | ValueNumber(d, _, b) => (Some((d, Any)), [Some((b, I)), None]),
             FindNumber(d, _, b, _) | AddNumber(d, _, b) | HasNumber(d, b, _) => {
@@ -228,7 +243,7 @@ impl Instr {
             | PrintInt(a) | PrintBool(a) => (None, [Some((a, I)), None]),
             Slice(_, _, a) => (None, [Some((a, I)), Some((a + 1, I))]),
             TextOfFloat(_, a) | PrintFloat(a) => (None, [Some((a, F)), None]),
-            PushNumber(_, a) | Return(a) => (None, [Some((a, Any)), None]),
+            PushNumber(_, a) | SetFieldNumber(_, _, a) | Return(a) => (None, [Some((a, Any)), None]),
 
             JumpIf(a, _) | JumpIfNot(a, _) | JumpIfEqualConst(a, ..) | JumpIfNotEqualConst(a, ..)
             | JumpIfLessConst(a, ..) | JumpIfLessEqualConst(a, ..) | JumpIfGreaterConst(a, ..)
@@ -238,6 +253,7 @@ impl Instr {
 
             Text(..) | MoveObject(..) | Join(..) | NewNumbers { .. } | NewObjects { .. }
             | PushObject(..) | Concat(..) | NewMap { .. } | Keys(..) | Sort(..)
+            | SortBy(..) | NewStruct { .. } | GetFieldObject(..) | TakeField(..) | SetFieldObject(..)
             | RemoveText(..) | TextOfList(..)
             | Split(..) | JoinAll(..) | Input(..) | Drop(..) | Jump(..) | Call { .. }
             | ReturnObject(..) | ReturnNil | PrintText(..) | PrintList(..) | PrintNil => {
@@ -301,6 +317,6 @@ pub struct Program {
     /// The functions and, last, the code at the top level.
     pub routines: Vec<Routine>,
     pub constants: Vec<Rc<str>>,
-    /// The types of the lists and maps it turns into text.
+    /// The types of the lists, maps and structs that some instructions need.
     pub types: Vec<Type>,
 }

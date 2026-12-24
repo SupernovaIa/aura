@@ -8,8 +8,10 @@
 use std::io::{self, Read, Write};
 use std::rc::Rc;
 
+use crate::ast::{Param, Type};
 use crate::builtin;
 use crate::bytecode::{Instr, Program};
+use crate::compiler::is_object;
 use crate::contract::quoted;
 use crate::diagnostic::{Code, Diagnostic, Span};
 use crate::interpreter::{Value, missing_key, out_of_range};
@@ -290,8 +292,55 @@ impl<'a> Runtime<'a> {
                 }
                 t[d as usize] = list;
             }
-            Instr::EqualList(d, a, b, floats) => {
-                n[d as usize] = u64::from(t[a as usize].equals(&t[b as usize], floats));
+            Instr::SortBy(d, a, k, floats) => {
+                let (mut list, k) = (moved!(d, a), k as usize);
+                let items = list.objects_mut();
+                match items.first().map(|item| &item.objects()[k]) {
+                    Some(Object::Number(_)) if floats => {
+                        let float = |item: &Object| f64::from_bits(item.objects()[k].number());
+                        if !builtin::sort_floats(items, float) {
+                            return Err(Failure::Nan.at(spans[pc]));
+                        }
+                    }
+                    Some(Object::Number(_)) => {
+                        items.sort_by_key(|item| item.objects()[k].number() as i64);
+                    }
+                    _ => items.sort_by(|a, b| a.objects()[k].text().cmp(b.objects()[k].text())),
+                }
+                t[d as usize] = list;
+            }
+            Instr::EqualList(d, a, b, ty) => {
+                let ty = self.program.types[ty as usize];
+                n[d as usize] = u64::from(t[a as usize].equals(&t[b as usize], ty));
+            }
+            Instr::NewStruct { d, ty } => {
+                let Type::Struct(of) = self.program.types[ty as usize] else {
+                    unreachable!("the compiler knows this is a struct")
+                };
+                // The native code doesn't change whether a field is a number.
+                let empty = |field: &Param| match is_object(field.ty) {
+                    true => Object::Empty,
+                    false => Object::Number(0),
+                };
+                t[d as usize] = Object::Objects(Rc::new(of.fields().iter().map(empty).collect()));
+            }
+            Instr::GetFieldNumber(d, a, k) => {
+                n[d as usize] = t[a as usize].objects()[k as usize].number();
+            }
+            Instr::GetFieldObject(d, a, k) => {
+                let value = t[a as usize].objects()[k as usize].clone();
+                t[d as usize] = value;
+            }
+            Instr::TakeField(d, a, k) => {
+                let value = std::mem::take(&mut t[a as usize].objects_mut()[k as usize]);
+                t[d as usize] = value;
+            }
+            Instr::SetFieldNumber(d, k, b) => {
+                t[d as usize].objects_mut()[k as usize] = Object::Number(n[b as usize]);
+            }
+            Instr::SetFieldObject(d, k, b) => {
+                let value = t[b as usize].clone();
+                t[d as usize].objects_mut()[k as usize] = value;
             }
             Instr::NewMap { d, texts, objects } => {
                 t[d as usize] = Object::Map(Rc::new(Table::new(texts, objects)));

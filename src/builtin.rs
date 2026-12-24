@@ -129,20 +129,25 @@ pub fn sort_floats<T>(items: &mut [T], float: impl Fn(&T) -> f64) -> bool {
     fine
 }
 
-fn sort(mut items: Vec<Value>, span: Span) -> Result<Vec<Value>, Diagnostic> {
-    match items.first() {
+/// Sort by the value of field number `field`, or by the item itself.
+pub fn sort(mut items: Vec<Value>, field: Option<usize>, span: Span) -> Result<Vec<Value>, Diagnostic> {
+    let key = |item: &Value| match (item, field) {
+        (Value::Struct(_, fields), Some(field)) => fields[field].clone(),
+        (item, _) => item.clone(),
+    };
+    match items.first().map(key) {
         Some(Value::Float(_)) => {
-            let fine = sort_floats(&mut items, |item| match item {
-                Value::Float(x) => *x,
+            let fine = sort_floats(&mut items, |item| match key(item) {
+                Value::Float(x) => x,
                 _ => 0.0,
             });
             if !fine {
                 return Err(Diagnostic::new(Code::E305, span, "Cannot compare NaN"));
             }
         }
-        _ => items.sort_by(|a, b| match (a, b) {
-            (Value::Int(a), Value::Int(b)) => a.cmp(b),
-            (Value::Str(a), Value::Str(b)) => a.cmp(b),
+        _ => items.sort_by(|a, b| match (key(a), key(b)) {
+            (Value::Int(a), Value::Int(b)) => a.cmp(&b),
+            (Value::Str(a), Value::Str(b)) => a.cmp(&b),
             _ => Ordering::Equal,
         }),
     }
@@ -176,7 +181,7 @@ pub fn call(name: &str, args: &[Value], span: Span) -> Option<Result<Value, Diag
             let parts: Vec<String> = parts.iter().map(Value::to_string).collect();
             Value::Str(parts.join(separator))
         }
-        ("sort", [Value::List(ty, items)]) => match sort(items.to_vec(), span) {
+        ("sort", [Value::List(ty, items)]) => match sort(items.to_vec(), None, span) {
             Ok(items) => Value::List(*ty, Rc::new(items)),
             Err(error) => return Some(Err(error)),
         },

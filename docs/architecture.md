@@ -34,7 +34,7 @@ In the REPL, the AST goes from the checker straight to the interpreter.
 |-----------------------|-----------------------------------------------------------|
 | `src/token.rs`        | The `Token` enum — the vocabulary of the language.        |
 | `src/lexer.rs`        | Scans characters into tokens. Handles numbers, strings, identifiers, operators, comments, and newlines. |
-| `src/ast.rs`          | The `Expr` node type, plus `Function`, `Param` and `Type`. Everything is an expression (D2), so there is no statement type. |
+| `src/ast.rs`          | The `Expr` node type, plus `Function`, `Struct`, `Param` and `Type`. Everything is an expression (D2), so there is no statement type. |
 | `src/parser.rs`       | Recursive-descent parser: tokens → AST. Encodes operator precedence. |
 | `src/checker.rs`      | Static type checker (D17): infers the type of every expression and collects all type errors before anything runs. |
 | `src/contract.rs`     | Contract clauses (D19): what they may contain, and how they are evaluated, with exact integers. |
@@ -44,7 +44,7 @@ In the REPL, the AST goes from the checker straight to the interpreter.
 | `src/fmt.rs`          | `aura fmt`: prints the AST back out in the one layout, putting the comments back in place. |
 | `src/compiler.rs`     | From the AST to bytecode (D22): picks registers and typed instructions. |
 | `src/bytecode.rs`     | The instructions, and what a compiled program is. |
-| `src/object.rs`       | Strings, lists and maps as the VM and the machine code hold them. |
+| `src/object.rs`       | Strings, lists, maps and structs as the VM and the machine code hold them. |
 | `src/runtime.rs`      | What each instruction does, except jumps, calls and returns. |
 | `src/vm.rs`           | Runs bytecode: follows the jumps and the calls. |
 | `src/native.rs`       | Native code (D27): the memory it runs in, and what it calls in Rust. The only module with `unsafe`. |
@@ -63,6 +63,14 @@ In the REPL, the AST goes from the checker straight to the interpreter.
 | `skills/aura/`        | The Aura Agent Skill. Its examples are checked by `src/tests.rs`. |
 
 ## Key design points
+
+### Structs are known before parsing
+
+`P(x: 1)` makes a struct and `f(x)` calls a function, and a type can be used before its
+declaration. So the parser first looks for every `struct NAME` in the tokens and creates its
+`Struct`, still empty. There is only one for each declaration, kept until the end, and types
+point to it: two structs are the same type if they are the same one. The REPL hands the ones it knows
+to the parser of the next input.
 
 ### Newlines are significant
 
@@ -152,6 +160,12 @@ list, and an array with the values (D24). `k in m` asks whether the position of
 `k` is inside the list and `k` is there, with no quantifier. The arrays also say
 something about keys that aren't there, which means nothing.
 
+A struct is a datatype with one constructor (D31). Like a list written as `[a, b]`, one whose
+fields are known one by one keeps them apart, so reading a field gives its value and not a formula about
+the whole struct. That is also how a loop forgets a field and not the rest: `changes` gives the
+path of each assignment, and only what is at its end becomes unknown. The two sides of an `if` meet
+field by field for the same reason.
+
 The functions about text (D26) live in `builtin.rs`, which every stage shares. To
 the solver they are functions without a definition, plus a few facts about each
 call (`text_facts`). A test checks those facts against the real functions
@@ -208,13 +222,18 @@ Conditions compile to jumps, not to values: `if a < b and c` needs no `Bool`
 in a register. A loop's condition goes after its body, so each turn takes one
 jump.
 
-Numbers and objects (strings, lists and maps) have separate registers. A list is
+Numbers and objects (strings, lists, maps and structs) have separate registers. A list is
 shared by every register that holds it, and a change copies it only if it has
 another owner (`Rc::make_mut`). So a forgotten register would make every
 change copy the whole list: the compiler emits a `Drop` when it releases a
 register with a list, and a call empties its own registers when it returns.
 For the same reason, `grid[i][j] = v` takes the row out, changes it and puts it
 back. `xs = xs + [v]` has its own instruction.
+
+A struct is a list of objects, one for each field, and a field with a number is an
+`Object::Number`, which is never anywhere else. The compiler knows every field's position, so
+reading one checks nothing. `xs[i].name = v` takes the struct out of the list, as `grid[i][j] = v` does with the row.
+Comparing needs the type, to know which numbers are Floats.
 
 A map is two lists, its keys and its values, plus a hash table with the position
 of each key, so `keys(m)` copies nothing. Reading `m[k]` takes two

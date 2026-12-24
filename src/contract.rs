@@ -14,7 +14,7 @@ use crate::builtin;
 use crate::diagnostic::{Code, Diagnostic, Span};
 use crate::fmt::{binary_symbol, logical_symbol};
 use crate::builtin::{bad_slice, slice};
-use crate::interpreter::{Interpreter, Value, missing_key, out_of_range, put};
+use crate::interpreter::{Interpreter, Value, missing_key, out_of_range, put, sorted_by};
 
 /// Every part of a clause that a contract can't contain.
 pub fn violations(clause: &Expr) -> Vec<Diagnostic> {
@@ -46,6 +46,12 @@ fn collect(expr: &Expr, found: &mut Vec<Diagnostic>) {
         }
         ExprKind::List { items: parts, .. } => {
             return parts.iter().for_each(|part| collect(part, found));
+        }
+        ExprKind::Field { value, .. } | ExprKind::SortBy { list: value, .. } => {
+            return collect(value, found);
+        }
+        ExprKind::New { fields, .. } => {
+            return fields.iter().for_each(|(_, value)| collect(value, found));
         }
         ExprKind::Map { pairs, .. } => {
             return pairs.iter().for_each(|(key, value)| {
@@ -105,6 +111,12 @@ pub fn names(clause: &Expr) -> Vec<&str> {
                 for part in parts {
                     walk(part, own, names);
                 }
+            }
+            ExprKind::Field { value, .. } | ExprKind::SortBy { list: value, .. } => {
+                walk(value, own, names);
+            }
+            ExprKind::New { fields, .. } => {
+                fields.iter().for_each(|(_, value)| walk(value, own, names));
             }
             ExprKind::Map { pairs, .. } => {
                 for (key, value) in pairs {
@@ -166,6 +178,15 @@ pub fn text(expr: &Expr) -> String {
             format!("[{}]", pairs.join(", "))
         }
         ExprKind::Call { name, args } => format!("{}({})", name, texts(args)),
+        ExprKind::Field { value, field } => format!("{}.{}", text(value), field.name),
+        ExprKind::New { ty, fields } => {
+            let fields: Vec<String> = fields
+                .iter()
+                .map(|(field, value)| format!("{}: {}", field.name, text(value)))
+                .collect();
+            format!("{}({})", ty.name, fields.join(", "))
+        }
+        ExprKind::SortBy { list, field } => format!("sort({}, {})", text(list), field.name),
         ExprKind::Quantifier { all, header, body } => {
             let keyword = if *all { "forall" } else { "exists" };
             let second = header.second.as_ref().map_or(String::new(), |name| format!(", {}", name));
@@ -302,7 +323,7 @@ fn term(expr: &Expr, lookup: Names) -> Result<Term, Diagnostic> {
             {
                 return integers(*a, *op, *b, span);
             }
-            if let (Term::Other(left @ (Value::List(..) | Value::Map(..))), Term::Other(right)) = (&left, &right)
+            if let (Term::Other(left @ (Value::List(..) | Value::Map(..) | Value::Struct(..))), Term::Other(right)) = (&left, &right)
             {
                 let result = Interpreter::binary(left, *op, right);
                 return result.map(Term::from).map_err(|(_, message)| internal(span, message));
@@ -353,6 +374,30 @@ fn term(expr: &Expr, lookup: Names) -> Result<Term, Diagnostic> {
                 None => Err(out_of_range(i, items.len(), index.span)),
             };
         }
+        ExprKind::Field { value, field } => {
+            let Term::Other(Value::Struct(ty, values)) = term(value, lookup)? else {
+                return Err(internal(span, "Only a struct has fields"));
+            };
+            return match ty.field(&field.name) {
+                Some((at, _)) => Ok(values[at].clone().into()),
+                None => Err(internal(field.span, "This field doesn't exist")),
+            };
+        }
+        ExprKind::New { ty, fields } => {
+            let mut values = vec![Value::Nil; ty.fields().len()];
+            for (field, value) in fields {
+                let value = stored(value, lookup)?;
+                match ty.field(&field.name) {
+                    Some((at, _)) => values[at] = value,
+                    None => return Err(internal(field.span, "This field doesn't exist")),
+                }
+            }
+            Value::Struct(ty, Rc::new(values))
+        }
+        ExprKind::SortBy { list, field } => match sorted_by(&stored(list, lookup)?, field) {
+            Some(sorted) => sorted?,
+            None => return Err(internal(span, "This can't be sorted")),
+        },
         ExprKind::Slice { list, start, end } => {
             let Term::Other(Value::List(item, items)) = term(list, lookup)? else {
                 return Err(internal(span, "Only a list has slices"));

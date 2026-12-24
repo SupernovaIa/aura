@@ -32,6 +32,7 @@ pub enum Token {
     Or,
     Not,
     Fn,
+    Struct,
     Return,
     Requires,
     Ensures,
@@ -53,6 +54,7 @@ pub enum Token {
     Arrow, // ->
     Colon, // :
     Comma, // ,
+    Dot,   // .
     DotDot, // ..
 
     // Grouping
@@ -115,6 +117,7 @@ impl Token {
             Token::Or => "or",
             Token::Not => "not",
             Token::Fn => "fn",
+            Token::Struct => "struct",
             Token::Return => "return",
             Token::Requires => "requires",
             Token::Ensures => "ensures",
@@ -140,6 +143,7 @@ impl Token {
             Token::RBrace => "}",
             Token::LBracket => "[",
             Token::RBracket => "]",
+            Token::Dot => ".",
             Token::DotDot => "..",
         };
         format!("`{}`", symbol)

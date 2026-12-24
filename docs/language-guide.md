@@ -39,7 +39,7 @@ Press `Ctrl-D` to exit.
 
 Every value has a type, and Aura checks all of them before a program starts.
 If anything doesn't fit, nothing runs and you get every type error at once.
-You only write types on function signatures (and on an empty list or map); everywhere
+You only write types on function signatures and the fields of a struct (and on an empty list or map); everywhere
 else Aura works them out (`let pi = 3.14159` is a `Float`).
 
 ```aura error
@@ -73,6 +73,7 @@ Aura has these kinds of value:
 | Nil     | `nil`                       |
 | List    | `[1, 2, 3]`, `[]`           |
 | Map     | `["ada": 36]`, `[:]`        |
+| Struct  | `Point(x: 1, y: 2)`         |
 
 Numbers come in two types: `Int` (signed 64-bit) and `Float` (64-bit). A number
 literal is an `Int` unless it has a `.` or an exponent, in which case it is a
@@ -400,6 +401,66 @@ A key is an `Int`, a `String` or a `Bool`; a value, anything but `nil`, also a
 list or another map. Like lists, maps are values: a copy is independent. Two
 maps are equal when they have the same keys with the same values, in any order.
 
+## Structs
+
+A struct is a type of your own: a value with named fields, each one with its type.
+
+```aura
+struct Expense {
+  name: String
+  amount: Int
+}
+
+var bread = Expense(name: "bread", amount: 3)
+print bread.amount  # 3
+bread.amount = 4
+print bread  # Expense(name: "bread", amount: 4)
+```
+
+Making one takes every field, with its name, in any order. There are no default values. If you
+write the same ones often, make a function that gives a struct.
+
+Structs are values, like lists: a copy is independent, and two are equal if all their fields are.
+They can be in lists, in maps and in other structs, and `=` changes what is inside:
+
+```aura
+struct Point {
+  x: Int
+  y: Int
+}
+
+struct Line {
+  color: String
+  points: [Point]
+}
+
+var line = Line(color: "red", points: [Point(x: 0, y: 0), Point(x: 5, y: 2)])
+line.points[1].y = 3
+line.points = line.points + [Point(x: 9, y: 9)]
+print line.points[1]  # Point(x: 5, y: 3)
+```
+
+`sort` puts a list of structs in order of one field, an `Int`, a `Float` or a `String`. Its second
+argument is the name of the field, as it is. Those with the same value keep the order they had:
+
+```aura
+struct Person {
+  name: String
+  age: Int
+}
+
+let people = [
+  Person(name: "Bo", age: 30),
+  Person(name: "Ada", age: 36),
+  Person(name: "Al", age: 30),
+]
+for p in sort(people, age) { print p.name }              # Bo, Al, Ada
+for p in sort(sort(people, name), age) { print p.name }  # Al, Bo, Ada
+```
+
+A struct is declared at the top level, before or after its use. It has no methods and no order of its own,
+it can't be the key of a map, and it can't contain itself, not even inside a list.
+
 ## Input
 
 `input()` gives the lines of the standard input, as a list of `String`s:
@@ -458,7 +519,7 @@ fn greet(name: String) {
 ```
 
 The types you can write are `Int`, `Float`, `Bool`, `String`, `Nil`, lists,
-like `[Int]`, and maps, like `[String: Int]`. The rules:
+like `[Int]`, maps, like `[String: Int]`, and your [structs](#structs). The rules:
 
 - Functions are declared at the top level only, and can be called before
   their declaration, so two functions can call each other.
@@ -512,7 +573,7 @@ doesn't prove anything: it checks contracts as it runs.
 - Several clauses of each kind are fine, and all must hold. Every `requires`
   goes before the first `ensures`.
 - A clause is a `Bool` made of values, names, arithmetic, comparisons, `and`,
-  `or`, `not`, `in`, lists, maps, `forall` and `exists` (below), and the
+  `or`, `not`, `in`, lists, maps, structs, `forall` and `exists` (below), and the
   functions that Aura brings, except `input`. It can't call other functions or
   contain `if`, `while` or blocks.
   Loop invariants follow the same rule.
@@ -619,6 +680,33 @@ fn take(stock: [String: Int], item: String) -> [String: Int]
 }
 ```
 
+The fields of a struct are used as in the code. If a loop only changes some fields, the others are
+still known after it, with no invariant:
+
+```aura
+struct Account {
+  owner: String
+  money: Int
+}
+
+fn save(account: Account, months: Int) -> Account
+  requires account.money >= 0
+  ensures result.owner == account.owner
+  ensures result.money >= 0
+{
+  var new = account
+  for month in 0..months
+    invariant new.money >= 0
+  {
+    new.money = new.money + 10
+  }
+  new
+}
+```
+
+That works with a variable that holds a struct. With a list of structs, `accounts[i].money = 0` in a loop
+forgets the whole list, and the invariant has to say what stays.
+
 The functions about text also work in a clause:
 
 ```aura
@@ -687,5 +775,5 @@ out of memory, or a program that never ends.
 
 ## What's not here yet
 
-Types of your own with named fields, reading files and passing functions as values
+Reading files, sorting from largest to smallest and passing functions as values
 are not implemented yet. See the [roadmap](roadmap.md).

@@ -386,10 +386,56 @@ print len(rows[\"a\"])
     assert_eq!(in_every_way(&items), (expected, None));
 }
 
+#[test]
+fn a_struct_changes_where_it_is() {
+    // A copy on each turn would take forever: each struct holds a long list.
+    let source = "\
+struct Row {
+  items: [Int]
+  total: Int
+}
+struct Table {
+  rows: [Row]
+  last: Row
+}
+fn total(t: Table) -> Int { t.last.total }
+var row = Row(items: [], total: 0)
+for i in 0..200000 {
+  row.items = row.items + [i]
+  row.items[i] = row.items[i] + 1
+  row.total = row.total + row.items[i]
+}
+var t = Table(rows: [row, row], last: row)
+row.items = []
+for i in 0..200000 {
+  t.last.items[i] = 0
+  t.last.total = t.last.total - 1
+  t.rows[1].items[i] = t.last.items[i] + total(t) % 2
+  t.rows[1].total = i
+}
+print t.rows[0].total
+print t.last.total
+print t.rows[1].total + len(t.last.items) + t.rows[1].items[7]
+";
+    prints_compiled(source, "20000100000\n19999900000\n399999\n");
+    // Adding to another field isn't adding to this one.
+    let source = "\
+struct S {
+  a: [Int]
+  b: [Int]
+}
+var s = S(a: [1], b: [2, 3])
+s.a = s.b + [4]
+print s
+";
+    prints_compiled(source, "S(a: [2, 3, 4], b: [2, 3])\n");
+}
+
 // --- Random programs ---
 
-/// A list's type comes `LIST` after the one of its items. The maps come last.
-const TYPES: [&str; 14] = [
+/// A list's type comes `LIST` after the one of its items. Then come the maps and,
+/// last, the structs and a list of one of them.
+const TYPES: [&str; 18] = [
     "Int",
     "Float",
     "Bool",
@@ -404,11 +450,22 @@ const TYPES: [&str; 14] = [
     "[Bool: String]",
     "[String: [Int]]",
     "[Int: [Int: Int]]",
+    "[String: S]",
+    "S",
+    "T",
+    "[S]",
 ];
 const LIST: usize = 4;
 const MAP: usize = 9;
 /// The types of the keys and the values of each map.
-const PAIRS: [(usize, usize); 5] = [(0, 0), (3, 0), (2, 3), (3, 4), (0, 9)];
+const PAIRS: [(usize, usize); 6] = [(0, 0), (3, 0), (2, 3), (3, 4), (0, 9), (3, STRUCT)];
+const STRUCT: usize = 15;
+const STRUCTS: usize = 17;
+/// The fields of each struct.
+const FIELDS: [&[(&str, usize)]; 2] = [
+    &[("n", 0), ("x", 1), ("t", 3), ("xs", 4), ("b", 2)],
+    &[("s", 15), ("b", 2), ("m", 9), ("ss", 17), ("n", 0)],
+];
 
 /// Writes programs that use every type, with blocks, assignments and jumps
 /// in the middle of expressions.
@@ -446,6 +503,7 @@ impl Writer {
             0 => &["0", "1", "2", "-1", "7", "-3", "5000000000", "9223372036854775807"],
             1 => &["0.0", "0.5", "-2.0", "3.25", "1e300"],
             2 => &["true", "false"],
+            STRUCT.. => return self.made(ty, 0),
             MAP.. => return self.map(ty, 0),
             LIST.. => return self.list(ty, 0),
             _ => &["\"\"", "\"a\"", "\"é\\n\"", "\"12\"", "\"-3.5\"", "\"a b\""],
@@ -469,6 +527,69 @@ impl Writer {
             true => "[:]".to_string(),
             false => format!("[{}]", pairs.join(", ")),
         }
+    }
+
+    /// A struct, with its fields in any order, or a list of them.
+    fn made(&mut self, ty: usize, depth: u32) -> String {
+        if ty == STRUCTS {
+            let count = self.random.below(4);
+            let items: Vec<String> = (0..count).map(|_| self.expr(STRUCT, depth)).collect();
+            return format!("[{}]", items.join(", "));
+        }
+        let fields = FIELDS[ty - STRUCT];
+        let first = self.random.below(fields.len() as u64) as usize;
+        let fields: Vec<String> = (0..fields.len())
+            .map(|i| fields[(first + i) % fields.len()])
+            .map(|(name, ty)| format!("{}: {}", name, self.expr(ty, depth)))
+            .collect();
+        format!("{}({})", TYPES[ty], fields.join(", "))
+    }
+
+    /// A struct, or something inside one, that has a field of this type.
+    fn field(&mut self, ty: usize, depth: u32) -> Option<String> {
+        let all = (0..2).flat_map(|of| FIELDS[of].iter().map(move |field| (STRUCT + of, *field)));
+        let fine: Vec<_> = all.filter(|(_, (_, other))| *other == ty).collect();
+        if fine.is_empty() {
+            return None;
+        }
+        let (of, (field, _)) = fine[self.random.below(fine.len() as u64) as usize];
+        let from = match self.random.below(6) {
+            0 if depth > 0 => self.expr(of, depth - 1),
+            1 if of == STRUCT => format!("{}[{}]", self.known(STRUCTS, false)?, self.index(0)),
+            2 if of == STRUCT => format!("{}.s", self.known(STRUCT + 1, false)?),
+            3 if of == STRUCT => format!("{}.ss[{}]", self.known(STRUCT + 1, false)?, self.index(0)),
+            _ => self.known(of, false)?,
+        };
+        Some(format!("{}.{}", from, field))
+    }
+
+    /// `e.f = v` in its different forms.
+    fn change_struct(&mut self, depth: u32) -> Option<String> {
+        let mut place = match self.random.below(3) {
+            0 => format!("{}[{}]", self.known(STRUCTS, true)?, self.index(depth)),
+            1 => self.known(STRUCT, true)?,
+            _ => {
+                let name = self.known(STRUCT + 1, true)?;
+                let (field, ty) = FIELDS[1][self.random.below(5) as usize];
+                match (field, self.random.below(4)) {
+                    ("s", 1..) => format!("{}.s", name),
+                    ("ss", 0) => return Some(format!("{name}.ss = {name}.ss + {}", self.made(STRUCTS, 0))),
+                    ("ss", 1..) => format!("{}.ss[{}]", name, self.index(depth)),
+                    ("m", 1..) => {
+                        return Some(format!("{}.m[{}] = {}", name, self.key(MAP, depth), self.expr(0, depth)));
+                    }
+                    _ => return Some(format!("{}.{} = {}", name, field, self.expr(ty, depth))),
+                }
+            }
+        };
+        let (field, ty) = FIELDS[0][self.random.below(5) as usize];
+        place = format!("{}.{}", place, field);
+        Some(match (field, self.random.below(4)) {
+            ("n", 0) => format!("{place} = {place} - {}", self.expr(0, 0)),
+            ("xs", 0) => format!("{}[{}] = {}", place, self.index(depth), self.expr(0, depth)),
+            ("xs", 1 | 2) => format!("{place} = {place} + {}", self.list(4, depth)),
+            _ => format!("{} = {}", place, self.expr(ty, depth)),
+        })
     }
 
     /// One of a few keys, so they are often in the map.
@@ -547,7 +668,9 @@ impl Writer {
             (3, _) => format!("{guard}{name}[{key}] = {name}[{key}] + {}", self.expr(3, 0)),
             (4, 1) => format!("{guard}{name}[{key}][{}] = {}", self.index(depth), self.expr(0, depth)),
             (4, _) => format!("{guard}{name}[{key}] = {name}[{key}] + {}", self.list(4, depth)),
-            _ => format!("{guard}{name}[{key}][{}] = {}", self.key(MAP, depth), self.expr(0, depth)),
+            (9, _) => format!("{guard}{name}[{key}][{}] = {}", self.key(MAP, depth), self.expr(0, depth)),
+            (_, 1) => format!("{guard}{name}[{key}].n = {}", self.expr(0, depth)),
+            _ => format!("{guard}{name}[{key}].xs = {name}[{key}].xs + {}", self.list(4, depth)),
         })
     }
 
@@ -569,6 +692,11 @@ impl Writer {
             };
         }
         let d = depth - 1;
+        if self.random.below(8) == 0
+            && let Some(field) = self.field(ty, d)
+        {
+            return field;
+        }
         match self.random.below(12) {
             0 | 1 => {
                 let condition = self.expr(2, d);
@@ -654,6 +782,16 @@ impl Writer {
                         format!("({} {} {})", self.expr(a, d), op, self.expr(b, d))
                     }
                 },
+                STRUCTS => match (self.random.below(6), self.known(ty, false)) {
+                    (0 | 1, Some(name)) => {
+                        format!("sort({}, {})", name, self.random.pick(&["n", "n", "x", "t"]))
+                    }
+                    (2, Some(name)) => format!("({} + {})", name, self.made(ty, d)),
+                    (3, Some(name)) => format!("remove({}, {})", name, self.index(d)),
+                    (4, Some(name)) => format!("{}[{}..len({})]", name, self.index(d), name),
+                    _ => self.made(ty, d),
+                },
+                STRUCT.. => self.made(ty, d),
                 MAP.. => match (self.random.below(3), self.known(ty, false)) {
                     (0, Some(name)) => {
                         let key = self.key(ty, d);
@@ -716,6 +854,10 @@ impl Writer {
                 }
                 2..=4 => match self.known(ty, true) {
                     Some(name) => format!("{} = {}", name, self.expr(ty, depth)),
+                    None => self.print(ty, depth),
+                },
+                5 if self.random.below(2) == 0 => match self.change_struct(depth) {
+                    Some(change) => change,
                     None => self.print(ty, depth),
                 },
                 5 => self.print(ty, depth),
@@ -790,13 +932,16 @@ impl Writer {
 
     fn for_each(&mut self, depth: u32) -> String {
         let scope = self.names.len();
-        let list = LIST + self.random.below(5) as usize;
+        let (list, item) = match self.random.below(6) {
+            5 => (STRUCTS, STRUCT),
+            item => (LIST + item as usize, item as usize),
+        };
         let name = self.known(list, false);
         let header = match (self.random.below(3), name) {
-            (0, Some(name)) => format!("{} in {}", self.name(list - LIST, false), name),
+            (0, Some(name)) => format!("{} in {}", self.name(item, false), name),
             (1, Some(name)) => {
                 let i = self.name(0, false);
-                format!("{}, {} in {}", i, self.name(list - LIST, false), name)
+                format!("{}, {} in {}", i, self.name(item, false), name)
             }
             (2, _) if let Some((name, map)) = self.known_map(false, |_| true) => {
                 format!("{} in keys({})", self.name(PAIRS[map - MAP].0, false), name)
@@ -827,6 +972,11 @@ impl Writer {
 
     fn program(&mut self) -> String {
         let mut out = String::new();
+        for (of, fields) in FIELDS.iter().enumerate() {
+            let fields: Vec<String> =
+                fields.iter().map(|(name, ty)| format!("  {}: {}\n", name, TYPES[*ty])).collect();
+            out.push_str(&format!("struct {} {{\n{}}}\n", TYPES[STRUCT + of], fields.concat()));
+        }
         self.functions.clear();
         for i in 0..self.random.below(4) as usize {
             // Sometimes more than fit in the registers for arguments.
@@ -902,6 +1052,7 @@ fn benchmark() {
         ("words", include_str!("../benchmarks/words.aura")),
         ("memo", include_str!("../benchmarks/memo.aura")),
         ("text", include_str!("../benchmarks/text.aura")),
+        ("structs", include_str!("../benchmarks/structs.aura")),
     ];
     print!("{:<10}{:>12}", "", "tree-walker");
     let runners: Vec<_> = RUNNERS.iter().take(2).collect();

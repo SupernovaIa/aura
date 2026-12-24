@@ -1,0 +1,44 @@
+# Structs in every place where a value can be (D31)
+struct Point {
+  x: Int
+  y: Int
+}
+
+struct Shape {
+  name: String
+  points: [Point]
+  marks: [String: Point]
+  closed: Bool
+  scale: Float
+}
+
+fn moved(s: Shape, dx: Int) -> Shape
+  ensures result.name == s.name and result.closed == s.closed
+  ensures len(result.points) == len(s.points)
+{
+  var new = s
+  for i in 0..len(new.points)
+    invariant len(new.points) == len(s.points)
+  {
+    new.points[i].x = new.points[i].x + dx
+  }
+  new
+}
+
+let origin = Point(x: 0, y: 0)
+var shape = Shape(
+  name: "line",
+  points: [origin, Point(y: 5, x: 5)],
+  marks: ["start": origin],
+  closed: false,
+  scale: 1.5,
+)
+print moved(shape, 10)
+shape.marks["end"] = shape.points[1]
+shape.marks["end"].y = 6
+shape.points = shape.points + [Point(x: 1, y: 1)]
+shape.scale = shape.scale * 2.0
+print shape
+print sort(shape.points, y)
+print shape.points[0] == origin and shape != moved(shape, 0)
+print shape.points[3].x

@@ -1,0 +1,1 @@
+{"diagnostics":[{"code":"E306","severity":"error","stage":"runtime","message":"Index 3 is out of range for a list with 3 items","help":"indexes go from 0 to 2","file":"structs.aura","start":{"line":44,"column":20},"end":{"line":44,"column":21}}]}

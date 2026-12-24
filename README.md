@@ -106,6 +106,16 @@ ages["alan"] = 41
 print if "bob" in ages { ages["bob"] } else { 0 }  # 0
 print keys(ages)                                   # ["ada", "alan"]
 
+# Structs: values with named fields. Changing one never changes a copy
+struct Expense {
+  name: String
+  amount: Int
+}
+
+var expenses = [Expense(name: "bread", amount: 3), Expense(name: "milk", amount: 1)]
+expenses[0].amount = 4
+print sort(expenses, amount)[0].name  # milk
+
 # Text and input: `aura run sum.aura < numbers.txt`
 var sum = 0
 for line in input() {
@@ -141,8 +151,8 @@ program runs, a bytecode compiler and VM, lists with `for`, `forall` and
 `exists`, maps, and functions for text, conversions and the standard input.
 Milestone 11 is native code, for Apple Silicon and x86-64. With milestone 12,
 `aura check --stops` finds where a program can stop with an error. Milestone 13 adds
-what the first programs written by agents missed, and so far has remainders, sorting,
-slices and removing.
+what the first programs written by agents missed, and so far has structs, remainders,
+sorting, slices and removing.
 See the [roadmap](docs/roadmap.md) for details. Run the tests with
 `cargo test`.
 

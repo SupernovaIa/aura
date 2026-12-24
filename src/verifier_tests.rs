@@ -758,6 +758,9 @@ pub struct Random {
     /// The lists a program can use where it is being written.
     lists: &'static [&'static str],
     maps: &'static [&'static str],
+    /// The structs, with fields `n` and `k`, and the lists of them.
+    structs: &'static [&'static str],
+    many: &'static [&'static str],
 }
 
 /// A number from the environment, to run more random programs than usual.
@@ -771,6 +774,8 @@ impl Random {
             state: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
             lists: &[],
             maps: &[],
+            structs: &[],
+            many: &[],
         }
     }
 
@@ -800,6 +805,13 @@ impl Random {
                 return match self.below(3) {
                     0 => format!("len({})", map),
                     _ => format!("{}[{}]", map, self.pick(names)),
+                };
+            }
+            if !self.structs.is_empty() && self.below(2) == 0 {
+                return match self.below(5) {
+                    0 => format!("len({})", self.pick(self.many)),
+                    1 => format!("{}[{}].{}", self.pick(self.many), self.pick(&["0", "0", "1", "a"]), self.pick(&["n", "k"])),
+                    _ => format!("{}.{}", self.pick(self.structs), self.pick(&["n", "k"])),
                 };
             }
             return match self.below(3) {
@@ -837,6 +849,9 @@ impl Random {
         }
         if !self.maps.is_empty() && self.below(2) == 0 {
             return self.about_a_map(names);
+        }
+        if !self.structs.is_empty() && self.below(2) == 0 {
+            return self.about_a_struct(names);
         }
         let bound = self.below(30);
         let name = names[names.len() - 1];
@@ -907,6 +922,78 @@ impl Random {
             6 => format!("{} in {} and {}[{}] {} {}", name, map, map, name, op, self.int(names, 0)),
             7 => format!("{} k in keys({}): k {} {}", which, map, self.pick(&["<=", ">=", "!="]), self.int(names, 0)),
             _ => format!("{} k in keys({}): {}[k] {} {}", which, map, map, self.pick(&["<=", ">=", "!="]), self.int(&inner, 0)),
+        }
+    }
+
+    fn about_a_struct(&mut self, names: &[&str]) -> String {
+        let (one, many) = (self.pick(self.structs), self.pick(self.many));
+        let (field, other) = (self.pick(&["n", "k"]), self.pick(&["n", "k"]));
+        let which = self.pick(&["forall", "forall", "exists"]);
+        let op = self.pick(&["<=", ">=", "=="]);
+        let mut inner = names.to_vec();
+        inner.push("i");
+        match self.below(13) {
+            0 | 1 if self.structs.len() > 1 => self
+                .pick(&["w == e", "w != e", "w.k == e.k", "w.n == e.n", "ws == es", "len(ws) == len(es)", "len(ws) >= len(es)"])
+                .to_string(),
+            2 => format!("{} == {}", one, self.made(names)),
+            3 => format!("{} i, v in {}: v.{} {} {}", which, many, field, op, self.int(&inner, 0)),
+            4 => format!("{} v in {}: v == {}", which, many, one),
+            5 => format!("forall i in 1..len({many}): {many}[i - 1].{field} <= {many}[i].{field}"),
+            6 => format!("sort({}, {}) == {}", many, field, many),
+            7 => format!("sort(sort({many}, {field}), {other}) == sort({many}, {other})"),
+            8 => format!("len({}) == 0 or sort({}, {})[0].{} {} {}", many, many, field, other, op, self.int(names, 0)),
+            9 if self.structs.len() > 1 => {
+                format!("len(ws) != len(es) or (forall i in 0..len(ws): ws[i].{field} == es[i].{field})")
+            }
+            10 => format!("{} == {}", many, self.some(names)),
+            11 => format!("forall v in {many}: exists u in sort({many}, {field}): u == v"),
+            _ => format!("{}.{} {} {}", one, field, op, self.int(names, 1)),
+        }
+    }
+
+    fn made(&mut self, names: &[&str]) -> String {
+        match self.below(3) {
+            0 => self.pick(self.structs).to_string(),
+            1 => format!("E(k: {}, n: {})", self.int(names, 0), self.int(names, 1)),
+            _ => format!("E(n: {}, k: {})", self.int(names, 0), self.int(names, 0)),
+        }
+    }
+
+    fn some(&mut self, names: &[&str]) -> String {
+        let many = self.pick(self.many);
+        match self.below(6) {
+            0 => many.to_string(),
+            1 => format!("{} + [{}]", many, self.made(names)),
+            2 => format!("[{}, {}]", self.made(names), self.made(names)),
+            _ => format!("sort({}, {})", many, self.pick(&["n", "k"])),
+        }
+    }
+
+    /// Items that change `w` or `ws`, or go through a list of structs.
+    fn struct_item(&mut self, names: &[&str], depth: u32, calls: bool) -> String {
+        let field = self.pick(&["n", "k"]);
+        match self.below(if depth == 0 { 9 } else { 14 }) {
+            0 => format!("w = {}", self.made(names)),
+            1 | 2 => format!("w.{} = {}", field, self.int(names, 1)),
+            3 => format!("ws = {}", self.some(names)),
+            4 => format!("ws[{}].{} = {}", self.pick(&["0", "0", "1", "a"]), field, self.int(names, 0)),
+            5 => format!("ws[{}] = {}", self.pick(&["0", "0", "1"]), self.made(names)),
+            6 => format!("if {} {{ w.{} = {} }}", self.bool(names, 1), field, self.int(names, 0)),
+            7 => format!("w = if {} {{ {} }} else {{ {} }}", self.bool(names, 1), self.made(names), self.made(names)),
+            8 => format!("ws = ws + [{}]", self.made(names)),
+            _ => {
+                let mut inside = names.to_vec();
+                inside.splice(0..0, ["i", "v.n", "v.k"]);
+                let mut in_clauses = names.to_vec();
+                in_clauses.push("i");
+                let mut out = format!("for i, v in {}", self.pick(self.many));
+                for _ in 0..self.below(3) {
+                    out.push_str(&format!("\ninvariant {}", self.clause(&in_clauses)));
+                }
+                out.push_str(if out.contains('\n') { "\n" } else { " " });
+                out + &format!("{{\n{}}}", self.items(&inside, depth - 1, calls, true))
+            }
         }
     }
 
@@ -1022,6 +1109,11 @@ impl Random {
                 out.push('\n');
                 continue;
             }
+            if !self.structs.is_empty() && self.below(2) == 0 {
+                out.push_str(&self.struct_item(names, depth, calls));
+                out.push('\n');
+                continue;
+            }
             let item = match self.below(if depth == 0 { 6 } else { 12 }) {
                 0..=2 => format!("{} = {}", var, self.int(names, 2)),
                 3 => format!("assert {}", self.clause(names)),
@@ -1077,14 +1169,20 @@ impl Random {
 
     fn program(&mut self) -> String {
         let calls = self.below(3) == 0;
-        let (lists, maps) = match self.below(3) {
-            0 => (false, false),
-            1 => (true, false),
-            _ => (false, true),
+        let (lists, maps, structs) = match self.below(4) {
+            0 => (false, false, false),
+            1 => (true, false, false),
+            2 => (false, true, false),
+            _ => (false, false, true),
         };
         self.lists = &[];
         self.maps = &[];
+        self.structs = &[];
+        self.many = &[];
         let mut out = String::new();
+        if structs {
+            out.push_str("struct E {\n  n: Int\n  k: Int\n}\n");
+        }
         if calls {
             out.push_str(&format!(
                 "fn g(a: Int) -> Int\n  requires {}\n  ensures {}\n{{\n  {}\n}}\n",
@@ -1099,6 +1197,10 @@ impl Random {
         } else if maps {
             self.maps = &["m"];
             out.push_str("fn f(a: Int, b: Int, m: [Int: Int]) -> Int\n  requires len(m) <= 2\n  requires forall k in keys(m): -1 <= k and k <= 1 and -1 <= m[k] and m[k] <= 1\n  requires -1 <= a and a <= 1 and -1 <= b and b <= 1\n");
+        } else if structs {
+            self.structs = &["e"];
+            self.many = &["es"];
+            out.push_str("fn f(a: Int, b: Int, e: E, es: [E]) -> Int\n  requires len(es) <= 2\n  requires forall x in es: 0 <= x.n and x.n <= 1 and 0 <= x.k and x.k <= 1\n  requires 0 <= e.n and e.n <= 1 and 0 <= e.k and e.k <= 1\n  requires -1 <= a and a <= 1 and -1 <= b and b <= 1\n");
         } else {
             out.push_str("fn f(a: Int, b: Int) -> Int\n  requires -3 <= a and a <= 3 and -3 <= b and b <= 3\n");
         }
@@ -1109,8 +1211,13 @@ impl Random {
         let zs = match (lists, maps) {
             (true, _) => "var zs = xs\n",
             (_, true) => "var n = m\n",
+            _ if structs => "var w = e\nvar ws = es\n",
             _ => "",
         };
+        if structs {
+            self.structs = &["e", "w", "w"];
+            self.many = &["es", "ws", "ws"];
+        }
         if maps {
             self.maps = &["m", "n", "n"];
         }
@@ -1123,13 +1230,18 @@ impl Random {
         let mut items = match (lists, maps) {
             (true, _) => self.list_item(&names, 1, calls) + "\n",
             (_, true) => self.map_item(&names, 1, calls) + "\n",
+            _ if structs => self.struct_item(&names, 1, calls) + "\n",
             _ => self.items(&names, 2, calls, false),
         };
-        if lists || maps {
+        if lists || maps || structs {
             if self.below(2) == 0 {
                 items.push_str(&self.items(&names, 0, calls, false));
             }
-            let last = if lists { self.about_a_list(&names) } else { self.about_a_map(&names) };
+            let last = match (lists, maps) {
+                (true, _) => self.about_a_list(&names),
+                (_, true) => self.about_a_map(&names),
+                _ => self.about_a_struct(&names),
+            };
             items.push_str(&format!("assert {}\n", last));
         }
         out.push_str(&format!("{{\nvar x = {}\nvar y = b\n{}{}x\n}}\n", start, zs, items));
@@ -1153,6 +1265,16 @@ fn broken_when_run(source: &str, stops: bool) -> Vec<(Code, usize, String)> {
         (-limit..=limit).flat_map(move |a| (-limit..=limit).map(move |b| format!("{}, {}", a, b)))
     };
     let calls: Vec<String> = match source.contains("xs: [Int]") {
+        _ if source.contains("es: [E]") => {
+            let some: Vec<String> = (0..4).map(|i| format!("E(n: {}, k: {})", i / 2, i % 2)).collect();
+            let mut many = vec!["[]".to_string()];
+            many.extend(some.iter().map(|one| format!("[{}]", one)));
+            many.extend(some.iter().flat_map(|one| some.iter().map(move |two| format!("[{}, {}]", one, two))));
+            pairs(1)
+                .flat_map(|pair| some.iter().map(move |one| format!("{}, {}", pair, one)))
+                .flat_map(|first| many.iter().map(move |many| format!("f({}, {})", first, many)))
+                .collect()
+        }
         _ if source.contains("m: [Int: Int]") => {
             let mut maps = vec!["[:]".to_string()];
             maps.extend(pairs(1).map(|pair| format!("[{}]", pair.replace(',', ":"))));
@@ -1507,4 +1629,114 @@ fn the_characters_of_a_string() {
     // No part is empty.
     proves("fn f(s: String)\n{\n  assert forall c in split(s, \"\"): c != \"\"\n}");
     rejects("fn f(s: String)\n{\n  assert forall c in split(s, \"\"): c != \"a\"\n}", Code::E407, 3);
+}
+
+// --- Structs (D31) ---
+
+#[test]
+fn structs_in_proofs() {
+    proves_unless(
+        "\
+struct Account {
+  owner: String
+  money: Int
+}
+struct Bank {
+  accounts: [Account]
+  moves: Int
+}
+fn pay(b: Bank, from: Int, to: Int, n: Int) -> Bank
+  requires 0 <= from and from < len(b.accounts) and 0 <= to and to < len(b.accounts)
+  requires from != to and 0 <= n and n <= b.accounts[from].money
+  ensures len(result.accounts) == len(b.accounts)
+  ensures result.accounts[from].money == b.accounts[from].money - n
+  ensures result.accounts[to].money == b.accounts[to].money + n
+  ensures forall i in 0..len(b.accounts): result.accounts[i].owner == b.accounts[i].owner
+  ensures result.moves == b.moves + 1
+{
+  var new = b
+  new.accounts[from].money = new.accounts[from].money - n
+  new.accounts[to].money = new.accounts[to].money + n
+  new.moves = new.moves + 1
+  new
+}
+",
+        &[
+            ("money + n\n  new.moves", "money + n + 1\n  new.moves", Code::E404, 14),
+            ("money - n\n  new.acc", "money\n  new.acc", Code::E404, 13),
+            ("from != to and ", "", Code::E404, 13),
+            ("  new.moves = new.moves + 1\n", "", Code::E404, 16),
+            ("new.accounts[to].money = new", "new.accounts[to].owner = \"x\"\n  new.accounts[to].money = new", Code::E404, 15),
+        ],
+    );
+    let p = "struct P {\n  x: Int\n  y: Float\n}\n";
+    // One is equal to itself unless a field isn't.
+    proves(&format!("{}fn f(p: P)\n  requires p.y == p.y\n{{\n  assert p == p and p == P(y: p.y, x: p.x) and P(x: 1, y: 2.0).x == 1\n}}", p));
+    rejects(&format!("{}fn f(p: P)\n{{\n  assert p == p\n}}", p), Code::E407, 7);
+    // A counterexample writes them as the program does.
+    let message = rejects(&format!("{}fn f(ps: [P])\n  requires len(ps) == 1 and ps[0].y == 2.0\n{{\n  assert ps[0].x != 3\n}}", p), Code::E407, 8);
+    assert_eq!(message, "This `assert ps[0].x != 3` can fail (ps = [P(x: 3, y: 2.0)])");
+    // The fields go by their name, in the program and in the clauses.
+    let two = "struct P {\n  x: Int\n  y: Int\n}\n";
+    proves(&format!("{}let p = P(y: 1, x: 2)\nassert p.x == 2 and p.y == 1 and p == P(y: 1, x: 2)", two));
+    // Every field has the limits of its type.
+    let max = i64::MAX;
+    proves(&format!("{}fn f(p: P)\n{{\n  assert p.x <= {max} and p.y <= {max}\n}}", two));
+    // An Int that doesn't fit in a field.
+    rejects(&format!("{}fn f(n: Int)\n{{\n  assert P(x: n + 1, y: 0.0).x == n + 1\n}}", p), Code::E407, 7);
+}
+
+#[test]
+fn a_loop_forgets_only_the_fields_it_changes() {
+    proves_unless(
+        "\
+struct Inner {
+  n: Int
+  kept: Int
+}
+struct Outer {
+  inner: Inner
+  name: String
+  items: [Int]
+}
+fn f(o: Outer) -> Outer
+  ensures result.name == o.name and result.inner.kept == o.inner.kept
+  ensures len(result.items) == 1
+{
+  var x = o
+  x.items = [0]
+  for i in 0..10 {
+    x.inner.n = x.inner.n + i
+    if i == 5 { continue }
+  }
+  x
+}
+",
+        &[
+            ("x.inner.n = x.inner.n + i", "x.inner = Inner(n: 0, kept: i)", Code::E404, 11),
+            ("x.inner.n = x.inner.n + i", "x.items = x.items + [i]", Code::E404, 12),
+        ],
+    );
+    // What it does change, it forgets.
+    rejects("struct P {\n  x: Int\n}\nvar p = P(x: 1)\nfor i in 0..3 { p.x = i }\nassert p.x == 1", Code::E407, 6);
+    // Changing a field and then all of it forgets all of it.
+    rejects("struct P {\n  x: Int\n  y: Int\n}\nvar p = P(x: 1, y: 1)\nfor i in 0..3 {\n  p.x = i\n  p = P(x: i, y: i)\n}\nassert p.y == 1", Code::E407, 10);
+    // The branches of an `if`, too.
+    proves("struct P {\n  x: Int\n  y: Int\n}\nfn f(p: P, c: Bool)\n{\n  var q = p\n  if c { q.x = 1 } else { q.x = 2 }\n  assert q.y == p.y and (q.x == 1 or q.x == 2)\n}");
+}
+
+#[test]
+fn sorting_by_a_field_in_proofs() {
+    let p = "struct P {\n  name: String\n  age: Int\n  size: Float\n}\n";
+    proves(&format!("{}fn oldest(ps: [P]) -> P\n  requires len(ps) > 0\n  ensures forall p in ps: p.age <= result.age\n{{\n  sort(ps, age)[len(ps) - 1]\n}}", p));
+    let two = p.replace("  size: Float\n", "");
+    rejects(&format!("{}fn oldest(ps: [P]) -> P\n  requires len(ps) > 0\n  ensures forall p in ps: p.age <= result.age\n{{\n  sort(ps, name)[len(ps) - 1]\n}}", two), Code::E404, 7);
+    // Those with the same value keep their order.
+    proves(&format!("{}fn f(a: P, b: P)\n  requires a.age == b.age\n{{\n  let ps = sort([a, b], age)\n  assert ps[0].name == a.name and ps[1].name == b.name\n}}", p));
+    rejects(&format!("{}fn f(a: P, b: P)\n{{\n  let ps = sort([a, b], age)\n  assert ps[0].name == a.name\n}}", p), Code::E407, 9);
+    // In a clause, a NaN has to be left out.
+    rejects(&format!("{}fn f(ps: [P])\n{{\n  assert len(sort(ps, size)) == len(ps)\n}}", p), Code::E407, 8);
+    proves(&format!("{}fn f(ps: [P])\n  requires forall p in ps: p.size == p.size\n{{\n  assert len(sort(ps, size)) == len(ps)\n}}", p));
+    let found = stops(&format!("{}fn f(ps: [P]) -> [P] {{ sort(ps, size) }}\nfn g(ps: [P]) -> [P] {{ sort(ps, name) }}", p));
+    assert!(found.len() == 1 && found[0].code == Code::E305, "{:?}", found.iter().map(|d| &d.message).collect::<Vec<_>>());
 }

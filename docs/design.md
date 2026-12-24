@@ -1326,8 +1326,7 @@ everything else about `e` is still known after the loop, with no invariant.
 with the equality of its type, so a NaN is still different from itself. A counterexample shows them
 as the program writes them.
 
-**When running**, a struct is one block with its fields, shared until someone changes it, like a
-list.
+**When running**, a struct is like a list with its fields, shared until someone changes it.
 
 *Left out for now:* default values, methods, conditions that a struct always meets (they come after
 named conditions), matching on them, sorting from largest to smallest, and structs that contain
@@ -1344,6 +1343,7 @@ themselves.
 | Nil     | `nil`                                    |
 | List    | `[1, 2]`, of type `[Int]`; a value, never shared (D23) |
 | Map     | `["a": 1]`, of type `[String: Int]`; a value too (D24) |
+| Struct  | `Point(x: 1, y: 2)`, of a type that the program declares; a value too (D31) |
 
 **Truthiness:** none since D15. Conditions and `and` / `or` / `not` take a
 `Bool`.
