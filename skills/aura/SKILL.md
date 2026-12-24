@@ -255,8 +255,11 @@ fn first_half(xs: [Int]) -> [Int]
 - A loop that only has `e.amount = ...` for a struct `e` forgets that field, not the others. With a
   list it forgets everything: after `es[i].amount = ...`, say in the invariant what stays, such as
   `forall k in 0..len(es): es[k].name == old[k].name`.
-- `assert clause` is proven where it stands and can be used afterwards. Use
-  it as a step when the solver gives up (`E408`).
+- When the solver gives up (`E408`), the error names the loops and calls that the clause depends
+  on. First check that their `invariant` and `ensures` say enough: an `assert` can't prove what
+  they leave out.
+- `assert clause` is proven where it stands and can be used afterwards: a step that helps the
+  solver. The same clause, written the same way, holds in the rest of the block until something in it changes.
 - `exists` is the hardest for the solver. If it gives up on one, say where the item is
   (`xs[at] == x`) instead of that it is somewhere.
 - When items move by a distance that isn't fixed, give it a name and say where each one is now

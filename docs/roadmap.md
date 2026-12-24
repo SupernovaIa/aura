@@ -215,12 +215,12 @@ The same trial again, with three other agents and nine other programs:
       nobody needed parallel lists or repeated a condition
 - [x] A question that Z3 refused, when a clause was about only one field of a struct
 
-Next, what the second trial missed:
+What the second trial missed, designed in D33:
 
-- [ ] `E408` that says what is missing: the loop with no invariant about a variable, or the
-      call whose contract says nothing, instead of always asking for an `assert`
-- [ ] A clause already proven settles the same clause written again
-- [ ] The values before the turn that breaks an invariant, in `E406`
+- [x] `E408` that says where a fact may be missing: the loops and calls that the clause depends
+      on, and the variables that no invariant talks about
+- [x] A clause already proven settles the same clause written again
+- [x] The values before the turn that breaks an invariant, in `E406`
 
 ## Known problems
 

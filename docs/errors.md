@@ -644,7 +644,8 @@ Bound the values in an earlier clause: `requires x < 1000000`.
 ## E406 — Invariant can't be proven
 
 A loop's `invariant` can be false when the loop starts, or after one turn. The
-message says which.
+message says which. After a turn, it also shows the values from before it: `(i = 3); before
+that turn, i = 2`.
 
 ```aura
 var i = 0
@@ -655,7 +656,8 @@ while i < 3 invariant i < 3 {
 
 Fix the loop or the invariant: here, `i <= 3`. If the values shown can't
 happen, the invariant leaves something out. The verifier only knows what the
-invariant says about the variables the loop changes, so add the missing fact.
+invariant says about the variables the loop changes, so add the missing fact. The hint says
+which loops and calls the clause depends on, and which variables no invariant talks about.
 
 ## E407 — `assert` can fail
 
@@ -683,8 +685,10 @@ fn f(a: Int, b: Int, c: Int)
 }
 ```
 
-Add an `assert` with a simpler step before it, or write a simpler clause. The
-clause may still be true, or false.
+When the clause depends on a loop or a call, the hint names them. Look there first: often what is
+missing is a fact in an `invariant`, or in the `ensures` of the function that is called, and no
+`assert` can prove what they leave out. If they say enough, add an `assert` with a simpler
+step before it, or write a simpler clause. The clause may still be true, or false.
 
 ## E409 — `forall`, `exists` or a predicate outside a contract
 

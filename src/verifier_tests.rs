@@ -1916,3 +1916,108 @@ fn sorting_by_a_field_in_proofs() {
     let found = stops(&format!("{}fn f(ps: [P]) -> [P] {{ sort(ps, size) }}\nfn g(ps: [P]) -> [P] {{ sort(ps, name) }}", p));
     assert!(found.len() == 1 && found[0].code == Code::E305, "{:?}", found.iter().map(|d| &d.message).collect::<Vec<_>>());
 }
+
+/// The help of the only error of a program.
+#[track_caller]
+fn help(source: &str) -> String {
+    let found = verify(source);
+    assert_eq!(found.len(), 1, "{:?}\n{}", found.iter().map(|d| &d.message).collect::<Vec<_>>(), source);
+    found[0].help.clone().unwrap_or_default()
+}
+
+#[test]
+fn an_invariant_that_breaks_shows_the_turn() {
+    let source = "fn f(xs: [Int]) -> Int\n  requires len(xs) == 1 and xs[0] == 5\n{\n  var total = 0\n  var turns = 0\n  for i, x in xs\n    invariant total == 0\n    invariant turns >= 0\n  {\n    total = total + x\n    turns = turns + 1\n  }\n  total\n}";
+    // `turns` has nothing to do with it.
+    let message = rejects(source, Code::E406, 7);
+    assert_eq!(
+        message,
+        "This invariant can be false after a turn of the loop (total = 5) when xs = [5]; before that turn, i = 0, x = 5, total = 0"
+    );
+    let source = "var best = 5\nvar i = 0\nwhile i < 4\n  invariant best == 5\n{\n  if i == 3 { best = 9 }\n  i = i + 1\n}";
+    let message = rejects(source, Code::E406, 4);
+    assert_eq!(message, "This invariant can be false after a turn of the loop (best = 9); before that turn, best = 5, i = 3");
+    // The same value isn't shown twice.
+    let source = "var a = 1\nvar b = 1\nwhile a < 4\n  invariant a == b and b < 4\n{\n  a = a + 1\n  if a > 3 { continue }\n  b = b + 1\n}";
+    let message = rejects(source, Code::E406, 4);
+    assert!(message.ends_with("(a = 4, b = 3); before that turn, a = 3"), "{}", message);
+    // Before the first turn there is nothing.
+    let source = "var i = 7\nwhile i < 10\n  invariant i == 8\n{\n  i = 8\n}";
+    assert_eq!(rejects(source, Code::E406, 3), "This invariant can be false when the loop starts (i = 7)");
+}
+
+#[test]
+fn an_impossible_case_says_which_contract_to_look_at() {
+    let one = "fn give(n: Int) -> Int\n  ensures n >= 0\n{\n  n\n}";
+    assert!(!help(one).contains("can't happen"), "{}", help(one));
+
+    let call = "fn give() -> Int { 1 }\nlet x = give()\nassert x == 1";
+    assert!(
+        help(call).ends_with("if these values can't happen, say why in an `ensures` of 'give' (it has none about its result)"),
+        "{}",
+        help(call)
+    );
+    let told = "fn give() -> Int\n  ensures result > 0\n{\n  1\n}\nlet x = give()\nassert x == 1";
+    assert!(help(told).ends_with("say why in an `ensures` of 'give'"), "{}", help(told));
+
+    let looped = "var i = 0\nvar n = 0\nwhile i < 3\n  invariant i <= 3\n{\n  i = i + 1\n  n = n + 1\n}\nassert n == i";
+    assert!(
+        help(looped).ends_with("say why in an `invariant` of the loop on line 3 (it has none about `n`)"),
+        "{}",
+        help(looped)
+    );
+    // First the one that says nothing, and what a value was made from too.
+    let both = "fn next(x: Int) -> Int { x }\nvar i = 0\nwhile i < 3\n  invariant i <= 3\n{\n  i = i + 1\n}\nlet x = next(i) * 2\nassert x == 6";
+    assert!(
+        help(both).ends_with(
+            "say why in an `ensures` of 'next' (it has none about its result), or an `invariant` of the loop on line 3"
+        ),
+        "{}",
+        help(both)
+    );
+}
+
+#[test]
+fn giving_up_says_where_and_what_may_be_missing() {
+    let clause = "a * a * a + b * b * b != c * c * c";
+    let alone = format!("fn f(a: Int, b: Int, c: Int)\n  requires a > 1 and b > 1 and c > 1\n{{\n  assert {}\n}}", clause);
+    let message = rejects(&alone, Code::E408, 4);
+    assert_eq!(message, format!("Can't prove `{}` here, or find a case where it fails", clause));
+    assert_eq!(help(&alone), "the solver gave up: add an `assert` with a simpler step before this point");
+
+    let returned = format!(
+        "fn cube(n: Int) -> Int\n  ensures result > 1\n{{\n  7\n}}\nfn f(b: Int, c: Int) -> Int\n  requires b > 1 and c > 1\n  ensures {}\n{{\n  cube(b)\n}}",
+        clause.replace('a', "result")
+    );
+    let message = rejects(&returned, Code::E408, 8);
+    assert!(message.contains("for what 'f' returns on line 10, or find"), "{}", message);
+    assert_eq!(
+        help(&returned),
+        "the solver gave up: if a fact is missing, say it in an `ensures` of 'cube'; if not, add an `assert` with a simpler step before this point"
+    );
+}
+
+#[test]
+fn a_clause_that_is_known_holds_wherever_it_is_written() {
+    // Nobody can prove it, so it is reported only the first time.
+    let clause = "forall a in 2..n: forall b in 2..n: forall c in 2..n: a * a * a + b * b * b != c * c * c";
+    let source = format!("fn f(n: Int)\n  ensures {clause}\n{{\n  assert {clause}\n}}");
+    rejects(&source, Code::E408, 4);
+
+    // They only look like the same one.
+    for (known, other) in [
+        ("forall i in 0..2: forall j in 0..2: xs[i][j] <= i", "forall i in 0..2: forall j in 0..2: xs[i][j] <= j"),
+        ("forall i in 0..1: xs[i][0] == 0", "forall i in 0..2: xs[i][0] == 0"),
+        ("exists i in 0..2: xs[i][0] == 0", "forall i in 0..2: xs[i][0] == 0"),
+    ] {
+        let source = format!(
+            "fn f(xs: [[Int]])\n  requires len(xs) == 2 and len(xs[0]) == 2 and len(xs[1]) == 2\n  requires {known}\n{{\n  assert {other}\n}}"
+        );
+        rejects(&source, Code::E407, 5);
+    }
+    // What a text says isn't the name of a position.
+    let source = "fn f(xs: [String])\n  requires forall x in xs: x == \"i_1\"\n{\n  assert forall x in xs: x == \"i_2\"\n}";
+    rejects(source, Code::E407, 4);
+    let source = "fn f(xs: [String])\n  requires forall x in xs: x == \" i_1 \"\n{\n  assert forall x in xs: x == \" i_2 \"\n}";
+    rejects(source, Code::E407, 4);
+}

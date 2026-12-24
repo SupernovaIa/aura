@@ -21,7 +21,7 @@
 //!
 //! The code at the top level is verified like the body of a function.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::ast::{
@@ -107,7 +107,7 @@ fn smaller(
     let mut again = Vec::new();
     let mut places = Vec::new();
     for (i, (claim, mut question)) in claims.iter().zip(questions).enumerate() {
-        let terms = || claim.names.iter().chain(&claim.params).map(|(_, term)| term);
+        let terms = || claim.shown().map(|(_, term)| term);
         let collections = terms().any(|term| term.ty.is_collection());
         let unknown = matches!(answers[i], Answer::Unknown) && !claim.collections.is_empty();
         if !matches!(answers[i], Answer::Proven) && (collections || unknown) {
@@ -176,6 +176,10 @@ struct Claim {
     names: Vec<(String, Term)>,
     /// The enclosing function's parameters that the clause doesn't mention.
     params: Vec<(String, Term)>,
+    /// The values before the turn of the loop that breaks an invariant.
+    before: Vec<(String, Term)>,
+    /// What the clause depends on that is only known by what a contract says.
+    origins: Vec<Origin>,
     /// Every list and map it can depend on of which only the type is known.
     collections: Names,
     /// The ones that the clause uses, to say what they mean.
@@ -186,6 +190,11 @@ struct Claim {
 }
 
 impl Claim {
+    /// Everything that a counterexample shows, in order.
+    fn shown(&self) -> impl Iterator<Item = &(String, Term)> {
+        self.names.iter().chain(&self.params).chain(&self.before)
+    }
+
     fn question(&mut self) -> Question {
         Question {
             // There are many questions about what stops a program. Real ones
@@ -195,15 +204,13 @@ impl Claim {
                 Code::E305 => solver::EFFORT / 20,
                 _ => solver::EFFORT / 4,
             },
-            script: std::mem::take(&mut self.script),
-            goal: std::mem::take(&mut self.goal),
             values: self
-                .names
-                .iter()
-                .chain(&self.params)
+                .shown()
                 .flat_map(|(_, term)| parts(&term.smt, term.ty, SHOWN))
                 .map(|(part, ty)| (part, ty == Type::String))
                 .collect(),
+            script: std::mem::take(&mut self.script),
+            goal: std::mem::take(&mut self.goal),
         }
     }
 
@@ -213,16 +220,22 @@ impl Claim {
     }
 
     fn says(self, answer: Answer) -> Option<Diagnostic> {
+        let contracts = contracts(&self.origins);
         let values = match answer {
             Answer::Proven => return None,
             Answer::Unknown => {
-                let help = match self.code {
-                    Code::E403 | Code::E404 | Code::E406 | Code::E407 => {
-                        "the solver gave up: add an `assert` with a simpler step before this point"
+                let help = match (self.code, contracts) {
+                    (Code::E403 | Code::E404 | Code::E406 | Code::E407, None) => {
+                        "the solver gave up: add an `assert` with a simpler step before this point".to_string()
                     }
-                    _ => {
-                        "the solver gave up, so it may really happen: check the values first, or limit them with a `requires` or an `invariant`; if it can't, add an `assert` that says why"
-                    }
+                    (Code::E403 | Code::E404 | Code::E406 | Code::E407, Some(contracts)) => format!(
+                        "the solver gave up: if a fact is missing, say it in {}; if not, add an `assert` with a simpler step before this point",
+                        contracts
+                    ),
+                    (_, contracts) => format!(
+                        "the solver gave up, so it may really happen: check the values first, or limit them with a `requires` or {}; if it can't, add an `assert` that says why",
+                        contracts.as_deref().unwrap_or("an `invariant`")
+                    ),
                 };
                 return Some(Diagnostic::new(Code::E408, self.span, self.unknown).with_help(help));
             }
@@ -243,16 +256,71 @@ impl Claim {
         if !self.params.is_empty() {
             message.push_str(&format!(" when {}", list(&self.params)));
         }
+        if !self.before.is_empty() {
+            message.push_str(&format!("; before that turn, {}", list(&self.before)));
+        }
         let help = if self.loose {
             format!(
-                "{}; if these values can't happen, say why in a loop's `invariant` or in the `ensures` of a function it calls",
-                self.help
+                "{}; if these values can't happen, say why in {}",
+                self.help,
+                contracts
+                    .as_deref()
+                    .unwrap_or("a loop's `invariant` or in the `ensures` of a function it calls")
             )
         } else {
             self.help
         };
         Some(Diagnostic::new(self.code, self.span, message).with_help(help))
     }
+}
+
+/// Where a value comes from when all that is known of it is what a contract says.
+#[derive(Clone, PartialEq)]
+struct Origin {
+    from: Contract,
+    /// The variable that the loop changes, or `result`.
+    name: String,
+    /// Whether the contract says anything about it.
+    told: bool,
+}
+
+#[derive(Clone, PartialEq)]
+enum Contract {
+    /// A loop, by its line.
+    Loop(usize),
+    /// A call to a function.
+    Call(String),
+}
+
+/// The contracts that can say more about some values, first those that say nothing.
+fn contracts(origins: &[Origin]) -> Option<String> {
+    let mut places: Vec<(&Contract, Vec<String>)> = Vec::new();
+    for origin in origins {
+        let at = places.iter().position(|(from, _)| **from == origin.from).unwrap_or_else(|| {
+            places.push((&origin.from, Vec::new()));
+            places.len() - 1
+        });
+        let name = match origin.from {
+            Contract::Loop(_) => format!("`{}`", origin.name),
+            Contract::Call(_) => "its result".to_string(),
+        };
+        if !origin.told && !places[at].1.contains(&name) {
+            places[at].1.push(name);
+        }
+    }
+    places.sort_by_key(|(_, untold)| untold.is_empty());
+    let mut texts = places.into_iter().map(|(from, untold)| {
+        let place = match from {
+            Contract::Loop(line) => format!("an `invariant` of the loop on line {}", line),
+            Contract::Call(name) => format!("an `ensures` of '{}'", name),
+        };
+        match untold.is_empty() {
+            true => place,
+            false => format!("{} (it has none about {})", place, untold.join(" or ")),
+        }
+    });
+    let first = texts.next()?;
+    Some(texts.fold(first, |all, text| format!("{}, or {}", all, text)))
 }
 
 /// A value the verifier only knows as a formula.
@@ -1583,6 +1651,37 @@ fn position(quantifier: &Expr) -> Term {
     Term::new(format!("i_{}_{}", line, column), Type::Int)
 }
 
+/// A formula with its positions numbered as they appear, so the same clause written
+/// in two places gives the same. Only to compare: the names that the solver sees change
+/// the order in which it looks at things, and so what it can prove.
+fn anywhere(formula: &str) -> String {
+    let mut found: Vec<&str> = Vec::new();
+    let mut text = String::new();
+    // What is between quotes is a text of the program, not a name.
+    for (nth, part) in formula.split('"').enumerate() {
+        if nth > 0 {
+            text.push('"');
+        }
+        if nth % 2 == 1 {
+            text.push_str(part);
+            continue;
+        }
+        for word in part.split_inclusive([' ', '(', ')']) {
+            let name = word.trim_end_matches([' ', '(', ')']);
+            if !name.starts_with("i_") {
+                text.push_str(word);
+                continue;
+            }
+            let at = found.iter().position(|other| *other == name).unwrap_or_else(|| {
+                found.push(name);
+                found.len() - 1
+            });
+            text.push_str(&format!("i_{}{}", at, &word[name.len()..]));
+        }
+    }
+    text
+}
+
 /// The value of a name that a `forall` or an `exists` brings.
 fn inside(header: &Header, over: &Term, index: &Term, name: &str) -> Option<Term> {
     if header.index_name() == Some(name) {
@@ -1789,6 +1888,8 @@ struct Loop<'a> {
     depth: usize,
     /// The name of that position, and its value in the next turn.
     next: Option<(String, Term)>,
+    /// The position, the item and what the loop changes, as the turn starts.
+    before: Names,
     /// The state at each `break`.
     breaks: Vec<State>,
 }
@@ -1801,8 +1902,8 @@ type Eval = Option<Term>;
 /// Names to show in a counterexample, with their values.
 type Names = Vec<(String, Term)>;
 
-/// What a turn of a `for` adds: see `Verifier::turn`.
-type Each<'a> = (Option<(String, Term)>, Option<(&'a str, Term)>);
+/// What a turn of a loop has: see `Verifier::turn`.
+type Turn = (Option<(String, Term)>, Option<(String, Term)>, Names);
 
 struct Verifier<'a> {
     functions: &'a HashMap<String, Rc<Function>>,
@@ -1817,6 +1918,9 @@ struct Verifier<'a> {
     count: usize,
     /// The lists and maps of which only the type is known.
     collections: Names,
+    origins: Vec<Origin>,
+    /// The origins of the values with a name in the script, by their place in `origins`.
+    sources: HashMap<String, BTreeSet<usize>>,
     state: State,
     loops: Vec<Loop<'a>>,
     claims: Vec<Claim>,
@@ -1840,6 +1944,8 @@ impl<'a> Verifier<'a> {
             ),
             count: 0,
             collections: Vec::new(),
+            origins: Vec::new(),
+            sources: HashMap::new(),
             state: State {
                 scopes: vec![Vec::new()],
                 facts: Vec::new(),
@@ -1875,12 +1981,11 @@ impl<'a> Verifier<'a> {
                 names,
                 Code::E404,
                 clause.span,
-                format!(
-                    "'{}' can break its `ensures {}`",
-                    function.name,
-                    contract::text(clause)
-                ),
-                format!("fix the value it returns on line {}", from.start.line),
+                [
+                    format!("'{}' can break its `ensures {}`", function.name, contract::text(clause)),
+                    format!("for what '{}' returns on line {}", function.name, from.start.line),
+                    format!("fix the value it returns on line {}", from.start.line),
+                ],
             );
         }
     }
@@ -1909,16 +2014,17 @@ impl<'a> Verifier<'a> {
     }
 
     /// Record that a clause must be proven here, then rely on it: a failure
-    /// is reported once, not again by everything that follows from it.
+    /// is reported once, not again by everything that follows from it. The texts are
+    /// what to say if it can be false, where it must hold, and how to fix it. Returns
+    /// the claim, unless it is known already.
     fn claim(
         &mut self,
         clause: &Expr,
         names: Vec<(String, Term)>,
         code: Code,
         span: Span,
-        message: String,
-        help: String,
-    ) {
+        [message, place, help]: [String; 3],
+    ) -> Option<&mut Claim> {
         let find = |name: &str| -> Option<Term> {
             names
                 .iter()
@@ -1938,16 +2044,15 @@ impl<'a> Verifier<'a> {
             .filter_map(|name| Some((name.to_string(), find(name)?)))
             .filter(|(_, term)| term.ty != Type::Nil)
             .collect();
-        let unknown = format!("Can't prove `{}`, or find a case where it fails", contract::text(clause));
-        self.ask(goal, shown, code, span, [message, unknown, help]);
-        if let Some(claim) = self.claims.last_mut() {
-            claim.predicates = contract::predicates(clause);
-        }
+        let unknown = format!("Can't prove `{}` {}, or find a case where it fails", contract::text(clause), place);
+        let claim = self.ask(goal, shown, code, span, [message, unknown, help])?;
+        claim.predicates = contract::predicates(clause);
+        Some(claim)
     }
 
     /// Record a formula that must be proven here, and then rely on it. The
     /// texts are what to say if it can be false, what to say if the solver gives
-    /// up, and how to fix it.
+    /// up, and how to fix it. Returns the claim, unless it is known already.
     fn ask(
         &mut self,
         goal: String,
@@ -1955,7 +2060,10 @@ impl<'a> Verifier<'a> {
         code: Code,
         span: Span,
         [message, unknown, help]: [String; 3],
-    ) {
+    ) -> Option<&mut Claim> {
+        if self.knows(&goal) {
+            return None;
+        }
         let params: Vec<(String, Term)> = match self.current {
             Some(_) => self.state.scopes[0]
                 .iter()
@@ -1998,6 +2106,7 @@ impl<'a> Verifier<'a> {
         let vague = texts.lines().any(|line| {
             !["remove", "sort", "came", "goes"].iter().any(|name| line.starts_with(&format!("(declare-fun |{} ", name)))
         });
+        let origins = self.origins_of(&goal);
         self.claims.push(Claim {
             script,
             goal: goal.clone(),
@@ -2008,11 +2117,35 @@ impl<'a> Verifier<'a> {
             help,
             names: shown,
             params,
+            before: Vec::new(),
+            origins,
             collections: self.collections.clone(),
             predicates: Vec::new(),
             loose: !fixed && (self.state.loose || converts) || vague,
         });
         self.assume(goal);
+        self.claims.last_mut()
+    }
+
+    /// Whether a formula is one of the facts, maybe from a clause written somewhere else.
+    fn knows(&self, goal: &str) -> bool {
+        let facts = &self.state.facts;
+        let quantified = |formula: &str| formula.contains("(i_");
+        facts.iter().any(|fact| fact == goal)
+            || quantified(goal) && {
+                let goal = anywhere(goal);
+                facts.iter().any(|fact| quantified(fact) && anywhere(fact) == goal)
+            }
+    }
+
+    /// Where the values in a formula come from, by their place in `origins`.
+    fn sources(&self, smt: &str) -> BTreeSet<usize> {
+        let words = smt.split(|c: char| !c.is_ascii_alphanumeric());
+        words.filter_map(|word| self.sources.get(word)).flatten().copied().collect()
+    }
+
+    fn origins_of(&self, smt: &str) -> Vec<Origin> {
+        self.sources(smt).into_iter().map(|at| self.origins[at].clone()).collect()
     }
 
     /// An operation that stops the program unless `works`. `says` is what goes
@@ -2106,6 +2239,7 @@ impl<'a> Verifier<'a> {
         }
         self.count += 1;
         let name = format!("v{}", self.count);
+        self.sources.insert(name.clone(), self.sources(&term.smt));
         self.declarations.push_str(&format!(
             "(define-const {} {} {})\n",
             name,
@@ -2491,8 +2625,11 @@ impl<'a> Verifier<'a> {
                     names,
                     Code::E407,
                     clause.span,
-                    format!("This `assert {}` can fail", contract::text(clause)),
-                    "fix the code before it, or the `assert`".to_string(),
+                    [
+                        format!("This `assert {}` can fail", contract::text(clause)),
+                        "here".to_string(),
+                        "fix the code before it, or the `assert`".to_string(),
+                    ],
                 );
                 Some(Term::nil())
             }
@@ -2525,12 +2662,12 @@ impl<'a> Verifier<'a> {
                 condition,
                 invariants,
                 body,
-            } => self.repeat(condition, invariants, body),
+            } => self.repeat(expr.span.start.line, condition, invariants, body),
             ExprKind::For {
                 header,
                 invariants,
                 body,
-            } => self.for_each(header, invariants, body),
+            } => self.for_each(expr.span.start.line, header, invariants, body),
             ExprKind::Break => {
                 if let Some(current) = self.loops.last_mut() {
                     let mut state = self.state.clone();
@@ -2598,18 +2735,26 @@ impl<'a> Verifier<'a> {
                 names.clone(),
                 Code::E403,
                 span,
-                format!(
-                    "This call can break `requires {}` of '{}'",
-                    contract::text(clause),
-                    name
-                ),
-                "check it before calling, or require it in the caller too".to_string(),
+                [
+                    format!("This call can break `requires {}` of '{}'", contract::text(clause), name),
+                    format!("for this call to '{}'", name),
+                    "check it before calling, or require it in the caller too".to_string(),
+                ],
             );
         }
 
         let result = self.unknown(function.return_type);
         if function.return_type != Type::Nil {
             self.state.loose = true;
+            let mut sources: BTreeSet<usize> =
+                names.iter().flat_map(|(_, value)| self.sources(&value.smt)).collect();
+            sources.insert(self.origins.len());
+            self.sources.insert(result.smt.clone(), sources);
+            self.origins.push(Origin {
+                from: Contract::Call(name.to_string()),
+                name: "result".to_string(),
+                told: function.ensures.iter().any(|clause| contract::names(clause).contains(&"result")),
+            });
         }
         if !function.ensures.is_empty() {
             names.push(("result".to_string(), result.clone()));
@@ -2630,12 +2775,13 @@ impl<'a> Verifier<'a> {
     /// `while`: one turn stands for all of them.
     fn repeat(
         &mut self,
+        line: usize,
         condition: &'a Expr,
         invariants: &'a [Expr],
         body: &'a Expr,
     ) -> Eval {
         self.start_loop(invariants);
-        self.forget(&[condition, body]);
+        let before = self.forget(&[condition, body], line, invariants);
         self.rely_on(invariants);
         let base = self.state.facts.len();
 
@@ -2646,13 +2792,13 @@ impl<'a> Verifier<'a> {
 
         self.assume(condition.smt.clone());
         exit.facts.push(not(&condition.smt));
-        self.turn(invariants, body, None, base, exit);
+        self.turn(invariants, body, (None, None, before), base, exit);
         Some(Term::nil())
     }
 
     /// `for`: also one turn for all of them, at any position. The list and
     /// the ends of a range are the ones there were before the first one.
-    fn for_each(&mut self, header: &'a Header, invariants: &'a [Expr], body: &'a Expr) -> Eval {
+    fn for_each(&mut self, line: usize, header: &'a Header, invariants: &'a [Expr], body: &'a Expr) -> Eval {
         let over = self.expr(&header.over)?;
         let over = self.named(over);
         let (start, end) = match &header.end {
@@ -2668,7 +2814,7 @@ impl<'a> Verifier<'a> {
             self.declare(name, start.clone());
         }
         self.start_loop(invariants);
-        self.forget(&[body]);
+        let changed = self.forget(&[body], line, invariants);
         let position = self.unknown(Type::Int);
         self.state.loose = true;
         let i = &position.smt;
@@ -2686,12 +2832,16 @@ impl<'a> Verifier<'a> {
         self.assume(format!("(< {} {})", i, end.smt));
         let next = self.named(Term::new(format!("(+ {} 1)", i), Type::Int));
         let next = header.index_name().map(|name| (name.to_string(), next));
+        let mut before = Names::new();
+        before.extend(header.index_name().map(|name| (name.to_string(), position.clone())));
         let item = header.item_name().map(|name| {
             let (_, value) = at(&over, &position);
             (name, self.checked("true".to_string(), value))
         });
-        let item = item.map(|(name, value)| (name, self.named(value)));
-        self.turn(invariants, body, Some((next, item)), base, exit);
+        let item = item.map(|(name, value)| (name.to_string(), self.named(value)));
+        before.extend(item.clone());
+        before.extend(changed);
+        self.turn(invariants, body, (next, item, before), base, exit);
         self.state.scopes.pop();
         Some(Term::nil())
     }
@@ -2705,19 +2855,24 @@ impl<'a> Verifier<'a> {
                 names,
                 Code::E406,
                 invariant.span,
-                "This invariant can be false when the loop starts".to_string(),
-                "fix the values the loop starts with, or the invariant".to_string(),
+                [
+                    "This invariant can be false when the loop starts".to_string(),
+                    "when the loop starts".to_string(),
+                    "fix the values the loop starts with, or the invariant".to_string(),
+                ],
             );
         }
     }
 
     /// Forget what a loop changes, to stand at the start of any turn. If it only
-    /// changes some fields of a struct, the rest is still known.
-    fn forget(&mut self, parts: &[&Expr]) {
+    /// changes some fields of a struct, the rest is still known. Returns what it changes,
+    /// with the values it has then.
+    fn forget(&mut self, parts: &[&Expr], line: usize, invariants: &[Expr]) -> Names {
         let mut found = Vec::new();
         for part in parts {
             changes(part, &mut found);
         }
+        let mut changes = Names::new();
         for (name, path) in found {
             // A name declared inside the loop isn't in scope yet.
             let known = self.visible().iter().any(|(other, _)| other == name);
@@ -2732,11 +2887,20 @@ impl<'a> Verifier<'a> {
                     places.push(Place::Field(at));
                 }
                 let value = self.unknown(ty);
+                self.sources.insert(value.smt.clone(), BTreeSet::from([self.origins.len()]));
+                self.origins.push(Origin {
+                    from: Contract::Loop(line),
+                    name: name.to_string(),
+                    told: invariants.iter().any(|clause| contract::names(clause).contains(&name)),
+                });
                 let value = self.named(changed(&whole, &places, &value));
+                changes.retain(|(other, _)| other != name);
+                changes.push((name.to_string(), value.clone()));
                 self.assign(name, value);
                 self.state.loose = true;
             }
         }
+        changes
     }
 
     fn rely_on(&mut self, invariants: &'a [Expr]) {
@@ -2748,25 +2912,26 @@ impl<'a> Verifier<'a> {
 
     /// One turn of a loop, from its state at the start of the body, and then
     /// the state after the loop: `exit`, or any `break`. A `for` gives the
-    /// name of its position with its next value, and its item.
+    /// name of its position with its next value, and its item. Then, the values to
+    /// show if the turn breaks an invariant.
     fn turn(
         &mut self,
         invariants: &'a [Expr],
         body: &'a Expr,
-        each: Option<Each<'a>>,
+        (next, item, before): Turn,
         base: usize,
         mut exit: State,
     ) {
-        let (next, item) = each.unwrap_or_default();
         self.loops.push(Loop {
             invariants,
             depth: self.state.scopes.len(),
             next,
+            before,
             breaks: Vec::new(),
         });
         self.state.scopes.push(Vec::new());
         if let Some((name, value)) = item {
-            self.declare(name, value);
+            self.declare(&name, value);
         }
         if self.expr(body).is_some() {
             self.end_of_turn();
@@ -2783,18 +2948,31 @@ impl<'a> Verifier<'a> {
     fn end_of_turn(&mut self) {
         let Some(current) = self.loops.last() else { return };
         let (invariants, depth) = (current.invariants, current.depth);
-        let next = current.next.clone();
+        let (next, before) = (current.next.clone(), current.before.clone());
         let mut names: Vec<_> = self.state.scopes[..depth].iter().flatten().cloned().collect();
         names.extend(next);
         for invariant in invariants {
-            self.claim(
+            let origins: Vec<Vec<Origin>> = before.iter().map(|(_, value)| self.origins_of(&value.smt)).collect();
+            let claim = self.claim(
                 invariant,
                 names.clone(),
                 Code::E406,
                 invariant.span,
-                "This invariant can be false after a turn of the loop".to_string(),
-                "fix the loop's body, or the invariant".to_string(),
+                [
+                    "This invariant can be false after a turn of the loop".to_string(),
+                    "after a turn of the loop".to_string(),
+                    "fix the loop's body, or the invariant".to_string(),
+                ],
             );
+            if let Some(claim) = claim {
+                // Not the values that have nothing to do with this invariant, or haven't
+                // changed.
+                let matters = |value: &(String, Term), origins: &[Origin]| {
+                    origins.iter().all(|origin| claim.origins.contains(origin)) && !claim.names.contains(value)
+                };
+                let values = before.iter().zip(&origins).filter(|(value, origins)| matters(value, origins));
+                claim.before = values.map(|(value, _)| value.clone()).collect();
+            }
         }
     }
 }
