@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::ast::{
-    BinaryOp, Expr, ExprKind, FieldName, Function, Header, LogicalOp, Step, Struct, Type, UnaryOp,
+    BinaryOp, Expr, ExprKind, FieldName, Function, Header, LogicalOp, Param, Predicate, Step, Struct, Type, UnaryOp,
 };
 use crate::contract;
 use crate::builtin;
@@ -152,8 +152,9 @@ pub fn check(
             .map(|function| (function.name.clone(), function))
             .collect(),
         structs: Vec::new(),
+        predicates: Vec::new(),
         current: None,
-        in_contract: false,
+        sees: OUTSIDE,
         in_clause: false,
         errors: Vec::new(),
     };
@@ -165,17 +166,20 @@ pub fn check(
     }
 }
 
+const OUTSIDE: &str = "declare it with `let` or `var`";
+
 struct Checker {
     /// Lexical scopes, innermost last, mirroring the interpreter's.
     scopes: Vec<HashMap<String, Binding>>,
     functions: HashMap<String, Rc<Function>>,
-    /// The structs of these items, for a hint.
+    /// The structs and predicates of these items, for a hint.
     structs: Vec<&'static Struct>,
+    predicates: Vec<&'static Predicate>,
     /// The function whose body is being checked, for `return`.
     current: Option<Rc<Function>>,
-    /// Whether a function's contract is being checked, for the hint about
-    /// which names it sees.
-    in_contract: bool,
+    /// What to say of a name that doesn't exist: it depends on what is being
+    /// checked.
+    sees: &'static str,
     /// Whether a clause is being checked, where `forall` can be used.
     in_clause: bool,
     errors: Vec<Diagnostic>,
@@ -209,10 +213,14 @@ impl Checker {
                 self.structs.push(ty);
                 self.declared(ty, item.span);
             }
+            if let ExprKind::Predicate(predicate) = item.kind {
+                self.predicates.push(predicate);
+            }
         }
         for item in items {
             match &item.kind {
                 ExprKind::Function(function) => self.function(function),
+                ExprKind::Predicate(predicate) => self.predicate(predicate, item.span),
                 // A top-level item's value is never used (the REPL only
                 // echoes it).
                 _ => {
@@ -238,20 +246,28 @@ impl Checker {
         }
     }
 
+    /// The condition of a predicate, which sees only its parameters (D32).
+    fn predicate(&mut self, predicate: &'static Predicate, span: Span) {
+        if self.functions.contains_key(&predicate.name) {
+            let message = format!("There is already a function called '{}'", predicate.name);
+            self.error(Diagnostic::new(Code::E213, span, message));
+        }
+        if contract::predicates(predicate.clause()).contains(&predicate) {
+            let message = format!("'{}' can't use itself", predicate.name);
+            self.error(Diagnostic::new(Code::E410, predicate.clause().span, message).with_help(
+                "say it about every item with a `forall`, or about each one and the next",
+            ));
+        }
+        let outer_scopes = std::mem::replace(&mut self.scopes, vec![frame(predicate.params())]);
+        self.sees = "a predicate sees only its parameters";
+        self.clause(predicate.clause(), "A predicate");
+        self.sees = OUTSIDE;
+        self.scopes = outer_scopes;
+    }
+
     fn function(&mut self, function: &Rc<Function>) {
-        let frame = function
-            .params
-            .iter()
-            .map(|param| {
-                let binding = Binding {
-                    ty: param.ty.into(),
-                    kind: Kind::Param,
-                };
-                (param.name.clone(), binding)
-            })
-            .collect();
         // A function sees only its parameters and the other functions (D16).
-        let outer_scopes = std::mem::replace(&mut self.scopes, vec![frame]);
+        let outer_scopes = std::mem::replace(&mut self.scopes, vec![frame(&function.params)]);
         let outer_function = self.current.replace(Rc::clone(function));
 
         self.contract(function);
@@ -270,7 +286,7 @@ impl Checker {
     /// The clauses of a function's contract, which see its parameters and,
     /// in an `ensures`, `result` (D19).
     fn contract(&mut self, function: &Function) {
-        self.in_contract = true;
+        self.sees = "a contract sees only the parameters and, in an `ensures`, `result`";
         for clause in &function.requires {
             self.clause(clause, "A `requires`");
         }
@@ -300,13 +316,14 @@ impl Checker {
                 self.scopes.pop();
             }
         }
-        self.in_contract = false;
+        self.sees = OUTSIDE;
     }
 
     /// A clause of a contract, a loop invariant or an `assert`: a `Bool` made only of
     /// what a contract can contain.
     fn clause(&mut self, clause: &Expr, what: &str) {
-        let violations = contract::violations(clause);
+        let known = |name: &str| self.functions.contains_key(name);
+        let violations = contract::violations(clause, &known);
         if violations.is_empty() {
             self.in_clause = true;
             let ty = self.expr(clause, true);
@@ -537,17 +554,8 @@ impl Checker {
                 }
             }
             ExprKind::Quantifier { all, header, body } => {
-                if !self.in_clause {
-                    let keyword = if *all { "forall" } else { "exists" };
-                    self.error(
-                        Diagnostic::new(
-                            Code::E409,
-                            span,
-                            format!("`{}` only works in a contract, an invariant or an `assert`", keyword),
-                        )
-                        .with_help("use a `for` loop"),
-                    );
-                }
+                let keyword = if *all { "forall" } else { "exists" };
+                self.only_in_clauses(&format!("`{}`", keyword), span, "use a `for` loop");
                 self.header(header, span);
                 let ty = self.expr(body, true);
                 self.expect_bool(ty, body.span, "What a `forall` or `exists` says");
@@ -631,7 +639,13 @@ impl Checker {
             }
             ExprKind::Break | ExprKind::Continue => Ty::Never,
             // Checked by `program`; the parser keeps them at the top level.
-            ExprKind::Function(_) | ExprKind::Struct(_) => Ty::Nil,
+            ExprKind::Function(_) | ExprKind::Struct(_) | ExprKind::Predicate(_) => Ty::Nil,
+            ExprKind::Holds { predicate, args } => {
+                let what = format!("The predicate '{}'", predicate.name);
+                self.only_in_clauses(&what, span, "write a function that returns a Bool, with the predicate in its `ensures`");
+                self.arguments(&predicate.name, Some(predicate.params()), args, span);
+                Ty::Bool
+            }
             ExprKind::Return(value) => {
                 let found = match value {
                     Some(value) => {
@@ -681,56 +695,61 @@ impl Checker {
         if builtin::is_built_in(name) {
             return self.built_in(name, args, span);
         }
-        let params = self.functions.get(name).map(Rc::clone);
-        let arg_types: Vec<Ty> = args
-            .iter()
-            .enumerate()
-            .map(|(i, arg)| {
-                let param = params.as_ref().and_then(|function| function.params.get(i));
-                self.typed(arg, true, param.map(|param| param.ty))
-            })
-            .collect();
-        let function = match self.functions.get(name) {
-            Some(function) => Rc::clone(function),
+        let function = self.functions.get(name).map(Rc::clone);
+        self.arguments(name, function.as_ref().map(|function| function.params.as_slice()), args, span);
+        match function {
+            Some(function) => function.return_type.into(),
             None => {
                 self.error(Diagnostic::new(
                     Code::E212,
                     span,
                     format!("Undefined function '{}'", name),
                 ));
-                return Ty::Unknown;
-            }
-        };
-        if args.len() != function.params.len() {
-            self.error(Diagnostic::new(
-                Code::E214,
-                span,
-                format!(
-                    "'{}' takes {} argument{}, got {}",
-                    name,
-                    function.params.len(),
-                    if function.params.len() == 1 { "" } else { "s" },
-                    args.len()
-                ),
-            ));
-        } else {
-            for ((param, found), arg) in function.params.iter().zip(arg_types).zip(args) {
-                if !found.fits(param.ty.into()) {
-                    self.error(Diagnostic::new(
-                        Code::E215,
-                        arg.span,
-                        format!(
-                            "Argument '{}' of '{}' must be {}, found {}",
-                            param.name,
-                            name,
-                            Ty::from(param.ty).a(),
-                            found.a()
-                        ),
-                    ));
-                }
+                Ty::Unknown
             }
         }
-        function.return_type.into()
+    }
+
+    /// What is given to a function or a predicate. `params` is `None` if it
+    /// doesn't exist.
+    fn arguments(&mut self, name: &str, params: Option<&[Param]>, args: &[Expr], span: Span) {
+        let types: Vec<Ty> = args
+            .iter()
+            .enumerate()
+            .map(|(i, arg)| {
+                let param = params.and_then(|params| params.get(i));
+                self.typed(arg, true, param.map(|param| param.ty))
+            })
+            .collect();
+        let Some(params) = params else { return };
+        if args.len() != params.len() {
+            let s = if params.len() == 1 { "" } else { "s" };
+            let message = format!("'{}' takes {} argument{}, got {}", name, params.len(), s, args.len());
+            return self.error(Diagnostic::new(Code::E214, span, message));
+        }
+        for ((param, found), arg) in params.iter().zip(types).zip(args) {
+            if !found.fits(param.ty.into()) {
+                self.error(Diagnostic::new(
+                    Code::E215,
+                    arg.span,
+                    format!(
+                        "Argument '{}' of '{}' must be {}, found {}",
+                        param.name,
+                        name,
+                        Ty::from(param.ty).a(),
+                        found.a()
+                    ),
+                ));
+            }
+        }
+    }
+
+    /// Something that nobody runs, so it can't be in ordinary code.
+    fn only_in_clauses(&mut self, what: &str, span: Span, instead: &str) {
+        if !self.in_clause {
+            let message = format!("{} only works in a contract, an invariant or an `assert`", what);
+            self.error(Diagnostic::new(Code::E409, span, message).with_help(instead));
+        }
     }
 
     /// The functions Aura brings. Some take more than one type.
@@ -1331,17 +1350,23 @@ impl Checker {
             let help = format!("make one: `{}`", ty.example());
             return Diagnostic::new(Code::E201, span, message).with_help(help);
         }
-        let help = if self.in_contract {
-            "a contract sees only the parameters and, in an `ensures`, `result`"
-        } else {
-            "declare it with `let` or `var`"
-        };
-        Diagnostic::new(Code::E201, span, format!("Undefined variable '{}'", name)).with_help(help)
+        if self.predicates.iter().any(|known| known.name == name) {
+            let message = format!("'{}' is a predicate, not a value", name);
+            return Diagnostic::new(Code::E201, span, message)
+                .with_help(format!("say what it is about: `{}(...)`", name));
+        }
+        Diagnostic::new(Code::E201, span, format!("Undefined variable '{}'", name)).with_help(self.sees)
     }
 
     fn error(&mut self, diagnostic: Diagnostic) {
         self.errors.push(diagnostic);
     }
+}
+
+/// The names that the parameters give.
+fn frame(params: &[Param]) -> HashMap<String, Binding> {
+    let binding = |param: &Param| Binding { ty: param.ty.into(), kind: Kind::Param };
+    params.iter().map(|param| (param.name.clone(), binding(param))).collect()
 }
 
 /// Whether an expression is an empty list or map, or holds only those: nothing

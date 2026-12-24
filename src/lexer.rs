@@ -258,6 +258,7 @@ impl Lexer {
             "not" => Token::Not,
             "fn" => Token::Fn,
             "struct" => Token::Struct,
+            "predicate" => Token::Predicate,
             "return" => Token::Return,
             "requires" => Token::Requires,
             "ensures" => Token::Ensures,

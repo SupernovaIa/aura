@@ -9,138 +9,145 @@
 
 use std::rc::Rc;
 
-use crate::ast::{BinaryOp, Expr, ExprKind, Header, LogicalOp, Type, UnaryOp};
+use crate::ast::{BinaryOp, Expr, ExprKind, Header, LogicalOp, Predicate, Type, UnaryOp};
 use crate::builtin;
 use crate::diagnostic::{Code, Diagnostic, Span};
 use crate::fmt::{binary_symbol, logical_symbol};
 use crate::builtin::{bad_slice, slice};
 use crate::interpreter::{Interpreter, Value, missing_key, out_of_range, put, sorted_by};
 
-/// Every part of a clause that a contract can't contain.
-pub fn violations(clause: &Expr) -> Vec<Diagnostic> {
-    let mut found = Vec::new();
-    collect(clause, &mut found);
-    found
-}
-
-fn collect(expr: &Expr, found: &mut Vec<Diagnostic>) {
-    let what = match &expr.kind {
+/// The parts of an expression that can be in a clause, or `None` if it can't.
+fn parts(expr: &Expr) -> Option<Vec<&Expr>> {
+    Some(match &expr.kind {
         ExprKind::Int(_)
         | ExprKind::Float(_)
         | ExprKind::Str(_)
         | ExprKind::Bool(_)
         | ExprKind::Nil
-        | ExprKind::Variable(_) => return,
-        ExprKind::Grouping(inner) => return collect(inner, found),
-        ExprKind::Unary { right, .. } => return collect(right, found),
-        ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
-            collect(left, found);
-            return collect(right, found);
-        }
-        ExprKind::Index { list, index } => {
-            collect(list, found);
-            return collect(index, found);
-        }
-        ExprKind::Slice { list, start, end } => {
-            return [list, start, end].into_iter().for_each(|part| collect(part, found));
-        }
-        ExprKind::List { items: parts, .. } => {
-            return parts.iter().for_each(|part| collect(part, found));
-        }
-        ExprKind::Field { value, .. } | ExprKind::SortBy { list: value, .. } => {
-            return collect(value, found);
-        }
-        ExprKind::New { fields, .. } => {
-            return fields.iter().for_each(|(_, value)| collect(value, found));
-        }
-        ExprKind::Map { pairs, .. } => {
-            return pairs.iter().for_each(|(key, value)| {
-                collect(key, found);
-                collect(value, found);
-            });
-        }
-        ExprKind::Call { name, .. } if name == "input" => "read the input",
-        ExprKind::Call { name, args: parts } if builtin::is_built_in(name) => {
-            return parts.iter().for_each(|part| collect(part, found));
+        | ExprKind::Variable(_) => Vec::new(),
+        ExprKind::Grouping(inner)
+        | ExprKind::Unary { right: inner, .. }
+        | ExprKind::Field { value: inner, .. }
+        | ExprKind::SortBy { list: inner, .. } => vec![inner],
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Logical { left, right, .. }
+        | ExprKind::Index { list: left, index: right } => vec![left, right],
+        ExprKind::Slice { list, start, end } => vec![list, start, end],
+        ExprKind::List { items, .. } | ExprKind::Holds { args: items, .. } => items.iter().collect(),
+        ExprKind::New { fields, .. } => fields.iter().map(|(_, value)| value).collect(),
+        ExprKind::Map { pairs, .. } => pairs.iter().flat_map(|(key, value)| [key, value]).collect(),
+        ExprKind::Call { name, args } if name != "input" && builtin::is_built_in(name) => {
+            args.iter().collect()
         }
         ExprKind::Quantifier { header, body, .. } => {
-            collect(&header.over, found);
-            if let Some(end) = &header.end {
-                collect(end, found);
-            }
-            return collect(body, found);
+            let end = header.end.as_deref();
+            [Some(&*header.over), end, Some(&**body)].into_iter().flatten().collect()
         }
+        _ => return None,
+    })
+}
+
+/// Every part of a clause that a contract can't contain. `is_function` says
+/// whether the program has a function with that name.
+pub fn violations(clause: &Expr, is_function: &dyn Fn(&str) -> bool) -> Vec<Diagnostic> {
+    let mut found = Vec::new();
+    collect(clause, is_function, &mut found);
+    found
+}
+
+fn collect(expr: &Expr, is_function: &dyn Fn(&str) -> bool, found: &mut Vec<Diagnostic>) {
+    if let Some(parts) = parts(expr) {
+        return parts.into_iter().for_each(|part| collect(part, is_function, found));
+    }
+    let what = match &expr.kind {
+        ExprKind::Call { name, .. } if name != "input" && !is_function(name) => {
+            let message = format!("Undefined predicate '{}'", name);
+            let help = format!("declare it at the top level: `predicate {}(...) {{ ... }}`", name);
+            return found.push(Diagnostic::new(Code::E212, expr.span, message).with_help(help));
+        }
+        ExprKind::Call { name, .. } if name == "input" => "read the input",
         ExprKind::Call { .. } => "call a function",
         ExprKind::If { .. } => "contain an `if`",
         ExprKind::While { .. } => "contain a `while`",
         ExprKind::For { .. } => "contain a `for`",
         _ => "contain a block",
     };
-    found.push(
-        Diagnostic::new(Code::E401, expr.span, format!("A contract can't {}", what))
-            .with_help("use only values, names, arithmetic, comparisons, `and`, `or`, `not`, `in`, `forall`, `exists` and the functions Aura brings, such as `len`"),
-    );
+    let help = match what {
+        "call a function" => {
+            "only the ones Aura brings, such as `len`; a condition with a name is a `predicate`: `predicate small(x: Int) { x < 10 }`"
+        }
+        _ => {
+            "use only values, names, arithmetic, comparisons, `and`, `or`, `not`, `in`, `forall`, `exists`, predicates and the functions Aura brings, such as `len`"
+        }
+    };
+    let message = format!("A contract can't {}", what);
+    found.push(Diagnostic::new(Code::E401, expr.span, message).with_help(help));
 }
 
-/// The names a clause mentions, once each, in order. Not the ones that a
-/// `forall` or an `exists` inside it brings.
+/// The names a clause mentions, or an expression with calls, once each, in order.
+/// Not the ones that a `forall` or an `exists` inside it brings.
 pub fn names(clause: &Expr) -> Vec<&str> {
     fn walk<'a>(expr: &'a Expr, own: &mut Vec<&'a str>, names: &mut Vec<&'a str>) {
-        match &expr.kind {
-            ExprKind::Variable(name) => {
-                let name = name.as_str();
-                if !own.contains(&name) && !names.contains(&name) {
-                    names.push(name);
-                }
-            }
-            ExprKind::Grouping(inner) => walk(inner, own, names),
-            ExprKind::Unary { right, .. } => walk(right, own, names),
-            ExprKind::Binary { left, right, .. }
-            | ExprKind::Logical { left, right, .. }
-            | ExprKind::Index {
-                list: left,
-                index: right,
-            } => {
-                walk(left, own, names);
-                walk(right, own, names);
-            }
-            ExprKind::Slice { list, start, end } => {
-                [list, start, end].into_iter().for_each(|part| walk(part, own, names));
-            }
-            ExprKind::List { items: parts, .. } | ExprKind::Call { args: parts, .. } => {
-                for part in parts {
-                    walk(part, own, names);
-                }
-            }
-            ExprKind::Field { value, .. } | ExprKind::SortBy { list: value, .. } => {
-                walk(value, own, names);
-            }
-            ExprKind::New { fields, .. } => {
-                fields.iter().for_each(|(_, value)| walk(value, own, names));
-            }
-            ExprKind::Map { pairs, .. } => {
-                for (key, value) in pairs {
-                    walk(key, own, names);
-                    walk(value, own, names);
-                }
-            }
-            ExprKind::Quantifier { header, body, .. } => {
-                walk(&header.over, own, names);
-                if let Some(end) = &header.end {
-                    walk(end, own, names);
-                }
-                let outer = own.len();
-                own.push(&header.first);
-                own.extend(header.second.as_deref());
-                walk(body, own, names);
-                own.truncate(outer);
-            }
-            _ => {}
+        if let ExprKind::Variable(name) = &expr.kind
+            && !own.contains(&name.as_str())
+            && !names.contains(&name.as_str())
+        {
+            names.push(name);
+        }
+        let mut parts = match &expr.kind {
+            ExprKind::Call { args, .. } => args.iter().collect(),
+            _ => parts(expr).unwrap_or_default(),
+        };
+        if let ExprKind::Quantifier { header, body, .. } = &expr.kind {
+            // Only the body sees them.
+            parts.pop();
+            parts.into_iter().for_each(|part| walk(part, own, names));
+            let outer = own.len();
+            own.push(&header.first);
+            own.extend(header.second.as_deref());
+            walk(body, own, names);
+            own.truncate(outer);
+        } else {
+            parts.into_iter().for_each(|part| walk(part, own, names));
         }
     }
     let mut found = Vec::new();
     walk(clause, &mut Vec::new(), &mut found);
     found
+}
+
+/// The predicates a clause uses, once each: first its own, in order, and then the
+/// ones that those use.
+pub fn predicates(clause: &Expr) -> Vec<&'static Predicate> {
+    fn walk(expr: &Expr, found: &mut Vec<&'static Predicate>) {
+        if let ExprKind::Holds { predicate, .. } = expr.kind
+            && !found.contains(&predicate)
+        {
+            found.push(predicate);
+        }
+        parts(expr).into_iter().flatten().for_each(|part| walk(part, found));
+    }
+    let mut found = Vec::new();
+    walk(clause, &mut found);
+    let mut next = 0;
+    while let Some(predicate) = found.get(next).copied() {
+        walk(predicate.clause(), &mut found);
+        next += 1;
+    }
+    found
+}
+
+/// An error about a clause, whose help says what its predicates mean.
+pub fn explained(error: Diagnostic, predicates: &[&'static Predicate]) -> Diagnostic {
+    let meanings = predicates.iter().map(|predicate| {
+        let params: Vec<&str> = predicate.params().iter().map(|param| param.name.as_str()).collect();
+        format!("`{}({})` means `{}`", predicate.name, params.join(", "), text(predicate.clause()))
+    });
+    let help: Vec<String> = error.help.iter().cloned().chain(meanings).collect();
+    match help.is_empty() {
+        true => error,
+        false => error.with_help(help.join("; ")),
+    }
 }
 
 /// A clause as source text, for error messages: the call that breaks a
@@ -178,6 +185,7 @@ pub fn text(expr: &Expr) -> String {
             format!("[{}]", pairs.join(", "))
         }
         ExprKind::Call { name, args } => format!("{}({})", name, texts(args)),
+        ExprKind::Holds { predicate, args } => format!("{}({})", predicate.name, texts(args)),
         ExprKind::Field { value, field } => format!("{}.{}", text(value), field.name),
         ExprKind::New { ty, fields } => {
             let fields: Vec<String> = fields
@@ -433,6 +441,16 @@ fn term(expr: &Expr, lookup: Names) -> Result<Term, Diagnostic> {
         }
         ExprKind::Quantifier { all, header, body } => {
             Value::Bool(quantifier(*all, header, body, lookup)?)
+        }
+        ExprKind::Holds { predicate, args } => {
+            let mut values = Vec::new();
+            for (param, arg) in predicate.params().iter().zip(args) {
+                values.push((param.name.as_str(), term(arg, lookup)?));
+            }
+            let own = |name: &str| values.iter().find(|(other, _)| *other == name).map(|(_, value)| value.clone());
+            // What can't be worked out is an error where it is used.
+            let answer = truth(predicate.clause(), &own);
+            Value::Bool(answer.map_err(|error| explained(Diagnostic { span, ..error }, &[*predicate]))?)
         }
         _ => return Err(internal(span, "This can't be part of a contract")),
     };

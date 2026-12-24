@@ -34,7 +34,7 @@ In the REPL, the AST goes from the checker straight to the interpreter.
 |-----------------------|-----------------------------------------------------------|
 | `src/token.rs`        | The `Token` enum — the vocabulary of the language.        |
 | `src/lexer.rs`        | Scans characters into tokens. Handles numbers, strings, identifiers, operators, comments, and newlines. |
-| `src/ast.rs`          | The `Expr` node type, plus `Function`, `Struct`, `Param` and `Type`. Everything is an expression (D2), so there is no statement type. |
+| `src/ast.rs`          | The `Expr` node type, plus `Function`, `Struct`, `Predicate`, `Param` and `Type`. Everything is an expression (D2), so there is no statement type. |
 | `src/parser.rs`       | Recursive-descent parser: tokens → AST. Encodes operator precedence. |
 | `src/checker.rs`      | Static type checker (D17): infers the type of every expression and collects all type errors before anything runs. |
 | `src/contract.rs`     | Contract clauses (D19): what they may contain, and how they are evaluated, with exact integers. |
@@ -64,13 +64,17 @@ In the REPL, the AST goes from the checker straight to the interpreter.
 
 ## Key design points
 
-### Structs are known before parsing
+### Structs and predicates are known before parsing
 
 `P(x: 1)` makes a struct and `f(x)` calls a function, and a type can be used before its
 declaration. So the parser first looks for every `struct NAME` in the tokens and creates its
 `Struct`, still empty. There is only one for each declaration, kept until the end, and types
 point to it: two structs are the same type if they are the same one. The REPL hands the ones it knows
 to the parser of the next input.
+
+Predicates (D32) are found in the same way, so `ordered(xs)` already points to its `Predicate` in
+the tree. The verifier and the evaluator of clauses go into it from there, with the arguments
+as the only names. The compiler never sees one.
 
 ### Newlines are significant
 

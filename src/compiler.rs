@@ -555,7 +555,9 @@ impl<'a> Compiler<'a> {
                 self.drop_lists(&[list], before, value, span);
                 Some(value)
             }
-            ExprKind::Quantifier { .. } => unreachable!("only in contracts, which leave no code"),
+            ExprKind::Quantifier { .. } | ExprKind::Holds { .. } => {
+                unreachable!("only in contracts, which leave no code")
+            },
             ExprKind::Block(items) => {
                 let before = self.taken;
                 self.scopes.push(Vec::new());
@@ -593,7 +595,7 @@ impl<'a> Compiler<'a> {
                 }
                 None
             }
-            ExprKind::Function(_) | ExprKind::Struct(_) => Some(NIL),
+            ExprKind::Function(_) | ExprKind::Struct(_) | ExprKind::Predicate(_) => Some(NIL),
             ExprKind::Return(value) => {
                 let value = match value {
                     Some(value) => self.expr(value, None)?,

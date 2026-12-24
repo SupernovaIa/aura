@@ -3,8 +3,12 @@
 //! The last one doubts the verifier itself: it writes random programs and
 //! compares each verdict with what the interpreter does for every input.
 
+use crate::contract;
 use crate::diagnostic::{Code, Diagnostic};
 use crate::interpreter::Interpreter;
+use crate::lexer::Lexer;
+use crate::parser::Parser;
+use crate::token::Token;
 use crate::verifier::{self, Failure};
 
 fn verify(source: &str) -> Vec<Diagnostic> {
@@ -733,6 +737,10 @@ fn what_stops_it_comes_with_values() {
         "`xs[i]` can be out of range (i = 2, len(xs) = 2)"
     );
     assert_eq!(
+        says("fn g(a: Int) -> Int\n  ensures result == a\n{ a }\nlet xs = [1, 2]\nlet i = 2\nprint xs[g(i)]", Code::E306),
+        "`xs[g(i)]` can be out of range (i = 2, len(xs) = 2)"
+    );
+    assert_eq!(
         says("var g = [[1], []]\nlet i = 1\ng[i][0] = 3", Code::E306),
         "`g[i][0]` can be out of range (len(g[i]) = 0)"
     );
@@ -1358,6 +1366,154 @@ fn compare_random_programs(stops: bool) {
     println!("{} proven, {} refuted, {} unknown", proven, refuted, unknown);
     // A random program that never stops is rare.
     assert!((proven > 0 || stops) && refuted > 0);
+}
+
+#[test]
+fn predicates_in_proofs() {
+    proves_unless(
+        "\
+predicate ordered(xs: [Int]) {
+  forall i in 0..len(xs): forall j in i..len(xs): xs[i] <= xs[j]
+}
+predicate at_least(xs: [Int], from: Int, x: Int) {
+  forall i in from..len(xs): xs[i] >= x
+}
+fn add_all(xs: [Int], n: Int) -> [Int]
+  requires ordered(xs) and 0 <= n
+  requires at_least(xs, 0, 5)
+  ensures ordered(result) and at_least(result, 0, n + 5)
+{
+  var out: [Int] = []
+  for i, x in xs
+    invariant len(out) == i and forall k in 0..i: out[k] == xs[k] + n
+  {
+    out = out + [x + n]
+  }
+  out
+}
+let ys = add_all([5, 7], 2)
+assert at_least(ys, 1, 7)
+",
+        &[
+            ("  requires ordered(xs) and 0 <= n", "  requires 0 <= n", Code::E404, 10),
+            ("at_least(xs, 0, 5)", "at_least(xs, 1, 5)", Code::E404, 10),
+            ("add_all([5, 7], 2)", "add_all([7, 5], 2)", Code::E403, 20),
+            ("at_least(ys, 1, 7)", "at_least(ys, 1, 8)", Code::E407, 21),
+        ],
+    );
+    // One inside the `forall` of another, about the item of each turn.
+    let near = "predicate has(xs: [Int], x: Int) { exists i in 0..len(xs): xs[i] == x }\npredicate all_in(xs: [Int], ys: [Int]) { forall i in 0..len(xs): has(ys, xs[i]) }\n";
+    proves(&format!("{near}assert all_in([1, 2], [2, 3, 1]) and not all_in([1, 2], [2, 3])"));
+    rejects(&format!("{near}assert all_in([1, 4], [2, 3, 1])"), Code::E407, 3);
+    // An index that can be out of range, even if what it says would be true.
+    let first = "predicate first(xs: [Int]) { xs[0] == xs[0] }\n";
+    rejects(&format!("{first}fn f(xs: [Int]) {{\n  assert first(xs)\n}}"), Code::E407, 3);
+    proves(&format!("{first}fn f(xs: [Int]) {{\n  assert len(xs) == 0 or first(xs)\n}}"));
+    // The same in what it is given, even if it says nothing about it.
+    let any = "predicate any(x: Int) { x == x }\n";
+    rejects(&format!("{any}fn f(xs: [Int]) {{\n  assert any(xs[0])\n}}"), Code::E407, 3);
+    proves(&format!("{any}fn f(xs: [Int]) {{\n  assert len(xs) == 0 or any(xs[0])\n}}"));
+    // What is known of `sort` is known inside, too, and of what it is given.
+    proves("predicate up(xs: [Int]) { forall i in 1..len(xs): xs[i - 1] <= xs[i] }\nfn f(xs: [Int]) {\n  assert up(sort(xs))\n}");
+    proves("predicate sorted(xs: [Int], ys: [Int]) { ys == sort(xs) }\nfn f(xs: [Int], ys: [Int])\n  requires sorted(xs, ys)\n{\n  assert forall i in 1..len(ys): ys[i - 1] <= ys[i]\n}");
+    let found = verify("predicate small(x: Int) { x < 10 }\nfn f(a: Int) {\n  assert small(a + 1)\n}");
+    assert_eq!(found[0].message, "This `assert small(a + 1)` can fail (a = 9)");
+    assert_eq!(found[0].help.as_deref(), Some("fix the code before it, or the `assert`; `small(x)` means `x < 10`"));
+}
+
+/// The same program with some clauses, or what a `forall` says about each item,
+/// moved to a predicate whose parameters have other names.
+fn with_predicates(source: &str, random: &mut Random) -> String {
+    let mut declared = String::new();
+    let mut count = 0;
+    let mut lines = Vec::new();
+    for line in source.lines() {
+        let start = ["requires ", "ensures ", "assert ", "invariant "]
+            .iter()
+            .filter_map(|keyword| Some(line.find(keyword)? + keyword.len()))
+            .min();
+        let Some(mut start) = start else {
+            lines.push(line.to_string());
+            continue;
+        };
+        let mut end = line.trim_end_matches('{').trim_end().len();
+        if let Some(body) = line[start..end].find(": ")
+            && ["forall", "exists"].iter().any(|word| line[start..].starts_with(word))
+            && random.below(2) == 0
+        {
+            start += body + 2;
+        }
+        // Half of a condition, to have predicates next to other things.
+        if let Some(and) = line[start..end].find(" and ")
+            && !line[start..end].contains(['(', ':'])
+            && random.below(2) == 0
+        {
+            end = start + and;
+        }
+        let text = &line[start..end];
+        let tokens = Lexer::new(text).tokenize().expect("it is a clause");
+        let with_struct = Lexer::new(&format!("struct E {{\n  n: Int\n}}\n{}", text)).tokenize().expect("the same");
+        let Ok(items) = Parser::new(with_struct).parse() else {
+            panic!("not a clause: {}", text);
+        };
+        let names = contract::names(&items[1]);
+        if names.is_empty() || random.below(4) == 0 {
+            lines.push(line.to_string());
+            continue;
+        }
+        count += 1;
+        let ty = |name: &str| match name {
+            "xs" | "zs" => "[Int]",
+            "m" | "n" => "[Int: Int]",
+            "es" | "ws" => "[E]",
+            "e" | "w" => "E",
+            "v" | "u" if source.contains("struct E") => "E",
+            "x" if text.contains("x.n") => "E",
+            _ => "Int",
+        };
+        let params: Vec<String> = names.iter().map(|name| format!("p_{}: {}", name, ty(name))).collect();
+        // The names in the text, but not those of the fields.
+        let mut body = String::new();
+        let mut last = 0;
+        for (i, token) in tokens.iter().enumerate() {
+            let Token::Ident(name) = &token.token else { continue };
+            let is_field = i > 0 && tokens[i - 1].token == Token::Dot
+                || source.contains("struct E") && matches!(name.as_str(), "n" | "k");
+            if !is_field && names.contains(&name.as_str()) {
+                body.push_str(&text[last..token.span.start.column - 1]);
+                body.push_str("p_");
+                last = token.span.start.column - 1;
+            }
+        }
+        body.push_str(&text[last..]);
+        declared.push_str(&format!("predicate c{}({}) {{ {} }}\n", count, params.join(", "), body));
+        lines.push(format!("{}c{}({}){}", &line[..start], count, names.join(", "), &line[end..]));
+    }
+    lines.join("\n") + "\n" + &declared
+}
+
+/// A clause means the same with a name (D32): for the verifier, and when running.
+#[test]
+fn random_programs_mean_the_same_with_predicates() {
+    let mut random = Random::new(setting("AURA_SEED", 1));
+    let (mut same, mut unknown) = (0, 0);
+    for _ in 0..setting("AURA_FUZZ", 15) {
+        let source = random.program();
+        let named = with_predicates(&source, &mut random);
+        let places = |found: &[Diagnostic]| -> Vec<(Code, usize)> {
+            found.iter().map(|error| (error.code, error.span.start.line)).collect()
+        };
+        let (one, other) = (places(&verify(&source)), places(&verify(&named)));
+        if one.iter().chain(&other).any(|(code, _)| *code == Code::E408) {
+            unknown += 1;
+        } else {
+            assert_eq!(one, other, "\n{}\nand with predicates\n{}", source, named);
+            same += 1;
+        }
+        assert_eq!(broken_when_run(&source, false), broken_when_run(&named, false), "\n{}\nand with predicates\n{}", source, named);
+    }
+    println!("{} the same, {} unknown", same, unknown);
+    assert!(same > unknown);
 }
 
 /// Clauses about the order of three strings, and how many characters they have.

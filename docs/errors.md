@@ -565,7 +565,7 @@ Put the program in a file and give it the input:
 
 A `requires`, an `ensures` or an `invariant` is a formula: values, names,
 arithmetic, comparisons, `and`, `or`, `not`, `in`, parentheses, lists, maps,
-`forall`, `exists` and the functions that Aura brings, except `input`. It can't
+`forall`, `exists`, predicates and the functions that Aura brings, except `input`. It can't
 call other functions or contain blocks, `if` or `while` (D19).
 
 ```aura
@@ -577,7 +577,7 @@ fn f(x: Int) -> Int
 }
 ```
 
-Write the condition itself: `requires x * 2 < 10`.
+Write the condition itself, `requires x * 2 < 10`, or give it a name with a `predicate` (D32).
 
 ## E402 — Parameter called `result`
 
@@ -686,7 +686,7 @@ fn f(a: Int, b: Int, c: Int)
 Add an `assert` with a simpler step before it, or write a simpler clause. The
 clause may still be true, or false.
 
-## E409 — `forall` or `exists` outside a contract
+## E409 — `forall`, `exists` or a predicate outside a contract
 
 They are for contracts, invariants and asserts, which can talk about every
 item at once. Ordinary code uses a `for` (D23).
@@ -696,4 +696,18 @@ let xs = [1, 2, 3]
 let all_positive = forall x in xs: x > 0
 ```
 
-Write a function with a loop, and use the `forall` in its `ensures`.
+Write a function with a loop, and use the `forall` in its `ensures`. The same goes for a
+predicate (D32).
+
+## E410 — A predicate that uses itself
+
+Directly or through another one. Proving something about any depth is more than the solver can
+do (D32).
+
+```aura
+predicate ordered(xs: [Int]) {
+  len(xs) < 2 or xs[0] <= xs[1] and ordered(xs[1..len(xs)])
+}
+```
+
+Say it about every item with a `forall`: here, `forall i in 1..len(xs): xs[i - 1] <= xs[i]`.

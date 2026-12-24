@@ -1,0 +1,37 @@
+# Every error shows the clause as it is written and what its predicates mean.
+predicate between(x: Int, lo: Int, hi: Int) {
+  lo <= x and x <= hi
+}
+
+predicate all_between(xs: [Int], hi: Int) {
+  forall x in xs: between(x, 0, hi)
+}
+
+predicate first_is(xs: [Int], x: Int) {
+  xs[0] == x
+}
+
+fn clamp(x: Int, hi: Int) -> Int
+  requires hi >= 0
+  ensures between(result, 0, hi)
+{
+  if x > hi { hi } else { x }
+}
+
+fn double(xs: [Int]) -> [Int]
+  requires all_between(xs, 10)
+  ensures len(result) == len(xs)
+{
+  var out = xs
+  for i, x in xs
+    invariant len(out) == len(xs) and all_between(out, 10)
+  {
+    out[i] = x * 2
+  }
+  out
+}
+
+print double([4, 11])
+assert first_is([7], 7) and not first_is([7, 8], 8)
+# An index out of range fails where the predicate is used.
+assert not first_is([], 0)

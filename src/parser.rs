@@ -28,7 +28,7 @@ use std::cell::OnceCell;
 use std::rc::Rc;
 
 use crate::ast::{
-    BinaryOp, Expr, ExprKind, FieldName, Function, Header, LogicalOp, Param, Step, Struct, Type,
+    BinaryOp, Expr, ExprKind, FieldName, Function, Header, Known, LogicalOp, Param, Predicate, Step, Struct, Type,
     UnaryOp,
 };
 use crate::builtin;
@@ -52,27 +52,35 @@ pub struct Parser {
     /// Whether we are right inside parentheses, where a line can start with
     /// any operator.
     enclosed: bool,
-    /// The structs that exist: those from earlier REPL inputs, and all the ones
-    /// in this source, which can be used before their declaration.
-    structs: Vec<&'static Struct>,
+    /// The structs and predicates that exist: those from earlier REPL inputs, and all
+    /// the ones in this source, which can be used before their declaration.
+    known: Known,
 }
 
 impl Parser {
     pub fn new(tokens: Vec<Spanned>) -> Self {
-        Self::after(tokens, Vec::new())
+        Self::after(tokens, Known::default())
     }
 
-    /// A parser that knows the structs that earlier REPL inputs declared.
-    pub fn after(tokens: Vec<Spanned>, mut structs: Vec<&'static Struct>) -> Self {
+    /// A parser that knows what earlier REPL inputs declared.
+    pub fn after(tokens: Vec<Spanned>, mut known: Known) -> Self {
         for pair in tokens.windows(2) {
-            if let (Token::Struct, Token::Ident(name)) = (&pair[0].token, &pair[1].token)
-                && structs.iter().all(|known| known.name != *name)
-            {
-                structs.push(Struct::new(name.clone()));
+            match (&pair[0].token, &pair[1].token) {
+                (Token::Struct, Token::Ident(name))
+                    if known.structs.iter().all(|other| other.name != *name) =>
+                {
+                    known.structs.push(Struct::new(name.clone()));
+                }
+                (Token::Predicate, Token::Ident(name))
+                    if known.predicates.iter().all(|other| other.name != *name) =>
+                {
+                    known.predicates.push(Predicate::new(name.clone()));
+                }
+                _ => {}
             }
         }
         Parser {
-            structs,
+            known,
             tokens,
             pos: 0,
             prev_end: Pos::default(),
@@ -198,6 +206,17 @@ impl Parser {
                 }
                 self.declare_struct(start)
             }
+            Token::Predicate => {
+                if self.block_depth > 0 {
+                    return Err(self
+                        .error(
+                            Code::E109,
+                            "Predicates are declared at the top level, not inside a block or function",
+                        )
+                        .with_help("move it out, to the top level of the file"));
+                }
+                self.declare_predicate(start)
+            }
             _ => {
                 let expr = self.expression()?;
                 match self.check(&Token::Assign) {
@@ -276,42 +295,13 @@ impl Parser {
     fn function(&mut self, start: Pos) -> Parsed<Expr> {
         self.advance(); // 'fn'
         let (name, name_span) = self.ident("Expected a function name after `fn`")?;
-        if self.structs.iter().any(|known| known.name == name) {
-            let message = format!("There is already a struct called '{}'", name);
+        let taken = self.struct_called(&name).map(|_| "struct");
+        if let Some(what) = taken.or(self.predicate_called(&name).map(|_| "predicate")) {
+            let message = format!("There is already a {} called '{}'", what, name);
             return Err(Diagnostic::new(Code::E213, name_span, message));
         }
         self.expect(&Token::LParen, "Expected '(' after the function name")?;
-
-        let mut params: Vec<Param> = Vec::new();
-        self.skip_newlines();
-        while !self.check(&Token::RParen) {
-            let (param, span) = self.ident("Expected a parameter name")?;
-            if params.iter().any(|p| p.name == param) {
-                return Err(Diagnostic::new(
-                    Code::E110,
-                    span,
-                    format!("Parameter '{}' appears twice in function '{}'", param, name),
-                ));
-            }
-            self.expect(&Token::Colon, "Expected ':' and a type after the parameter name")?;
-            let ty = self.type_name()?;
-            params.push(Param {
-                name: param,
-                ty,
-                span: Span {
-                    start: span.start,
-                    end: self.prev_end,
-                },
-            });
-            self.skip_newlines();
-            if self.check(&Token::Comma) {
-                self.advance();
-                self.skip_newlines();
-            } else if !self.check(&Token::RParen) {
-                return Err(self.expected("Expected ',' or ')' in the parameters"));
-            }
-        }
-        self.advance(); // ')'
+        let params = self.parameters(&format!("function '{}'", name))?;
 
         let return_type = if self.check(&Token::Arrow) {
             self.advance();
@@ -350,6 +340,102 @@ impl Parser {
         Ok(self.node(ExprKind::Function(Rc::new(function)), start))
     }
 
+    /// The parameters of `owner`, after the `(`, and the `)`.
+    fn parameters(&mut self, owner: &str) -> Parsed<Vec<Param>> {
+        let mut params: Vec<Param> = Vec::new();
+        self.skip_newlines();
+        while !self.check(&Token::RParen) {
+            let (param, span) = self.ident("Expected a parameter name")?;
+            if params.iter().any(|p| p.name == param) {
+                return Err(Diagnostic::new(
+                    Code::E110,
+                    span,
+                    format!("Parameter '{}' appears twice in {}", param, owner),
+                ));
+            }
+            self.expect(&Token::Colon, "Expected ':' and a type after the parameter name")?;
+            let ty = self.type_name()?;
+            params.push(Param {
+                name: param,
+                ty,
+                span: Span {
+                    start: span.start,
+                    end: self.prev_end,
+                },
+            });
+            self.skip_newlines();
+            if self.check(&Token::Comma) {
+                self.advance();
+                self.skip_newlines();
+            } else if !self.check(&Token::RParen) {
+                return Err(self.expected("Expected ',' or ')' in the parameters"));
+            }
+        }
+        self.advance(); // ')'
+        Ok(params)
+    }
+
+    /// `predicate name(a: T) { clause }`.
+    fn declare_predicate(&mut self, start: Pos) -> Parsed<Expr> {
+        self.advance(); // 'predicate'
+        let (name, name_span) = self.ident("Expected a name after `predicate`")?;
+        let taken = match () {
+            _ if builtin::is_built_in(&name) => Some("function that Aura already has"),
+            _ if Type::from_name(&name).is_some() => Some("type that Aura already has"),
+            _ if self.struct_called(&name).is_some() => Some("struct"),
+            _ => None,
+        };
+        if let Some(what) = taken {
+            let message = format!("'{}' is a {}", name, what);
+            return Err(Diagnostic::new(Code::E213, name_span, message));
+        }
+        self.expect(&Token::LParen, "Expected '(' after the name of the predicate")?;
+        let params = self.parameters(&format!("predicate '{}'", name))?;
+        if self.check(&Token::Arrow) {
+            return Err(self
+                .error(Code::E104, "A predicate doesn't say what it returns")
+                .with_help("it is always true or false: leave out the `->` and the type"));
+        }
+        self.skip_newlines();
+        if matches!(self.peek(), Token::Requires | Token::Ensures) {
+            return Err(self
+                .error(Code::E104, "A predicate has no contract of its own")
+                .with_help("write it all as its condition: `{ 0 <= i and i < len(xs) and xs[i] > 0 }`"));
+        }
+        if self.check(&Token::Assign) {
+            return Err(self
+                .expected("Expected '{' before the condition")
+                .with_help("write it between braces: `predicate small(x: Int) { x < 10 }`"));
+        }
+        let body = self.block()?;
+        let items = match &body.kind {
+            ExprKind::Block(items) => items.as_slice(),
+            _ => &[],
+        };
+        if items.len() != 1 {
+            let (message, span) = match items.get(1) {
+                Some(second) => ("A predicate has only one condition", second.span),
+                None => ("A predicate needs a condition", body.span),
+            };
+            return Err(Diagnostic::new(Code::E104, span, message)
+                .with_help("join several with `and`: `{ 0 <= x and x <= 10 }`"));
+        }
+        let new = self.predicate_called(&name).expect("`after` has seen them all");
+        if new.declared.set((params, body)).is_err() {
+            let message = format!("Predicate '{}' is already declared", name);
+            return Err(Diagnostic::new(Code::E213, name_span, message));
+        }
+        Ok(self.node(ExprKind::Predicate(new), start))
+    }
+
+    fn struct_called(&self, name: &str) -> Option<&'static Struct> {
+        self.known.structs.iter().copied().find(|known| known.name == name)
+    }
+
+    fn predicate_called(&self, name: &str) -> Option<&'static Predicate> {
+        self.known.predicates.iter().copied().find(|known| known.name == name)
+    }
+
     /// `struct Name { field: Type ... }`, with one field on each line or a comma
     /// after each one.
     fn declare_struct(&mut self, start: Pos) -> Parsed<Expr> {
@@ -358,6 +444,10 @@ impl Parser {
         if Type::from_name(&name).is_some() || builtin::is_built_in(&name) {
             let what = if builtin::is_built_in(&name) { "function" } else { "type" };
             let message = format!("'{}' is a {} that Aura already has", name, what);
+            return Err(Diagnostic::new(Code::E213, name_span, message));
+        }
+        if self.predicate_called(&name).is_some() {
+            let message = format!("There is already a predicate called '{}'", name);
             return Err(Diagnostic::new(Code::E213, name_span, message));
         }
         self.skip_newlines();
@@ -395,8 +485,7 @@ impl Parser {
             return Err(self.error(Code::E104, format!("'{}' has no fields", name)));
         }
         self.advance(); // '}'
-        let known = self.structs.iter().find(|known| known.name == name);
-        let new = known.expect("`after` has seen every struct");
+        let new = self.struct_called(&name).expect("`after` has seen every struct");
         if new.fields.set(fields).is_err() {
             let message = format!("Struct '{}' is already declared", name);
             return Err(Diagnostic::new(Code::E213, name_span, message));
@@ -434,8 +523,7 @@ impl Parser {
             return Ok(Type::map(item, value));
         }
         let (name, span) = self.ident("Expected a type")?;
-        let known = self.structs.iter().find(|known| known.name == name);
-        Type::from_name(&name).or(known.map(|known| Type::Struct(known))).ok_or_else(|| {
+        Type::from_name(&name).or(self.struct_called(&name).map(Type::Struct)).ok_or_else(|| {
             Diagnostic::new(Code::E111, span, format!("Unknown type '{}'", name))
                 .with_help("the types are Int, Float, Bool, String and Nil, lists like [Int], maps like [String: Int] and the structs of the program")
         })
@@ -740,9 +828,13 @@ impl Parser {
             Token::Nil => ExprKind::Nil,
             Token::Ident(name) if self.peek_at(1) == &Token::LParen => {
                 self.advance(); // name
-                if let Some(ty) = self.structs.iter().copied().find(|known| known.name == name) {
+                if let Some(ty) = self.struct_called(&name) {
                     let fields = self.fields(ty)?;
                     return Ok(self.node(ExprKind::New { ty, fields }, start));
+                }
+                if let Some(predicate) = self.predicate_called(&name) {
+                    let args = self.arguments(&name)?;
+                    return Ok(self.node(ExprKind::Holds { predicate, args }, start));
                 }
                 let mut args = self.arguments(&name)?;
                 // The name of a field, and never of a variable: see D31.
@@ -983,8 +1075,7 @@ impl Parser {
             Some(Token::Ident(name)) => name.as_str(),
             _ => "",
         };
-        let known = self.structs.iter().find(|known| known.name == before);
-        match (self.peek(), known, before) {
+        match (self.peek(), self.struct_called(before), before) {
             (Token::Colon, ..) => "a map is written with brackets: `[\"a\": 1]`".to_string(),
             (Token::LBrace, Some(ty), _) => format!("a struct is made with parentheses: `{}`", ty.example()),
             (Token::Ident(_), _, "class" | "record" | "type") => {

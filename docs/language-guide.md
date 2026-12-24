@@ -573,9 +573,9 @@ doesn't prove anything: it checks contracts as it runs.
 - Several clauses of each kind are fine, and all must hold. Every `requires`
   goes before the first `ensures`.
 - A clause is a `Bool` made of values, names, arithmetic, comparisons, `and`,
-  `or`, `not`, `in`, lists, maps, structs, `forall` and `exists` (below), and the
-  functions that Aura brings, except `input`. It can't call other functions or
-  contain `if`, `while` or blocks.
+  `or`, `not`, `in`, lists, maps, structs, `forall` and `exists` (below), predicates
+  (below), and the functions that Aura brings, except `input`. It can't call other
+  functions or contain `if`, `while` or blocks.
   Loop invariants follow the same rule.
 - It sees only the parameters and, in an `ensures`, `result`.
 - Integers in a contract are exact: `a + b <= max` never overflows.
@@ -643,6 +643,28 @@ fn max(xs: [Int]) -> Int
 
 print max([3, 9, 2])  # 9
 ```
+
+A **predicate** gives a name to a condition, to use it in several contracts:
+
+```aura
+predicate ordered(xs: [Int]) {
+  forall i in 0..len(xs): forall j in i..len(xs): xs[i] <= xs[j]
+}
+
+fn smallest(xs: [Int]) -> Int
+  requires ordered(xs) and len(xs) > 0
+  ensures forall x in xs: result <= x
+{
+  xs[0]
+}
+
+print smallest([2, 3, 5])  # 2
+```
+
+It means the same as its condition written there. It holds only one, so join several with
+`and`; it sees only its parameters, and it can use other predicates but not itself. Like `forall`, it
+works only in contracts, invariants and asserts. An error shows what it means next to the
+clause that fails.
 
 A long clause can break before `and` and `or`, and after the `:` of a `forall`. `aura fmt`
 does it when it doesn't fit in a line:

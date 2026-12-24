@@ -123,6 +123,14 @@ pub enum ExprKind {
     /// `struct Name { field: Type ... }`, top level only. The parser already
     /// knows them all before it starts, so the item itself does nothing.
     Struct(&'static Struct),
+    /// `predicate name(params) { clause }`, top level only. Like a struct, it does
+    /// nothing by itself (D32).
+    Predicate(&'static Predicate),
+    /// `name(args)`, of a predicate, only in contracts.
+    Holds {
+        predicate: &'static Predicate,
+        args: Vec<Expr>,
+    },
     /// `{ ... }`: a new scope; evaluates to its last expression (D2).
     Block(Vec<Expr>),
     /// `if cond { ... } else { ... }`. Without `else`, evaluates to `nil`.
@@ -226,6 +234,52 @@ impl std::fmt::Debug for Struct {
     }
 }
 
+/// A condition with a name (D32). As with a struct, there is one for each
+/// declaration.
+pub struct Predicate {
+    pub name: String,
+    /// Its parameters and its body, a block with one item. Empty until it has been
+    /// read.
+    pub declared: OnceCell<(Vec<Param>, Expr)>,
+}
+
+impl Predicate {
+    pub fn new(name: String) -> &'static Predicate {
+        Box::leak(Box::new(Predicate { name, declared: OnceCell::new() }))
+    }
+
+    pub fn params(&self) -> &[Param] {
+        self.declared.get().map_or(&[], |(params, _)| params.as_slice())
+    }
+
+    /// What it says.
+    pub fn clause(&self) -> &Expr {
+        match self.declared.get().map(|(_, body)| &body.kind) {
+            Some(ExprKind::Block(items)) => &items[0],
+            _ => unreachable!("the parser has read them all"),
+        }
+    }
+}
+
+impl PartialEq for Predicate {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl std::fmt::Debug for Predicate {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
+/// The structs and the predicates that a source can use.
+#[derive(Clone, Default)]
+pub struct Known {
+    pub structs: Vec<&'static Struct>,
+    pub predicates: Vec<&'static Predicate>,
+}
+
 /// What a `for`, a `forall` or an `exists` goes through (D23):
 ///
 /// - `x in list`: each item;
@@ -272,7 +326,7 @@ pub struct Function {
     pub body: Expr,
 }
 
-/// A parameter of a function, or a field of a struct.
+/// A parameter of a function or a predicate, or a field of a struct.
 #[derive(Debug)]
 pub struct Param {
     pub name: String,

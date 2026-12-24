@@ -203,9 +203,14 @@ Structs, designed in D31:
 - [x] A loop that only forgets the fields it changes
 - [x] Random programs with structs, for the verifier and the VM
 
-Next, each with its own design:
+Predicates, designed in D32:
 
-- [ ] Conditions with a name, to use in several contracts
+- [x] Conditions with a name, to use in contracts and in other predicates
+- [x] Errors that say what they mean
+- [x] Random programs with clauses moved to predicates, which must give the same
+
+Next:
+
 - [ ] The same trial again, with other agents and other programs
 
 ## Known problems
@@ -219,6 +224,9 @@ Next, each with its own design:
 
 Things worth considering later, no commitment:
 
+- Names for numbers that functions can see, such as a limit used in several contracts
+- Conditions that every value of a struct meets
+- Saying which part of a predicate fails
 - Pattern matching
 - A module / import system
 - Recursion with termination proofs

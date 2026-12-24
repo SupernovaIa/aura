@@ -26,7 +26,7 @@
 //!   consecutive lines line up, two spaces after the longest line's code.
 
 use crate::ast::{
-    BinaryOp, Expr, ExprKind, FieldName, Function, Header, LogicalOp, Step, Struct, Type, UnaryOp,
+    BinaryOp, Expr, ExprKind, FieldName, Function, Header, LogicalOp, Param, Step, Struct, Type, UnaryOp,
 };
 use crate::diagnostic::{Diagnostic, Pos, Span};
 use crate::lexer::Lexer;
@@ -118,15 +118,16 @@ fn parse(source: &str) -> Result<(Vec<Expr>, Vec<Comment>), Diagnostic> {
 /// The AST without its positions, to compare two layouts of one program.
 /// Spans print as `@line:col-line:col` (see `Span`'s `Debug`).
 pub fn shape(items: &[Expr]) -> String {
-    // A type shows only its name, so what it has goes apart.
-    let structs: Vec<_> = items
+    // A struct or a predicate shows only its name, so what it has goes apart.
+    let declared: Vec<String> = items
         .iter()
         .filter_map(|item| match item.kind {
-            ExprKind::Struct(ty) => Some(ty.fields()),
+            ExprKind::Struct(ty) => Some(format!("{:?}", ty.fields())),
+            ExprKind::Predicate(predicate) => Some(format!("{:?}", predicate.declared)),
             _ => None,
         })
         .collect();
-    let debug = format!("{:?} {:?}", items, structs);
+    let debug = format!("{:?} {}", items, declared.join(" "));
     let mut out = String::with_capacity(debug.len());
     let mut chars = debug.chars().peekable();
     while let Some(c) = chars.next() {
@@ -179,6 +180,7 @@ fn has_construct(expr: &Expr) -> bool {
         | ExprKind::While { .. }
         | ExprKind::For { .. }
         | ExprKind::Struct(_)
+        | ExprKind::Predicate(_)
         | ExprKind::Function(_) => true,
         ExprKind::Unary { right, .. } => has_construct(right),
         ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
@@ -187,9 +189,9 @@ fn has_construct(expr: &Expr) -> bool {
         ExprKind::Grouping(inner) | ExprKind::Print(inner) | ExprKind::Assert(inner) => has_construct(inner),
         ExprKind::Declare { value, .. } | ExprKind::Assign { value, .. } => has_construct(value),
         ExprKind::Return(value) => value.as_deref().is_some_and(has_construct),
-        ExprKind::Call { args: parts, .. } | ExprKind::List { items: parts, .. } => {
-            parts.iter().any(has_construct)
-        }
+        ExprKind::Call { args: parts, .. }
+        | ExprKind::Holds { args: parts, .. }
+        | ExprKind::List { items: parts, .. } => parts.iter().any(has_construct),
         ExprKind::Map { pairs, .. } => {
             pairs.iter().any(|(key, value)| has_construct(key) || has_construct(value))
         }
@@ -263,6 +265,15 @@ fn inside(condition: &Expr, level: usize) -> usize {
         ExprKind::Logical { .. } => level + 1,
         ExprKind::Grouping(inner) | ExprKind::Unary { right: inner, .. } => inside(inner, level),
         _ => level,
+    }
+}
+
+/// The name of the function or the predicate that is given something.
+fn called(expr: &Expr) -> &str {
+    match &expr.kind {
+        ExprKind::Call { name, .. } => name,
+        ExprKind::Holds { predicate, .. } => &predicate.name,
+        _ => unreachable!("only those are called"),
     }
 }
 
@@ -342,7 +353,7 @@ impl Formatter {
         let mut after_function = false;
 
         // Separates two elements: a blank line if the source had one, or
-        // always around a function or a struct.
+        // always around a function, a struct or a predicate.
         let gap = |out: &mut String, this: &Self, last: Option<usize>, next: usize, force: bool| {
             if let Some(last) = last
                 && (force || this.blank_between(last, next))
@@ -352,7 +363,10 @@ impl Formatter {
         };
 
         for item in items {
-            let is_function = matches!(item.kind, ExprKind::Function(_) | ExprKind::Struct(_));
+            let is_function = matches!(
+                item.kind,
+                ExprKind::Function(_) | ExprKind::Struct(_) | ExprKind::Predicate(_)
+            );
             let mut force = is_function || after_function;
             while let Some(c) = self.next_comment() {
                 if c.span.start >= item.span.start {
@@ -402,6 +416,7 @@ impl Formatter {
             | ExprKind::List { .. }
             | ExprKind::Map { .. }
             | ExprKind::New { .. }
+            | ExprKind::Holds { .. }
             | ExprKind::Call { .. } => {
                 if let Some(flat) = self.flat(expr)
                     && col + width(&flat) <= WIDTH
@@ -412,6 +427,13 @@ impl Formatter {
             }
             ExprKind::Function(function) => self.function(function, expr.span),
             ExprKind::Struct(ty) => self.declared(ty, expr.span),
+            ExprKind::Predicate(predicate) => {
+                let (params, body) = predicate.declared.get().expect("the parser has read it");
+                let start = format!("predicate {}", predicate.name);
+                let close = body.span.start;
+                let signature = self.signature(&start, params, "", expr.span.start, close);
+                self.with_clauses(signature, close.line, &[], body, 0)
+            }
             ExprKind::Field { value, field } => {
                 format!("{}.{}", self.expr(value, level, col), field.name)
             }
@@ -663,8 +685,9 @@ impl Formatter {
             ExprKind::Assign { name, value } => format!("{} = {}", name, self.flat(value)?),
             ExprKind::Return(None) => "return".to_string(),
             ExprKind::Return(Some(value)) => format!("return {}", self.flat(value)?),
-            ExprKind::Function(_) | ExprKind::Struct(_) => return None,
-            ExprKind::Call { name, args } => {
+            ExprKind::Function(_) | ExprKind::Struct(_) | ExprKind::Predicate(_) => return None,
+            ExprKind::Call { args, .. } | ExprKind::Holds { args, .. } => {
+                let name = called(expr);
                 if self.comment_in(expr.span) {
                     return None;
                 }
@@ -753,10 +776,12 @@ impl Formatter {
                     invariants.iter().map(|clause| ("invariant", clause)).collect();
                 self.with_clauses(text, last.span.end.line, &clauses, body, level)
             }
-            ExprKind::Call { args: parts, .. } | ExprKind::List { items: parts, .. } => {
+            ExprKind::Call { args: parts, .. }
+            | ExprKind::Holds { args: parts, .. }
+            | ExprKind::List { items: parts, .. } => {
                 let open = match &expr.kind {
-                    ExprKind::Call { name, .. } => format!("{}(", name),
-                    _ => "[".to_string(),
+                    ExprKind::List { .. } => "[".to_string(),
+                    _ => format!("{}(", called(expr)),
                 };
                 let elements: Vec<(&Expr, Span)> =
                     parts.iter().map(|part| (part, part.span)).collect();
@@ -886,30 +911,24 @@ impl Formatter {
             crate::ast::Type::Nil => String::new(),
             ty => format!(" -> {}", ty.name()),
         };
-        let params: Vec<String> = function
-            .params
-            .iter()
-            .map(|p| format!("{}: {}", p.name, p.ty.name()))
-            .collect();
-        let header = Span {
-            start: span.start,
-            end: close,
-        };
-        let flat = format!("fn {}({}){}", function.name, params.join(", "), return_type);
-        let signature = if width(&flat) + " {".len() <= WIDTH && !self.comment_in(header) {
-            flat
-        } else {
-            let elements: Vec<(String, Span)> = function
-                .params
-                .iter()
-                .zip(params)
-                .map(|(param, text)| (text, param.span))
-                .collect();
-            let list = self.list(&elements, 0, close, |_, text, _| text.clone());
-            format!("fn {}({}){}", function.name, list, return_type)
-        };
+        let start = format!("fn {}", function.name);
+        let signature = self.signature(&start, &function.params, &return_type, span.start, close);
         // Function bodies always take several lines, unless empty.
         self.with_clauses(signature, close.line, &clauses, &function.body, 0)
+    }
+
+    /// `fn name(a: T) -> T`, or the same of a predicate, from `from` up to `close`.
+    fn signature(&mut self, start: &str, params: &[Param], end: &str, from: Pos, close: Pos) -> String {
+        let texts: Vec<String> =
+            params.iter().map(|param| format!("{}: {}", param.name, param.ty.name())).collect();
+        let flat = format!("{}({}){}", start, texts.join(", "), end);
+        if width(&flat) + " {".len() <= WIDTH && !self.comment_in(Span { start: from, end: close }) {
+            return flat;
+        }
+        let elements: Vec<(String, Span)> =
+            texts.into_iter().zip(params).map(|(text, param)| (text, param.span)).collect();
+        let list = self.list(&elements, 0, close, |_, text, _| text.clone());
+        format!("{}({}){}", start, list, end)
     }
 
     /// A header that ends on source line `last_line`, its clauses, one per

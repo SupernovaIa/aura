@@ -1600,3 +1600,109 @@ fn fmt_structs() {
     let expected = format!("let p = P(\n  name: {text},\n  other: {text},\n)\n\nstruct P {{\n  # one\n  name: String\n");
     assert!(formatted(&source).starts_with(&expected), "{}", formatted(&source));
 }
+
+// --- Predicates (D32) ---
+
+const SMALL: &str = "predicate small(x: Int) {\n  x < 10\n}\n";
+
+#[test]
+fn predicates_as_they_run() {
+    let source = "\
+fn f(xs: [Int], n: Int) -> Int
+  requires inside(xs, n) and not inside(xs, n + 5)
+  ensures small(result - 1)
+{
+  if n == 0 { 11 } else { xs[n] }
+}
+predicate small(x: Int) { x < 10 }
+predicate inside(xs: [Int], x: Int) { 0 <= x and x < len(xs) }
+predicate all_small(xs: [Int]) { forall x in xs: small(x) and (exists y in xs: y == x) }
+predicate always() { 1 < 2 }
+predicate none(xs: [Int], m: [String: Int]) { len(xs) == 0 and len(m) == 0 }
+assert all_small([1, 2]) and not all_small([1, 20]) and always() and none([], [:])
+";
+    // Its Ints have no limits, as in any clause.
+    output(&format!("{}assert small(-9223372036854775807 - 10) and not small(9223372036854775807 * 3)", source));
+    assert_eq!(output(&format!("{}print f([1, 9], 1)", source)), "9\n");
+    let fails = |call: &str| diagnostics(&format!("{}{}", source, call)).remove(0);
+    let error = fails("f([1], 1)");
+    assert_eq!(error.message, "This call breaks `requires inside(xs, n) and not inside(xs, n + 5)` of 'f' (xs = [1], n = 1)");
+    assert!(error.help.unwrap().ends_with("; `inside(xs, x)` means `0 <= x and x < len(xs)`"));
+    let error = fails("f([1, 2], 0)");
+    assert_eq!((error.code, error.span.start.line), (Code::E404, 3));
+    // What can't be worked out is an error where it is used, not inside.
+    let error = fails("predicate first(xs: [Int]) { xs[0] == 1 }\nassert first([])");
+    assert_eq!((error.code, error.span.start.line, error.span.start.column), (Code::E306, 14, 8));
+    assert_eq!(error.help.unwrap(), "`first(xs)` means `xs[0] == 1`");
+}
+
+#[test]
+fn predicate_mistakes() {
+    for (source, code, line, column) in [
+        ("print small(3)", Code::E409, 4, 7),
+        ("if small(3) { print 1 }", Code::E409, 4, 4),
+        ("let a = small", Code::E201, 4, 9),
+        ("assert small(1, 2)", Code::E214, 4, 8),
+        ("assert small(1.0)", Code::E215, 4, 14),
+        ("assert small(x: 1)", Code::E104, 4, 14),
+        ("assert smal(1)", Code::E212, 4, 8),
+        ("fn g(x: Int) -> Bool { x > 1 }\nassert g(1)", Code::E401, 5, 8),
+        ("fn small(x: Int) {}", Code::E213, 4, 4),
+        ("struct small {\n  x: Int\n}", Code::E213, 1, 11),
+        ("predicate small(x: Int) { x < 1 }", Code::E213, 4, 11),
+        ("predicate len(x: Int) { x < 1 }", Code::E213, 4, 11),
+        ("predicate Int(x: Int) { x < 1 }", Code::E213, 4, 11),
+        ("predicate p(x: Int, x: Int) { x < 1 }", Code::E110, 4, 21),
+        ("predicate p(x: Int) -> Bool { x < 1 }", Code::E104, 4, 21),
+        ("predicate p(x: Int) = x < 1", Code::E105, 4, 21),
+        ("predicate p(x: Int)\n  requires x > 0\n{ x < 1 }", Code::E104, 5, 3),
+        ("predicate p(x: Int) {}", Code::E104, 4, 21),
+        ("predicate p(x: Int) {\n  x < 1\n  x > -1\n}", Code::E104, 6, 3),
+        ("predicate p(x: Int) { x + 1 }", Code::E205, 4, 23),
+        ("predicate p(x: Int) { if x > 1 { true } else { false } }", Code::E401, 4, 23),
+        ("let y = 1\npredicate p(x: Int) { x < y }", Code::E201, 5, 27),
+        ("predicate p(x: Int) { p(x - 1) }", Code::E410, 4, 23),
+        ("fn g() {\n  predicate p(x: Int) { x < 1 }\n}", Code::E109, 5, 3),
+        ("let predicate = 1", Code::E105, 4, 5),
+    ] {
+        let source = format!("{}{}", SMALL, source);
+        assert_eq!(located(&source), (code, line, column), "{}", source);
+    }
+    // Only the ones that go round, not who uses them.
+    let found = diagnostics("predicate a(x: Int) { b(x) }\npredicate b(x: Int) { a(x) or x == 0 }\npredicate c(x: Int) { a(x) }");
+    let lines: Vec<_> = found.iter().map(|error| (error.code, error.span.start.line)).collect();
+    assert_eq!(lines, [(Code::E410, 1), (Code::E410, 2)]);
+}
+
+#[test]
+fn predicates_stay_between_repl_inputs() {
+    let mut interpreter = Interpreter::capturing();
+    let mut run = |source: &str| crate::run(source, &mut interpreter).err().map(|errors| errors[0].code);
+    assert_eq!(run(SMALL), None);
+    assert_eq!(run("fn f(x: Int)\n  requires small(x)\n{ }"), None);
+    assert_eq!(run("f(3)"), None);
+    assert_eq!(run("f(30)"), Some(Code::E403));
+    for again in [SMALL, "fn small() { }", "struct small {\n  x: Int\n}", "predicate f(x: Int) { x < 1 }"] {
+        assert_eq!(run(again), Some(Code::E213), "{}", again);
+    }
+    // One with an error leaves nothing behind.
+    assert_eq!(run("predicate p(x: Int) { x < y }"), Some(Code::E201));
+    assert_eq!(run("predicate p(x: Int) { x < 1 }"), None);
+    assert!(more("predicate p(x: Int) {") && more("predicate p(x: Int)"));
+}
+
+#[test]
+fn fmt_predicates() {
+    let source = "let a=1\npredicate  p( x:Int,xs:[Int] ){exists y in xs:y==x}  # why\nassert p( 1,[ 1 ] )\n";
+    let expected = "let a = 1\n\npredicate p(x: Int, xs: [Int]) {  # why\n  exists y in xs: y == x\n}\n\nassert p(1, [1])\n";
+    assert_eq!(formatted(source), expected);
+    let source = "predicate p(\n  x: Int, # one\n  y: Int) {\n  # two\n  x < y and\n  y < 9 # three\n  # four\n}\n";
+    let expected = "predicate p(\n  x: Int,  # one\n  y: Int,\n) {\n  # two\n  x < y and y < 9  # three\n  # four\n}\n";
+    assert_eq!(formatted(source), expected);
+    // It is in the comparison of what the program says before and after.
+    let shape = |source: &str| {
+        let tokens = crate::Lexer::new(source).tokenize().unwrap();
+        crate::fmt::shape(&crate::Parser::new(tokens).parse().unwrap())
+    };
+    assert_ne!(shape("predicate p(x: Int) { x < 1 }"), shape("predicate p(x: Int) { x < 2 }"));
+}

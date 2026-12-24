@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::ast::{
-    BinaryOp, Expr, ExprKind, FieldName, Function, Header, LogicalOp, Step, Struct, Type, UnaryOp,
+    BinaryOp, Expr, ExprKind, FieldName, Function, Header, LogicalOp, Predicate, Step, Struct, Type, UnaryOp,
 };
 use crate::builtin;
 use crate::contract;
@@ -178,6 +178,8 @@ struct Claim {
     params: Vec<(String, Term)>,
     /// Every list and map it can depend on of which only the type is known.
     collections: Names,
+    /// The ones that the clause uses, to say what they mean.
+    predicates: Vec<&'static Predicate>,
     /// Whether the facts leave out something that is true of the real
     /// program, so the counterexample may be impossible.
     loose: bool,
@@ -206,6 +208,11 @@ impl Claim {
     }
 
     fn error(self, answer: Answer) -> Option<Diagnostic> {
+        let predicates = self.predicates.clone();
+        self.says(answer).map(|error| contract::explained(error, &predicates))
+    }
+
+    fn says(self, answer: Answer) -> Option<Diagnostic> {
         let values = match answer {
             Answer::Proven => return None,
             Answer::Unknown => {
@@ -1164,6 +1171,11 @@ fn clause_facts(expr: &Expr, names: &dyn Fn(&str) -> Term, facts: &mut Vec<Strin
                 }
             }
         }
+        ExprKind::Holds { predicate, args } => {
+            args.iter().for_each(|arg| clause_facts(arg, names, facts));
+            let (_, given) = given(predicate, args, names);
+            clause_facts(predicate.clause(), &|name| find(&given, name), facts);
+        }
         ExprKind::Quantifier { header, body, .. } => {
             clause_facts(&header.over, names, facts);
             if let Some(end) = &header.end {
@@ -1706,6 +1718,12 @@ fn formula(expr: &Expr, names: &dyn Fn(&str) -> Term) -> (String, Term) {
             let (works, value) = formula(&args[0], names);
             (works, if name == "keys" { keys(&value) } else { len(&value) })
         }
+        // What it says, about what it is given (D32).
+        ExprKind::Holds { predicate, args } => {
+            let (works, given) = given(predicate, args, names);
+            let (holds_works, value) = formula(predicate.clause(), &|name| find(&given, name));
+            (and(&works, &holds_works), value)
+        }
         ExprKind::Quantifier { all, header, body } => {
             let (mut works, over) = formula(&header.over, names);
             let (start, end) = match &header.end {
@@ -1734,6 +1752,23 @@ fn formula(expr: &Expr, names: &dyn Fn(&str) -> Term) -> (String, Term) {
         }
         _ => unreachable!("the checker only lets formulas through (E401)"),
     }
+}
+
+/// The value of each parameter of a predicate, and whether they all work.
+fn given(predicate: &Predicate, args: &[Expr], names: &dyn Fn(&str) -> Term) -> (String, Names) {
+    let mut works = "true".to_string();
+    let mut values = Vec::new();
+    for (param, arg) in predicate.params().iter().zip(args) {
+        let (arg_works, value) = formula(arg, names);
+        works = and(&works, &arg_works);
+        values.push((param.name.clone(), value));
+    }
+    (works, values)
+}
+
+fn find(names: &Names, name: &str) -> Term {
+    let found = names.iter().find(|(other, _)| other == name);
+    found.map(|(_, term)| term.clone()).expect("the checker made sure")
 }
 
 /// What is known at one point of the program.
@@ -1905,6 +1940,9 @@ impl<'a> Verifier<'a> {
             .collect();
         let unknown = format!("Can't prove `{}`, or find a case where it fails", contract::text(clause));
         self.ask(goal, shown, code, span, [message, unknown, help]);
+        if let Some(claim) = self.claims.last_mut() {
+            claim.predicates = contract::predicates(clause);
+        }
     }
 
     /// Record a formula that must be proven here, and then rely on it. The
@@ -1964,6 +2002,7 @@ impl<'a> Verifier<'a> {
             names: shown,
             params,
             collections: self.collections.clone(),
+            predicates: Vec::new(),
             loose: !fixed && (self.state.loose || converts) || vague,
         });
         self.assume(goal);
@@ -2437,7 +2476,7 @@ impl<'a> Verifier<'a> {
                 let result = if name == "keys" { keys(&value) } else { len(&value) };
                 Some(self.checked("true".to_string(), result))
             }
-            ExprKind::Quantifier { .. } => unreachable!("only in contracts"),
+            ExprKind::Quantifier { .. } | ExprKind::Holds { .. } => unreachable!("only in contracts"),
             ExprKind::Assert(clause) => {
                 let names = self.visible();
                 self.claim(
@@ -2497,7 +2536,7 @@ impl<'a> Verifier<'a> {
                 self.end_of_turn();
                 None
             }
-            ExprKind::Function(_) | ExprKind::Struct(_) => Some(Term::nil()),
+            ExprKind::Function(_) | ExprKind::Struct(_) | ExprKind::Predicate(_) => Some(Term::nil()),
             ExprKind::Return(value) => {
                 let result = match value {
                     Some(value) => self.expr(value)?,
@@ -2786,8 +2825,10 @@ fn changes<'a>(expr: &'a Expr, found: &mut Vec<(&'a str, Vec<&'a FieldName>)>) {
         | ExprKind::Continue
         | ExprKind::Assert(_)
         | ExprKind::Quantifier { .. }
+        | ExprKind::Holds { .. }
         | ExprKind::Function(_)
         | ExprKind::Struct(_)
+        | ExprKind::Predicate(_)
         | ExprKind::Return(None) => {}
         ExprKind::Assign { name, value } => {
             add(name, Vec::new());

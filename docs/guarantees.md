@@ -25,7 +25,8 @@ key, a conversion that doesn't work or a NaN being ordered.
 - **How long it takes, or how much memory it uses.**
 - **The REPL.** It checks contracts as it runs, but proves nothing.
 
-To trust a program you still need to read its contracts, but not its bodies.
+To trust a program you still need to read its contracts and the predicates they use, but not its
+bodies.
 
 ## What you have to trust
 

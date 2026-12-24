@@ -210,6 +210,23 @@ The rules that matter:
   `exists`, and Aura's own functions (`len`, `keys`, `sort`, `is_int`, `split`...) except
   `input`.
   No other calls, `if` or blocks. For "if a then b", write `not a or b`.
+- A condition you need in several clauses goes in a `predicate`, at the top level: one condition,
+  with no `-> Bool`, that sees only its parameters and can use other predicates but not itself. It works only in
+  contracts, invariants and asserts, never in ordinary code:
+
+```aura
+predicate ordered(xs: [Int]) {
+  forall i in 0..len(xs): forall j in i..len(xs): xs[i] <= xs[j]
+}
+
+fn first_half(xs: [Int]) -> [Int]
+  requires ordered(xs)
+  ensures ordered(result)
+{
+  xs[0..len(xs) // 2]
+}
+```
+
 - It sees only the parameters and, in an `ensures`, `result`. Its integers
   never overflow.
 - A call is seen only through the callee's contract. If a caller needs a fact
@@ -325,7 +342,8 @@ that aren't true just to silence it.
 | `class` or `record` | `struct` | E106 |
 | `sort(es, "amount")` | `sort(es, amount)` | E214 |
 | `sort(es)` with structs | `sort(es, amount)`, by one field | E215 |
-| `requires is_ok(x)` | the condition itself: `requires x > 0` | E401 |
+| `requires is_ok(x)` with a `fn` | a predicate: `predicate is_ok(x: Int) { x > 0 }` | E401 |
+| `if is_ok(x) { ... }` with a predicate | the condition itself: `if x > 0 { ... }` | E409 |
 | `requires 0 <= x <= 9` | `requires 0 <= x and x <= 9` | E204 |
 | `{` on the line after `if`, `while` or `for` | `{` on the same line | E105 |
 

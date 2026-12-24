@@ -111,6 +111,7 @@ pub enum Code {
     E407,
     E408,
     E409,
+    E410,
 }
 
 impl Code {
@@ -172,6 +173,7 @@ impl Code {
         Code::E407,
         Code::E408,
         Code::E409,
+        Code::E410,
     ];
 
     /// The code as written: `E203`.

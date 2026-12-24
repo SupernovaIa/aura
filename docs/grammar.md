@@ -19,7 +19,7 @@ NEWLINE    = "\n"                          (item separator)
 
 Keywords (reserved, not usable as identifiers): `true`, `false`, `nil`,
 `print`, `let`, `var`, `if`, `else`, `while`, `for`, `in`, `invariant`,
-`forall`, `exists`, `break`, `continue`, `and`, `or`, `not`, `fn`, `struct`, `return`, `requires`, `ensures`,
+`forall`, `exists`, `break`, `continue`, `and`, `or`, `not`, `fn`, `struct`, `predicate`, `return`, `requires`, `ensures`,
 `assert`.
 
 Type names in signatures are plain identifiers: `Int`, `Float`, `Bool`,
@@ -43,7 +43,7 @@ item        = "print" expression
             | IDENT ( "[" expression "]" | "." IDENT )* "=" expression
             | "break" | "continue"              -- only inside a loop
             | "return" expression?              -- only inside a function
-            | function | struct                 -- only at the top level
+            | function | struct | predicate     -- only at the top level
             | expression ;
 
 function    = "fn" IDENT "(" NEWLINE* params? ")" ( "->" TYPE )? NEWLINE* contract block ;
@@ -52,14 +52,16 @@ params      = param ( NEWLINE* "," NEWLINE* param )* ( NEWLINE* "," )? NEWLINE* 
 param       = IDENT ":" TYPE ;
 struct      = "struct" IDENT NEWLINE* "{" NEWLINE* param
               ( ( NEWLINE | "," ) NEWLINE* param )* ","? NEWLINE* "}" ;
+predicate   = "predicate" IDENT "(" NEWLINE* params? ")" NEWLINE*
+              "{" NEWLINE* expression NEWLINE* "}" ;
 TYPE        = "Int" | "Float" | "Bool" | "String" | "Nil" | "[" TYPE "]"
             | "[" TYPE ":" TYPE "]" | IDENT ;       -- the name of a struct
 ```
 
-Contract clauses, invariants and asserts are parsed as any expression; the checker then
+Contract clauses, predicates, invariants and asserts are parsed as any expression; the checker then
 limits what they contain (D19).
 
-Functions and structs are registered before the program runs, so they can be used before
+Functions, structs and predicates are registered before the program runs, so they can be used before
 the declaration.
 
 ## Expressions
@@ -86,7 +88,7 @@ primary     = INT | FLOAT | STRING | IDENT
             | list | map | block | if | while | for
             | quantifier ;                      -- only in contracts
 
-call        = IDENT "(" elements ")" ;
+call        = IDENT "(" elements ")" ;              -- a function or a predicate
 new         = IDENT "(" NEWLINE* field ( NEWLINE* "," NEWLINE* field )*
               ( NEWLINE* "," )? NEWLINE* ")" ;      -- the name of a struct
 field       = IDENT ":" NEWLINE* expression ;

@@ -10,7 +10,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use crate::ast::{
-    BinaryOp, Expr, ExprKind, FieldName, Function, Header, LogicalOp, Step, Struct, Type, UnaryOp,
+    BinaryOp, Expr, ExprKind, FieldName, Function, Header, Known, LogicalOp, Step, Struct, Type, UnaryOp,
 };
 use crate::builtin;
 use crate::checker::Global;
@@ -236,8 +236,8 @@ pub struct Interpreter {
     /// Declared functions. They live outside the scopes: functions are not
     /// values (D16).
     functions: HashMap<String, Rc<Function>>,
-    /// Declared structs, for the parser of the next REPL input.
-    pub structs: Vec<&'static Struct>,
+    /// Declared structs and predicates, for the parser of the next REPL input.
+    pub known: Known,
     /// How many calls are in progress.
     depth: usize,
     /// Skip contracts, as the VM does (used by tests to compare them).
@@ -253,7 +253,7 @@ impl Default for Interpreter {
         Interpreter {
             scopes: vec![HashMap::new()],
             functions: HashMap::new(),
-            structs: Vec::new(),
+            known: Known::default(),
             depth: 0,
             trusting: false,
             captured: None,
@@ -325,10 +325,13 @@ impl Interpreter {
             }
         }
 
-        self.structs.extend(items.iter().filter_map(|item| match item.kind {
-            ExprKind::Struct(ty) => Some(ty),
-            _ => None,
-        }));
+        for item in items {
+            match item.kind {
+                ExprKind::Struct(ty) => self.known.structs.push(ty),
+                ExprKind::Predicate(predicate) => self.known.predicates.push(predicate),
+                _ => {}
+            }
+        }
 
         let mut last = Value::Nil;
         for item in items {
@@ -411,7 +414,8 @@ impl Interpreter {
                         contract::text(clause),
                         self.values_in(clause)
                     );
-                    return Err(Diagnostic::new(Code::E407, clause.span, message).into());
+                    let error = Diagnostic::new(Code::E407, clause.span, message);
+                    return Err(contract::explained(error, &contract::predicates(clause)).into());
                 }
                 Ok(Value::Nil)
             }
@@ -497,12 +501,8 @@ impl Interpreter {
                     // condition: before the first iteration and after each one.
                     for invariant in invariants {
                         if !self.holds(invariant)? {
-                            return Err(Diagnostic::new(
-                                Code::E303,
-                                invariant.span,
-                                "Loop invariant violated",
-                            )
-                            .into());
+                            let error = Diagnostic::new(Code::E303, invariant.span, "Loop invariant violated");
+                            return Err(contract::explained(error, &contract::predicates(invariant)).into());
                         }
                     }
                     let keep_going = Self::expect_bool(
@@ -598,7 +598,7 @@ impl Interpreter {
                     }
                 }
             }
-            ExprKind::Quantifier { .. } => {
+            ExprKind::Quantifier { .. } | ExprKind::Holds { .. } => {
                 Err(internal(span, "This only works in a contract"))
             }
             ExprKind::For {
@@ -609,7 +609,7 @@ impl Interpreter {
             ExprKind::Break => Err(Signal::Break),
             ExprKind::Continue => Err(Signal::Continue),
             // Registered by `run` before anything executes.
-            ExprKind::Function(_) | ExprKind::Struct(_) => Ok(Value::Nil),
+            ExprKind::Function(_) | ExprKind::Struct(_) | ExprKind::Predicate(_) => Ok(Value::Nil),
             ExprKind::Return(value) => {
                 let value = match value {
                     Some(value) => self.evaluate(value)?,
@@ -716,7 +716,7 @@ impl Interpreter {
                     Ok(true) => {}
                     Ok(false) => {
                         let error = Diagnostic::new(Code::E303, invariant.span, "Loop invariant violated");
-                        result = Err(error.into());
+                        result = Err(contract::explained(error, &contract::predicates(invariant)).into());
                         break;
                     }
                     Err(error) => {
@@ -836,7 +836,7 @@ impl Interpreter {
         for clause in &function.requires {
             if !self.holds(clause)? {
                 // The caller broke it, so the error points at the call.
-                return Err(Diagnostic::new(
+                let error = Diagnostic::new(
                     Code::E403,
                     call,
                     format!(
@@ -846,8 +846,8 @@ impl Interpreter {
                         self.values_in(clause)
                     ),
                 )
-                .with_help("check it before calling, or require it in the caller too")
-                .into());
+                .with_help("check it before calling, or require it in the caller too");
+                return Err(contract::explained(error, &contract::predicates(clause)).into());
             }
         }
 
@@ -874,7 +874,7 @@ impl Interpreter {
                 .push(HashMap::from([("result".to_string(), binding)]));
             for clause in &function.ensures {
                 if !self.holds(clause)? {
-                    return Err(Diagnostic::new(
+                    let error = Diagnostic::new(
                         Code::E404,
                         clause.span,
                         format!(
@@ -884,8 +884,8 @@ impl Interpreter {
                             self.values_in(clause)
                         ),
                     )
-                    .with_help("fix the body: it doesn't do what the contract promises")
-                    .into());
+                    .with_help("fix the body: it doesn't do what the contract promises");
+                    return Err(contract::explained(error, &contract::predicates(clause)).into());
                 }
             }
         }
