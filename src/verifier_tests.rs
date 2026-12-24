@@ -2101,6 +2101,25 @@ fn the_characters_of_a_string() {
 
 // --- Structs (D31) ---
 
+/// Z3 calls the list of keys of a map ambiguous if it first meets it among other lists.
+#[test]
+fn maps_and_other_lists_together() {
+    for (fields, ty) in [
+        ("  n: [Int]\n  sales: [String: [Take]]\n", "Shop"),
+        ("  sales: [Int: [Take]]\n  n: [String]\n", "Shop"),
+        ("  sales: [Bool: Int]\n  n: [[String]]\n", "Shop?"),
+        ("  n: [Int]\n  sales: [Bool: [String: [Take]]]\n", "Shop?"),
+    ] {
+        let source = format!(
+            "struct Take {{\n  units: Int\n}}\nstruct Shop {{\n{}}}\n\
+             fn f(shop: {}, n: Int) -> Int\n  ensures result > 5\n{{\n  n\n}}",
+            fields, ty
+        );
+        rejects(&source, Code::E404, 9);
+        proves(&source.replace("  n\n}", "  6\n}"));
+    }
+}
+
 #[test]
 fn structs_in_proofs() {
     proves_unless(

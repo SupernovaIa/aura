@@ -531,6 +531,15 @@ const LISTS: &str =
 const MAPS: &str =
     "(declare-datatypes ((Map_ 2)) ((par (K V) ((map_ (order (Seq_ K)) (place (Array K Int)) (vals (Array K V)))))))\n";
 
+/// The lists of keys of the maps that a question mentions. Nothing uses these names, but a solver
+/// that first meets one of those lists inside a map, among other lists, says that its `size` is
+/// ambiguous.
+fn declare_keys(mentions: impl Fn(&str) -> bool) -> String {
+    let keys = [Type::Int, Type::Bool, Type::String].map(sort);
+    let keys = keys.iter().filter(|key| mentions(&format!("(Map_ {} ", key)));
+    keys.map(|key| format!("(declare-const keys_{} (Seq_ {}))\n", key, key)).collect()
+}
+
 fn size(list: &str) -> String {
     format!("(size {})", list)
 }
@@ -2352,7 +2361,8 @@ impl<'a> Verifier<'a> {
         script.push_str(&texts::number_facts(&script, goal));
         let texts = declare_texts(&script, &asked);
         let structs = declare_structs(self.structs, |name| script.contains(name) || asked.contains(name));
-        script.insert_str(0, &(structs + &texts));
+        let keys = declare_keys(|map| [&script, &asked, &structs].iter().any(|text| text.contains(map)));
+        script.insert_str(0, &(keys + &structs + &texts));
         let mentions = |words: [&str; 2]| {
             words.iter().any(|word| script.contains(word) || asked.contains(word))
         };
