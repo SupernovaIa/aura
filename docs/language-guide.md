@@ -10,7 +10,7 @@ aura run program.aura          # check and prove, then run
 aura run --vm program.aura     # the same, without machine code: slower
 aura check program.aura        # the same, without running
 aura check --json program.aura # errors as JSON, for tools and agents
-aura check --stops program.aura # also report where it can stop with an error
+aura check --stops program.aura # also report where it can stop with an error, or never end
 aura fmt program.aura          # format in place (--check only reports)
 aura                           # start the REPL
 ```
@@ -888,10 +888,50 @@ print average([3, 4])
 ```
 
 Now `--stops` reports nothing, and that is a proof: none of these errors can
-happen. It doesn't cover too many nested calls, input that isn't text, running
-out of memory, or a program that never ends.
+happen. It doesn't cover too many nested calls, input that isn't text or running
+out of memory.
 
 `aura run` doesn't look for these places. It stops with the error if it gets to one.
+
+## Loops that never end
+
+`aura check --stops` also looks for them. A `for` always ends. A `while` does if some number goes down every turn
+and can't go below zero, and most have one in their condition: in `while i < len(xs)` it is what is left,
+`len(xs) - i`. Aura looks for it, with nothing to write. This one can go round forever:
+
+```aura
+fn count_down(n: Int) {
+  var i = n
+  while i != 0 {
+    print i
+    i = i - 1
+  }
+}
+```
+
+```
+error[E411]: Can't prove that this loop ends
+  = help: `i` goes down every turn, but it may go below zero: if it can't, say so in an `invariant`; ...
+```
+
+With `requires n >= 0` and `invariant i >= 0` it is proven. The numbers of the invariants count too, so they are
+also the way to say what limits a loop whose condition doesn't.
+
+Sometimes there is no such number. Going from each person to their boss ends only if nobody is above
+themselves, and nothing in the program says so. Give it a limit with a `for`:
+
+```aura
+fn top(bosses: [String: String], name: String) -> String {
+  var at = name
+  for _ in 0..len(bosses) {
+    if not (at in bosses) { break }
+    at = bosses[at]
+  }
+  at
+}
+
+print top(["ana": "luis", "luis": "eva"], "ana")  # eva
+```
 
 ## What's not here yet
 

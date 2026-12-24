@@ -25,7 +25,7 @@ error has a stable code.
 4. Run `aura run prog.aura`. Standard output carries only what the program
    prints; runtime errors (`E3xx`) go to standard error.
 5. If the program has to work with any input, run `aura check --stops --json prog.aura`
-   too. See "Where it can stop" below.
+   too. See "Where it can stop, and loops that never end" below.
 6. Run `aura fmt prog.aura` before handing the file over. There are no style
    options.
 
@@ -323,13 +323,13 @@ really happen:
 - Never weaken or delete a contract to make a program pass. If you think the
   contract itself is wrong, say so and explain why.
 
-## Where it can stop
+## Where it can stop, and loops that never end
 
 `aura check --stops` reports every operation that can stop the program with an error,
 with values that cause it: overflow (`E301`), division by zero (`E302`), a NaN being ordered
 (`E305`), an index out of range (`E306`), a missing key (`E307`), a conversion that fails
-(`E308`). Nothing reported means it is proven that none can happen. It says nothing
-about recursion that goes too deep, memory, or loops that never end.
+(`E308`). It also reports every `while` that it can't prove to end (`E411`). Nothing reported means it is
+proven that none of this can happen. It says nothing about recursion that goes too deep, or memory.
 
 For each report, decide which it is:
 
@@ -342,6 +342,30 @@ An overflow is reported wherever nothing limits the numbers. Fix it where the nu
 from outside; in a small script, it is fine to leave it and say so. The same goes for a report about
 input that you were promised won't come, such as a line with fewer parts. Don't add limits
 that aren't true just to silence it.
+
+A `while` ends if some number goes down every turn and can't go below zero. Aura finds it alone in most loops, such as
+`len(xs) - i` in `while i < len(xs)`. For each `E411`, in this order:
+
+- Is there a turn that doesn't move on? The hint says on which line it ends. It is often a `continue` before
+  `i = i + 1`.
+- Does something else limit it? Say it in an `invariant` with a comparison of `Int`s, not inside a predicate:
+  `invariant steps <= 1000`, `invariant i >= 0`. If what changes comes from a function, its `ensures` has to say
+  how: `ensures result > at`.
+- Does it follow links (a parent, the next node, a queue that grows)? Data with a cycle hangs it. Use a `for` with a
+  limit that is always enough, and `break` when it is done:
+
+```aura
+fn chain(parents: [String: String], name: String) -> [String] {
+  var out = [name]
+  var at = name
+  for _ in 0..len(parents) {
+    if not (at in parents) { break }
+    at = parents[at]
+    out = out + [at]
+  }
+  out
+}
+```
 
 ## Mistakes to avoid
 
@@ -391,6 +415,7 @@ that aren't true just to silence it.
 | `sort(es)` with structs | `sort(es, amount)`, by one field | E215 |
 | `requires is_ok(x)` with a `fn` | a predicate: `predicate is_ok(x: Int) { x > 0 }` | E401 |
 | `if is_ok(x) { ... }` with a predicate | the condition itself: `if x > 0 { ... }` | E409 |
+| `while at != nil { at = parents[at] }` | a `for` with a limit and a `break` | E411 |
 | `requires 0 <= x <= 9` | `requires 0 <= x and x <= 9` | E204 |
 | `{` on the line after `if`, `while` or `for` | `{` on the same line | E105 |
 

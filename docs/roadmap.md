@@ -242,7 +242,7 @@ What the third trial missed:
 - [x] Changing something inside a `T?` that has been checked
 - [x] `E408` about an `exists` that asks where the item is
 - [x] The gaps in the skill
-- [ ] Loops that never end, which `aura check` accepts, designed in D37. The three agents missed it
+- [x] Loops that never end, which `--stops` accepted (D37). The three agents missed it
 
 ## Known problems
 

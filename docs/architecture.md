@@ -217,6 +217,12 @@ question, asked by `can_stop`. The facts it adds afterwards ("the sum fits in an
 are there with or without the option. These questions get fewer steps from the solver than
 a contract does, because there are many more of them.
 
+The same option asks whether each `while` ends (D37), in `verifier/ends.rs`. `numbers` takes the numbers to try from
+the condition and the invariants. The verifier writes down their values as a turn starts and at every place where one
+ends, with all that is known there, and `errors` asks if one of them goes down in every turn without
+having been below zero. For the loops where none does, it looks for several that settle it together. The value at
+the start is the one before the condition, since the condition can change something too.
+
 The questions of the whole program are shared among up to eight `z3` processes, each
 one separated from the next by `(reset)`. No answer depends on how they are shared. To prove a clause, Aura asks for values that meet the facts and
 break the clause: "unsat" means there are none, so it is proven, and "sat"

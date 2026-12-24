@@ -17,7 +17,7 @@ use crate::builtin::{bad_slice, slice};
 use crate::interpreter::{Interpreter, Value, missing_key, out_of_range, put, sorted_by};
 
 /// The parts of an expression that can be in a clause, or `None` if it can't.
-fn parts(expr: &Expr) -> Option<Vec<&Expr>> {
+pub fn parts(expr: &Expr) -> Option<Vec<&Expr>> {
     Some(match &expr.kind {
         ExprKind::Int(_)
         | ExprKind::Float(_)

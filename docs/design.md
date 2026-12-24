@@ -1127,7 +1127,7 @@ settles it.
 
 **What it doesn't:** too many nested calls (`E304`), input that isn't text (`E309`),
 running out of memory, and never ending. The first and the last need a proof that
-recursion and loops end, which Aura can't do yet.
+recursion and loops end. Since D37 there is one for loops.
 
 **It is optional, and only in `check`.** Most programs that work can stop for some input:
 `a + b` overflows unless something limits `a` and `b`. Requiring the proof would fill
@@ -1599,7 +1599,15 @@ lower it ends, which is what shows a `continue` that forgot `i = i + 1`.
 program always finishes: it gets to its end or stops with one of the errors that `--stops` doesn't cover. It may still
 take longer than anyone would wait.
 
-*Measured* with a prototype on the 20 `while` loops that the agents wrote in the three trials: 14 are proven as they are,
+**Not inside predicates.** An invariant that is a predicate gives no number to try: write that comparison by
+itself. The same goes for a value of a `T?`, which can be `nil` when the turn ends.
+
+*Tested* with random loops that change a few small numbers in any way, some of them one inside another. Every one
+that is proven has to end when it runs with every small input. Of 2,400, about 790 were proven and all of them
+ended; about 250 end and Aura can't prove it, and about 950 don't end. The rest had an invariant that
+isn't true.
+
+*Measured* on the 20 `while` loops that the agents wrote in the three trials: 14 are proven as they are,
 and the other 6 go through a graph and were accepted once written with a `for`.
 
 *Rejected:* a `decreases` clause, as in Dafny. With the numbers taken from the invariants it would say nothing that an

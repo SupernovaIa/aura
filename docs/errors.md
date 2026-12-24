@@ -10,7 +10,8 @@ running, with values that break the clause (D20). The REPL finds them as it
 runs, and a false invariant is `E303` there.
 
 `aura check --stops` also finds, before running, where a program can give `E301`,
-`E302`, `E305`, `E306`, `E307` or `E308`, with values that cause it (D28).
+`E302`, `E305`, `E306`, `E307` or `E308`, with values that cause it (D28), and the loops
+that may never end, `E411` (D37).
 
 Each entry has an example that produces the error and how to fix it. A test
 runs every example and checks that it gives its code, so this page can't
@@ -760,3 +761,36 @@ predicate ordered(xs: [Int]) {
 ```
 
 Say it about every item with a `forall`: here, `forall i in 1..len(xs): xs[i - 1] <= xs[i]`.
+
+## E411 — A loop that may never end
+
+Only with `aura check --stops`. A `while` ends if some number goes down every turn and can't go below zero,
+such as `len(xs) - i`. Aura looks for it in the condition and in the invariants (D37), and here there is none.
+
+```aura
+fn first_zero(xs: [Int]) -> Int {
+  var i = 0
+  while i < len(xs) {
+    if xs[i] < 0 { continue }
+    if xs[i] == 0 { return i }
+    i = i + 1
+  }
+  -1
+}
+```
+
+The hint says which number was expected to go down, and where the turn that doesn't lower it ends. Here it is the
+`continue`, which goes round again without `i = i + 1`.
+
+If the loop does end, say what limits it in an `invariant`: with `invariant jumps <= 100`, Aura tries `100 - jumps`. If
+what changes comes from a function, its `ensures` has to say how. When no number says it, such as when going from one
+name to the next in a map, use a `for` with a limit, which always ends:
+
+```
+for _ in 0..len(parents) {
+  if at == nil { break }
+  at = parents[at]
+}
+```
+
+It doesn't mean that the loop never ends, only that Aura can't prove that it does.

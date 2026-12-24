@@ -165,7 +165,7 @@ program runs, a bytecode compiler and VM, lists with `for`, `forall` and
 Milestone 11 is native code, for Apple Silicon and x86-64. With milestone 12,
 `aura check --stops` finds where a program can stop with an error. Milestone 13 adds
 what the first programs written by agents missed: structs, predicates, remainders,
-sorting, slices, removing and values that may be missing.
+sorting, slices, removing, values that may be missing and finding the loops that may never end.
 See the [roadmap](docs/roadmap.md) for details. Run the tests with
 `cargo test`.
 

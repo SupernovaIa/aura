@@ -216,6 +216,20 @@ fn check_finds_where_a_program_can_stop() {
 }
 
 #[test]
+fn check_finds_a_loop_that_may_never_end() {
+    let source = "var n = 3\nwhile n > 0 { print n }\n";
+    let path = program("endless.aura", source);
+    let path = path.to_str().unwrap();
+    assert_eq!(aura(&["check", path]).status.code(), Some(0));
+
+    let out = aura(&["check", "--stops", "--json", path]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("\"code\":\"E411\""), "{}", stderr);
+    assert!(stderr.contains("`n` may not go down each turn"), "{}", stderr);
+}
+
+#[test]
 fn check_accepts_a_program_that_never_stops() {
     let source = "fn half(x: Int, parts: Int) -> Int\n  requires parts > 0\n{\n  x // parts\n}\nprint half(6, 2)\n";
     let path = program("never-stops.aura", source);

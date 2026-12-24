@@ -33,6 +33,7 @@ use crate::diagnostic::{Code, Diagnostic, Pos, Span};
 use crate::interpreter::Value;
 use crate::solver::{self, Answer, Question};
 
+mod ends;
 mod texts;
 
 pub enum Failure {
@@ -63,16 +64,19 @@ pub fn verify(items: &[Expr], stops: bool) -> Result<(), Failure> {
         .collect();
 
     let mut claims = Vec::new();
+    let mut endings = Vec::new();
     for item in items {
         if let ExprKind::Function(function) = &item.kind {
             let mut verifier = Verifier::new(&functions, &structs, Some(function), stops);
             verifier.function(function);
             claims.append(&mut verifier.claims);
+            endings.append(&mut verifier.endings);
         }
     }
     let mut verifier = Verifier::new(&functions, &structs, None, stops);
     let _ = verifier.block(items);
     claims.append(&mut verifier.claims);
+    endings.append(&mut verifier.endings);
 
     let questions: Vec<Question> = claims.iter_mut().map(Claim::question).collect();
     let mut answers = solver::ask(&questions).map_err(Failure::Tool)?;
@@ -81,7 +85,7 @@ pub fn verify(items: &[Expr], stops: bool) -> Result<(), Failure> {
 
     // The same clause can fail on several ways out: one error is enough.
     let mut seen = HashSet::new();
-    let mut errors: Vec<Diagnostic> = Vec::new();
+    let mut errors: Vec<Diagnostic> = ends::errors(&endings).map_err(Failure::Tool)?;
     for (claim, answer) in claims.into_iter().zip(answers) {
         let key = (claim.code.as_str(), claim.span.start, claim.message.clone());
         if let Some(error) = claim.error(answer)
@@ -2085,6 +2089,15 @@ struct State {
     loose: bool,
 }
 
+/// What is known at some point, as the solver reads it.
+struct Script {
+    script: String,
+    /// The part that says what is known of the functions about text.
+    texts: String,
+    /// Whether it joins lists.
+    joins: bool,
+}
+
 struct Loop<'a> {
     invariants: &'a [Expr],
     /// How many scopes were open when the loop started, with the one that
@@ -2096,6 +2109,8 @@ struct Loop<'a> {
     before: Names,
     /// The state at each `break`.
     breaks: Vec<State>,
+    /// Its place in `Verifier::endings`, if it must be proven to end.
+    ending: Option<usize>,
 }
 
 /// The value of an expression, or `None` if it never finishes: every path
@@ -2128,6 +2143,8 @@ struct Verifier<'a> {
     state: State,
     loops: Vec<Loop<'a>>,
     claims: Vec<Claim>,
+    /// The loops that must end, with `stops`.
+    endings: Vec<ends::Ending>,
 }
 
 impl<'a> Verifier<'a> {
@@ -2157,6 +2174,7 @@ impl<'a> Verifier<'a> {
             },
             loops: Vec::new(),
             claims: Vec::new(),
+            endings: Vec::new(),
         }
     }
 
@@ -2278,35 +2296,10 @@ impl<'a> Verifier<'a> {
             None => Vec::new(),
         };
 
-        let mut script = self.declarations.clone();
-        for fact in &self.state.facts {
-            script.push_str(&format!("(assert {})\n", fact));
-        }
         // The values to show can have things that the goal doesn't: `result` when
         // it is only about one of its fields.
-        let mut asked = goal.clone();
-        shown.iter().chain(&params).for_each(|(_, term)| {
-            asked.push(' ');
-            asked.push_str(&term.smt);
-        });
-        let joins = script.contains("(join_ ") || asked.contains("(join_ ");
-        let asked = asked.replace("(rejoin_ ", "(join_ ");
-        let mut script = script.replace("(rejoin_ ", "(join_ ");
-        script.push_str(&texts::number_facts(&script, &goal));
-        let texts = declare_texts(&script, &asked);
-        let structs = declare_structs(self.structs, |name| script.contains(name) || asked.contains(name));
-        script.insert_str(0, &(structs + &texts));
-        let mentions = |words: [&str; 2]| {
-            words.iter().any(|word| script.contains(word) || asked.contains(word))
-        };
-        let maps = mentions(["(order ", "Map_"]);
-        if maps || mentions(["(size ", "Seq_"]) {
-            script.insert_str(0, if maps { MAPS } else { "" });
-            script.insert_str(0, LISTS);
-        }
-        if script.contains("Opt_") || asked.contains("Opt_") {
-            script.insert_str(0, MAYBES);
-        }
+        let shown_too: Vec<&str> = shown.iter().chain(&params).map(|(_, term)| term.smt.as_str()).collect();
+        let Script { script, texts, joins } = self.script(&goal, &shown_too.join(" "));
         // With plain numbers there is nothing to doubt: `divide(7, 0)`.
         let fixed = params.is_empty() && shown
                 .iter()
@@ -2343,6 +2336,35 @@ impl<'a> Verifier<'a> {
         });
         self.assume(goal);
         self.claims.last_mut()
+    }
+
+    /// All that is known here, with what the solver needs to know about it, to ask about `goal`
+    /// and show the values of `shown`.
+    fn script(&self, goal: &str, shown: &str) -> Script {
+        let mut script = self.declarations.clone();
+        for fact in &self.state.facts {
+            script.push_str(&format!("(assert {})\n", fact));
+        }
+        let asked = format!("{} {}", goal, shown);
+        let joins = script.contains("(join_ ") || asked.contains("(join_ ");
+        let asked = asked.replace("(rejoin_ ", "(join_ ");
+        let mut script = script.replace("(rejoin_ ", "(join_ ");
+        script.push_str(&texts::number_facts(&script, goal));
+        let texts = declare_texts(&script, &asked);
+        let structs = declare_structs(self.structs, |name| script.contains(name) || asked.contains(name));
+        script.insert_str(0, &(structs + &texts));
+        let mentions = |words: [&str; 2]| {
+            words.iter().any(|word| script.contains(word) || asked.contains(word))
+        };
+        let maps = mentions(["(order ", "Map_"]);
+        if maps || mentions(["(size ", "Seq_"]) {
+            script.insert_str(0, if maps { MAPS } else { "" });
+            script.insert_str(0, LISTS);
+        }
+        if script.contains("Opt_") || asked.contains("Opt_") {
+            script.insert_str(0, MAYBES);
+        }
+        Script { script, texts, joins }
     }
 
     /// Whether a formula is one of the facts, maybe from a clause written somewhere else.
@@ -2907,7 +2929,7 @@ impl<'a> Verifier<'a> {
                 None
             }
             ExprKind::Continue => {
-                self.end_of_turn();
+                self.end_of_turn(expr.span.start.line);
                 None
             }
             ExprKind::Function(_) | ExprKind::Struct(_) | ExprKind::Predicate(_) => Some(Term::nil()),
@@ -3014,6 +3036,8 @@ impl<'a> Verifier<'a> {
         let before = self.forget(&[condition, body], line, invariants);
         self.rely_on(invariants);
         let base = self.state.facts.len();
+        // Before the condition, as it is at the end of a turn: it can change something.
+        let ending = self.stops.then(|| self.ending(condition, invariants));
 
         // The parser doesn't let the condition jump out of this loop.
         let condition = self.expr(condition)?;
@@ -3022,7 +3046,7 @@ impl<'a> Verifier<'a> {
 
         self.assume(condition.smt.clone());
         exit.facts.push(not(&condition.smt));
-        self.turn(invariants, body, (None, None, before), base, exit);
+        self.turn(invariants, body, (None, None, before), base, exit, ending);
         Some(Term::nil())
     }
 
@@ -3071,7 +3095,7 @@ impl<'a> Verifier<'a> {
         let item = item.map(|(name, value)| (name.to_string(), self.named(value)));
         before.extend(item.clone());
         before.extend(changed);
-        self.turn(invariants, body, (next, item, before), base, exit);
+        self.turn(invariants, body, (next, item, before), base, exit, None);
         self.state.scopes.pop();
         Some(Term::nil())
     }
@@ -3151,6 +3175,7 @@ impl<'a> Verifier<'a> {
         (next, item, before): Turn,
         base: usize,
         mut exit: State,
+        ending: Option<usize>,
     ) {
         self.loops.push(Loop {
             invariants,
@@ -3158,13 +3183,14 @@ impl<'a> Verifier<'a> {
             next,
             before,
             breaks: Vec::new(),
+            ending,
         });
         self.state.scopes.push(Vec::new());
         if let Some((name, value)) = item {
             self.declare(&name, value);
         }
         if self.expr(body).is_some() {
-            self.end_of_turn();
+            self.end_of_turn(body.span.end.line);
         }
         let finished = self.loops.pop().expect("pushed above");
         for state in finished.breaks {
@@ -3174,10 +3200,21 @@ impl<'a> Verifier<'a> {
         self.state = exit;
     }
 
-    /// Every invariant must hold again before the next turn.
-    fn end_of_turn(&mut self) {
+    /// A loop that must end, as one of its turns starts. Returns its place in `endings`.
+    fn ending(&mut self, condition: &Expr, invariants: &[Expr]) -> usize {
+        let value = |value: &Expr| formula(value, &|name| self.lookup(name)).1;
+        let numbers = ends::numbers(condition, invariants, &|expr| value(expr).ty == Type::Int);
+        // Without a name, which would change what is asked about everything else.
+        let before = numbers.iter().map(|number| ends::as_int(&value(&number.value)).smt).collect();
+        self.endings.push(ends::Ending { span: condition.span, numbers, before, turns: Vec::new() });
+        self.endings.len() - 1
+    }
+
+    /// Every invariant must hold again before the next turn, and some number of the loop
+    /// must have gone down.
+    fn end_of_turn(&mut self, line: usize) {
         let Some(current) = self.loops.last() else { return };
-        let (invariants, depth) = (current.invariants, current.depth);
+        let (invariants, depth, ending) = (current.invariants, current.depth, current.ending);
         let (next, before) = (current.next.clone(), current.before.clone());
         let mut names: Vec<_> = self.state.scopes[..depth].iter().flatten().cloned().collect();
         names.extend(next);
@@ -3203,6 +3240,16 @@ impl<'a> Verifier<'a> {
                 let values = before.iter().zip(&origins).filter(|(value, origins)| matters(value, origins));
                 claim.before = values.map(|(value, _)| value.clone()).collect();
             }
+        }
+        if let Some(ending) = ending {
+            let find = |name: &str| {
+                let found = names.iter().rev().find(|(other, _)| other == name);
+                found.map(|(_, value)| value.clone()).expect("it is in scope around the loop")
+            };
+            let after = |number: &ends::Number| ends::as_int(&formula(&number.value, &find).1).smt;
+            let after: Vec<String> = self.endings[ending].numbers.iter().map(after).collect();
+            let script = self.script(&after.join(" "), &self.endings[ending].before.join(" ")).script;
+            self.endings[ending].turns.push(ends::Turn { line, script, after });
         }
     }
 }

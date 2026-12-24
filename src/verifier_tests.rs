@@ -2567,3 +2567,221 @@ assert one and not other",
     let found = ask("fn f(xs: [Int?])\n  requires len(xs) == 1\n{ assert xs[0] == nil }", false);
     assert!(found[0].message.contains("xs = ["), "{}", found[0].message);
 }
+
+// --- Loops that end (D37) ---
+
+/// The loops that may not end, by line, with the help of each error.
+fn endless(source: &str) -> Vec<(usize, String)> {
+    let found = stops(source).into_iter().filter(|error| error.code == Code::E411);
+    found.map(|error| (error.span.start.line, error.help.unwrap_or_default())).collect()
+}
+
+#[test]
+fn loops_that_end() {
+    let fine = [
+        "var i = 0\nwhile i < 9 { i = i + 2 }",
+        "var i = 9\nwhile i >= 3 { i = i - 1 }",
+        "var i = 9\nwhile not (i < 3) { i = i - 1 }",
+        // Without the invariant it could start below zero.
+        "fn f(n: Int) requires n >= 0 {\n  var i = n\n  while i != 0 invariant i >= 0 { i = i - 1 }\n}",
+        "fn f(n: Int) requires n >= 0 {\n  var i = 0\n  while i != n invariant i <= n { i = i + 1 }\n}",
+        // What is left of a list, that the condition looks at.
+        "fn f(xs: [String]) {\n  var i = 0\n  while xs[i] == \"-\" { i = i + 1 }\n}",
+        "fn f(xs: [String]) {\n  var i = len(xs)\n  while i > 0 and xs[i - 1] == \" \" { i = i - 1 }\n}",
+        "fn f(xs: [Int]) {\n  var left = xs\n  while len(left) > 0 { left = remove(left, 0) }\n}",
+        // The two ends get closer, each turn from one of them.
+        "fn f(n: Int) {\n  var lo = 0\n  var hi = n\n  while lo < hi {\n    let mid = lo + (hi - lo) // 2\n    if mid * mid < n { lo = mid + 1 } else { hi = mid }\n  }\n}",
+        // Two lists at once: each turn moves on in one of them.
+        "fn f(a: Int, b: Int) requires a >= 0 and b >= 0 {\n  var i = 0\n  var j = 0\n  while i < a or j < b\n    invariant i <= a and j <= b\n  {\n    if i < a { i = i + 1 } else { j = j + 1 }\n  }\n}",
+        // It goes back, but only some times.
+        "fn f(n: Int, to: Int) requires to >= 0 {\n  var at = 0\n  var jumps = 0\n  while at < n\n    invariant at >= 0 and jumps <= 10\n  {\n    if jumps < 10 and at == 5 {\n      jumps = jumps + 1\n      at = to\n    } else {\n      at = at + 1\n    }\n  }\n}",
+        // A Bool goes from true to false once.
+        "var again = true\nwhile again { again = false }",
+        "var done = false\nwhile not done { done = true }",
+        // No turn ends for another one to start.
+        "fn f(n: Int) -> Int {\n  while true { return n }\n  0\n}",
+        "while true { break }",
+        // An inner loop, and one that is only known through a contract.
+        "var i = 0\nwhile i < 5 {\n  var j = 0\n  while j < i { j = j + 1 }\n  i = i + 1\n}",
+        "fn after(i: Int) -> Int ensures result > i { i + 1 }\nfn f(n: Int) {\n  var i = 0\n  while i < n { i = after(i) }\n}",
+        "fn f(m: [Int: Int]) {\n  for k in keys(m) { print k }\n}",
+        "struct S {\n  at: Int\n}\nfn f(xs: [Int]) {\n  var s = S(at: 0)\n  while s.at < len(xs) { s.at = s.at + 1 }\n}",
+    ];
+    for source in fine {
+        assert_eq!(endless(source), [], "{}", source);
+        // Nobody asks for it without `--stops`.
+        accepted(source, verify(source));
+    }
+}
+
+#[test]
+fn loops_that_may_not_end() {
+    let cases = [
+        ("var n = 5\nwhile n != 0 { print n }", 2, "`n` may not go down each turn"),
+        ("while true { print 1 }", 1, "no number of its condition"),
+        // The classic one: a `continue` that forgets to move on.
+        (
+            "fn f(xs: [Int]) {\n  var i = 0\n  while i < len(xs) {\n    if xs[i] == 0 {\n      continue\n    }\n    i = i + 1\n  }\n}",
+            3,
+            "`len(xs) - i` may not go down in a turn that ends on line 5",
+        ),
+        ("fn f(n: Int) {\n  var i = n\n  while i != 0 { i = i - 1 }\n}", 3, "`i` goes down every turn, but it may go below zero"),
+        (
+            "fn next(i: Int) -> Int { i + 1 }\nfn f(n: Int) {\n  var i = 0\n  while i < n { i = next(i) }\n}",
+            4,
+            "`n - i` may not go down each turn",
+        ),
+        // Both sides move at the same time.
+        ("fn f(n: Int) {\n  var i = 0\n  var end = n\n  while i < end {\n    i = i + 1\n    end = end + 1\n  }\n}", 4, "`end - i`"),
+        // It goes up in a turn and down in the next one.
+        (
+            "var x = 5\nvar up = true\nwhile x > 0 {\n  if up {\n    x = x + 1\n    up = false\n    continue\n  }\n  x = x - 1\n  up = true\n}",
+            3,
+            "`x` may not go down in a turn that ends on line 7",
+        ),
+        // The condition undoes what the turn does.
+        (
+            "var n = 5\nwhile {\n  n = n + 1\n  n > 0\n}\n  invariant n >= 0\n{\n  n = n - 1\n}",
+            2,
+            "no number of its condition",
+        ),
+        // Each boss has another one.
+        (
+            "fn f(bosses: [String: String?], name: String) requires name in bosses {\n  var boss = bosses[name]\n  while boss != nil {\n    boss = if boss in bosses { bosses[boss] } else { nil }\n  }\n}",
+            3,
+            "`for _ in 0..limit { ... }`",
+        ),
+        // The number that would do is a `T?`, which can be `nil` later.
+        (
+            "fn f(n: Int?) {\n  var i = n\n  while i != nil and i > 0 { i = if i == 7 { nil } else { i - 1 } }\n}",
+            3,
+            "no number of its condition",
+        ),
+    ];
+    for (source, line, help) in cases {
+        let found = endless(source);
+        assert_eq!(found.iter().map(|(line, _)| *line).collect::<Vec<_>>(), [line], "{}", source);
+        assert!(found[0].1.contains(help), "{}\n{}", found[0].1, source);
+        accepted(source, verify(source));
+    }
+}
+
+/// Loops that change a few small numbers in any way, some of which never end.
+struct Looper {
+    random: Random,
+}
+
+impl Looper {
+    fn number(&mut self) -> String {
+        match self.random.below(5) {
+            0 => self.random.below(4).to_string(),
+            1 => self.random.pick(&["a", "b"]).to_string(),
+            _ => self.random.pick(&["x", "y"]).to_string(),
+        }
+    }
+
+    fn condition(&mut self) -> String {
+        let text = match self.random.below(9) {
+            0 => return "p".to_string(),
+            1 => return "not p".to_string(),
+            2 => format!("xs[{}] > 0", self.random.pick(&["x", "y"])),
+            _ => {
+                let how = self.random.pick(&["<", "<=", ">", ">=", "!="]);
+                format!("{} {} {}", self.number(), how, self.number())
+            }
+        };
+        match self.random.below(6) {
+            0 => format!("{} and {}", text, self.condition()),
+            1 => format!("{} or {}", text, self.condition()),
+            2 => format!("not ({})", text),
+            _ => text,
+        }
+    }
+
+    fn change(&mut self) -> String {
+        let name = self.random.pick(&["x", "y"]);
+        match self.random.below(8) {
+            0 => format!("{} = {}", name, self.number()),
+            1 => format!("p = {}", self.condition()),
+            2 => format!("{} = {} // 2", name, name),
+            3 => format!("if {} {{ {} }}", self.condition(), self.random.pick(&["break", "continue"])),
+            4 => {
+                let (condition, change, other) = (self.condition(), self.change(), self.change());
+                format!("if {} {{\n{}\n}} else {{\n{}\n}}", condition, change, other)
+            }
+            _ => format!("{} = {} {} {}", name, name, self.random.pick(&["+", "-"]), 1 + self.random.below(2)),
+        }
+    }
+
+    /// `# turn` marks where each turn starts.
+    fn repeat(&mut self, depth: usize) -> String {
+        // An invariant that isn't true says nothing about the loop, and most aren't.
+        let invariants = self.random.below(5).saturating_sub(3);
+        // Half of them move on in some way, or almost none would end.
+        let name = self.random.pick(&["x", "y"]);
+        let (how, step) = if self.random.below(2) == 0 { ("<", "+") } else { (">", "-") };
+        let (condition, step) = match self.random.below(4) {
+            0 => (format!("{} {} {}", name, how, self.number()), format!("{} = {} {} 1\n", name, name, step)),
+            1 => (format!("{} {} 0 and {}", name, how, self.condition()), format!("{} = {} {} 2\n", name, name, step)),
+            _ => (self.condition(), String::new()),
+        };
+        let mut out = format!("while {}{}", condition, if invariants > 0 { "\n" } else { " " });
+        for _ in 0..invariants {
+            let how = self.random.pick(&["<=", ">="]);
+            out.push_str(&format!("invariant {} {} {}\n", self.random.pick(&["x", "y"]), how, self.number()));
+        }
+        out.push_str("{\n# turn\n");
+        for _ in 0..1 + self.random.below(3) {
+            let item = if depth > 0 && self.random.below(4) == 0 { self.repeat(depth - 1) } else { self.change() };
+            out.push_str(&item);
+            out.push('\n');
+        }
+        out + &step + "}"
+    }
+
+    fn program(&mut self) -> String {
+        format!(
+            "fn f(a: Int, b: Int, xs: [Int]) -> Int\n  requires -3 <= a and a <= 3 and -3 <= b and b <= 3\n{{\nvar x = a\nvar y = b\nvar p = a < b\n{}\n0\n}}\n",
+            self.repeat(1)
+        )
+    }
+}
+
+/// A loop that is proven to end does it with every small input.
+/// `AURA_FUZZ=2000 AURA_SEED=7 cargo test random_loops -- --nocapture` runs more.
+#[test]
+fn random_loops_that_are_proven_to_end_do() {
+    // More turns than any of these needs, and many fewer than an overflow does.
+    const TURNS: usize = 3000;
+    let mut looper = Looper { random: Random::new(setting("AURA_SEED", 1)) };
+    let sources: Vec<String> = (0..setting("AURA_FUZZ", 300)).map(|_| looper.program()).collect();
+    let said = check_all(&sources, |source| {
+        let found = stops(source);
+        // The proof relies on the invariants, which have an error of their own.
+        if found.iter().any(|error| matches!(error.code, Code::E406 | Code::E408)) {
+            return None;
+        }
+        let proven = found.iter().all(|error| error.code != Code::E411);
+        let counted = source
+            .replace("var p =", "var turns = 0\nvar p =")
+            .replace("# turn", &format!("turns = turns + 1\nif turns > {} {{ return 1 }}", TURNS));
+        let mut interpreter = Interpreter::capturing();
+        assert!(crate::run(&counted, &mut interpreter).is_ok(), "{}", counted);
+        let small = (-3..=3).flat_map(|a| (-3..=3).map(move |b| (a, b)));
+        let calls = small.flat_map(|(a, b)| {
+            ["[]", "[1]", "[1, 1, 0, 1]", "[1, 1, 1, 1, 1]"].map(|xs| format!("if f({}, {}, {}) == 1 {{ assert false }}", a, b, xs))
+        });
+        // Any other error stops it, so it ends too.
+        let endless = calls.into_iter().find(|call| {
+            crate::run(call, &mut interpreter).is_err_and(|errors| errors[0].code == Code::E407)
+        });
+        if let (true, Some(call)) = (proven, &endless) {
+            panic!("it is proven to end, but {} doesn't:\n{}", call, source);
+        }
+        Some((proven, endless.is_none()))
+    });
+    let count = |what: (bool, bool)| said.iter().filter(|said| **said == Some(what)).count();
+    let (proven, unsure, endless) = (count((true, true)), count((false, true)), count((false, false)));
+    println!("{} proven, {} that end without a proof, {} that don't end", proven, unsure, endless);
+    assert!(proven > 0 && endless > 0);
+}
