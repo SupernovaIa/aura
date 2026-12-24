@@ -1553,6 +1553,59 @@ found was impossible, and one of those clauses could fail.
 *Rejected:* giving Z3 the definition with its own `str.to_int`. Its theory of strings goes round in circles
 with lists (D30), which is where `split` leaves the text.
 
+## D37 — Loops that end
+
+A `while` can go round forever, and nothing said so. `aura check --stops` accepted this, which hangs when two
+people are each other's boss:
+
+```
+while boss != nil {
+  people = people + [boss]
+  boss = bosses[boss]
+}
+```
+
+**A loop ends if some number goes down every turn and can't go below zero.** `aura check --stops` looks for it. If
+it finds none, it is `E411`, "can't prove that this loop ends". As with everything that can stop a program
+(D28), it is optional: a contract still only speaks of calls that return (D19).
+
+**Nothing new to write.** Aura takes the numbers to try from the loop's condition and its invariants:
+
+- the distance between the two sides of a comparison, and each side: `n - i`, `n` and `i` for `i < n`;
+- what is left of a list that the condition looks at: `len(xs) - i` for `xs[i]`;
+- a `Bool` of the condition, as 1 or 0, for `while pending`.
+
+So an invariant is also the way to tell it: `invariant done <= 10000` makes it try `10000 - done`.
+
+**More than one number.** A program that jumps back needs two: the jumps that are left and, if there was none, the
+lines that are left. Aura keeps the numbers that never go up. If in every turn one of them goes down, the loop ends.
+If not, it looks at the turns that leave them all as they were, and starts again with the other numbers.
+
+**When there is no such number**, a `for` with a limit always ends, since its list and its range don't change (D23):
+
+```
+for _ in 0..len(bosses) {
+  if boss == nil { break }
+  people = people + [boss]
+  boss = bosses[boss]
+}
+```
+
+**It never says that a loop hangs.** The error has no values: Aura can't tell a loop that never ends from one that
+it doesn't understand. It says which number it expected to go down, and on which line the turn that doesn't
+lower it ends, which is what shows a `continue` that forgot `i = i + 1`.
+
+**Recursion is left out.** One that never ends stops by itself at 10,000 calls (`E304`). So with nothing reported, a
+program always finishes: it gets to its end or stops with one of the errors that `--stops` doesn't cover. It may still
+take longer than anyone would wait.
+
+*Measured* with a prototype on the 20 `while` loops that the agents wrote in the three trials: 14 are proven as they are,
+and the other 6 go through a graph and were accepted once written with a `for`.
+
+*Rejected:* a `decreases` clause, as in Dafny. With the numbers taken from the invariants it would say nothing that an
+`invariant` can't. *Also rejected:* asking for it in every `check`: a small script would have to prove
+things that nobody needs.
+
 ## Values (current)
 
 | Type    | Notes                                   |
@@ -1608,5 +1661,5 @@ Design decisions gate implementation. Milestones 2 (control flow, D15),
 collections: lists (D23) and maps (D24). Milestone 10 is the library (D26), and
 native code (D25, D27) is milestone 11. Milestone 12 is finding where a program can stop
 (D28). The second half of milestone 11, x86-64, is designed in D29. Milestone 13, what the
-first programs written by agents missed, is in D30 to D36.
+first programs written by agents missed, is in D30 to D37.
 See [roadmap.md](roadmap.md).
