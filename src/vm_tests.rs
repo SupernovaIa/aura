@@ -432,6 +432,54 @@ print s
 }
 
 #[test]
+fn changing_what_may_be_missing_in_place() {
+    let source = "\
+struct Lot {
+  name: String
+  bids: [Int]
+  next: Point?
+  tags: [String: Int]?
+}
+struct Point {
+  x: Int
+  y: Int
+}
+fn bid(lot: Lot?, amount: Int) -> Lot? {
+  var now = lot
+  if now != nil {
+    let before = now
+    now.bids = now.bids + [amount]
+    now.bids[0] = 7
+    if now.next != nil {
+      let point = now.next
+      now.next.x = now.next.x + 1
+      print point
+    }
+    if now.tags == nil { now.tags = [:] }
+    if now.tags != nil { now.tags[now.name] = amount }
+    print before
+  }
+  now
+}
+let lot = Lot(name: \"x\", bids: [1], next: Point(x: 5, y: 6), tags: nil)
+print bid(lot, 3)
+print bid(Lot(name: \"\", bids: [1, 2], next: nil, tags: [\"a\": 1]), 4)
+print bid(nil, 3)
+print lot
+var top: Lot? = nil
+for i in 0..3 {
+  if top == nil { top = Lot(name: \"top\", bids: [], next: nil, tags: nil) }
+  top.bids = top.bids + [i, i]
+}
+print top
+";
+    assert_eq!(same_in_the_vm(source).1, None);
+    let (output, _) = same_in_the_vm(source);
+    assert!(output.contains("Lot(name: \"x\", bids: [7, 3], next: Point(x: 6, y: 6), tags: [\"x\": 3])"), "{}", output);
+    assert!(output.ends_with("\nLot(name: \"top\", bids: [0, 0, 1, 1, 2, 2], next: nil, tags: nil)\n"), "{}", output);
+}
+
+#[test]
 fn values_that_may_be_missing() {
     // Of every type, in a variable, a field, a list, a map, a parameter and a result.
     let source = "\
@@ -1249,10 +1297,13 @@ impl Doubter {
     fn condition(&mut self, depth: u32) -> String {
         let place = self.place();
         let d = depth.saturating_sub(1);
-        match self.random.below(if depth == 0 { 5 } else { 12 }) {
+        match self.random.below(if depth == 0 { 7 } else { 14 }) {
+            12 => "w != nil".to_string(),
+            13 => "(w != nil and w.o != nil)".to_string(),
             0 | 1 => format!("{} != nil", place),
             2 | 3 => format!("nil == {}", place),
             4 => format!("n % {} == 0", 2 + self.random.below(2)),
+            5 | 6 if depth == 0 => format!("w {} nil", self.random.pick(&["==", "!="])),
             5 | 6 => format!("({} and {})", self.condition(d), self.condition(d)),
             7 | 8 => format!("({} or {})", self.condition(d), self.condition(d)),
             9 => format!("not ({})", self.condition(d)),
@@ -1273,12 +1324,30 @@ impl Doubter {
     /// What a contract can say, which stops the program if it isn't true.
     fn clause(&mut self) -> String {
         let (place, other) = (self.place(), self.place());
-        match self.random.below(4) {
+        // An item, which only a clause can check. `t` changes in the loops.
+        let (item, another) = (self.item(), self.item());
+        match self.random.below(9) {
+            4 => format!("{} != nil", item),
+            5 => format!("{item} == nil or {item} < 99"),
+            6 if self.uses > 0 => {
+                self.uses -= 1;
+                match self.random.below(3) {
+                    0 => format!("{item} == nil or {another} < 99"),
+                    1 => format!("{item} != nil and {another} < 99"),
+                    _ => format!("{item} < 99"),
+                }
+            }
+            7 => "w != nil".to_string(),
+            8 => "w == nil or w.o == nil or w.o < 99".to_string(),
             0 => format!("{} == nil", place),
             1 => format!("{} != nil and {} != nil", place, other),
             2 => format!("{} != nil or {} == nil", place, other),
             _ => format!("{} != nil", place),
         }
+    }
+
+    fn item(&mut self) -> String {
+        format!("xs[{}]", self.random.pick(&["0", "1", "t % 2", "n % 2"]))
     }
 
     /// Only a few in each program, or the checker would hardly take any.
@@ -1296,7 +1365,18 @@ impl Doubter {
             5 => format!("if {} {{ {} }} else {{ {} }}", self.condition(depth), self.place(), self.place()),
             _ => "n".to_string(),
         };
-        match self.random.below(8) {
+        match self.random.below(12) {
+            8 => self.random.pick(&["w = nil", "w = s"]).to_string(),
+            9 => format!("{} = {}", self.item(), value),
+            10 => format!("xs = [{}, b]", value),
+            // Inside something that may not be there.
+            11 if self.uses > 0 => {
+                self.uses -= 1;
+                match self.random.below(2) {
+                    0 => "w.k = 3".to_string(),
+                    _ => format!("w.o = {}", value),
+                }
+            }
             0 => format!("s = S(o: {}, k: n)", value),
             1 => "s.k = 3".to_string(),
             _ => format!("{} = {}", place, value),
@@ -1377,6 +1457,8 @@ CLAUSES{
 var a: Int? = p
 var b: Int? = nil
 var s = S(o: p, k: 0)
+var w: S? = if n % 2 == 0 { s } else { nil }
+var xs: [Int?] = [p, nil]
 var t = 0
 "
         .replace("CLAUSES", self.random.pick(&["", "", "requires p != nil\n", "ensures p != nil\n"]));
@@ -1385,7 +1467,7 @@ var t = 0
         if let Some(place) = self.used() {
             self.out.push_str(&format!("print {} + 1\n", place));
         }
-        self.out.push_str("print [a, b, s.o]\nn\n}\n");
+        self.out.push_str("print [a, b, s.o]\nprint xs\nprint w\nn\n}\n");
         std::mem::take(&mut self.out)
     }
 }

@@ -475,8 +475,12 @@ if at != nil { print names[at] }
 
 `if at == nil { return ... }` works too, for all that comes after, and so does a
 `requires at != nil`. If you did check it, look at what changed it since: an assignment, or a loop
-that changes it on another turn. A list or a struct that can be `nil` can't be changed in place either:
-copy it into a `var` once it is checked, change the copy and assign it back.
+that changes it on another turn. To change something inside a `var` that can be `nil`, check it first
+too: `if lot != nil { lot.price = 3 }`. An item of a list has no name of its own: copy it into a `var`, check it,
+change it and assign it back.
+
+A clause has no `if`. Say what happens when it is `nil`, and there an item needs no name:
+`forall i in 0..len(xs): xs[i] == nil or xs[i] > 0`.
 
 ## E300 — Internal type error
 
@@ -723,6 +727,13 @@ When the clause depends on a loop or a call, the hint names them. Look there fir
 missing is a fact in an `invariant`, or in the `ensures` of the function that is called, and no
 `assert` can prove what they leave out. If they say enough, add an `assert` with a simpler
 step before it, or write a simpler clause. The clause may still be true, or false.
+
+An `exists` is the hardest to prove. Say where the item is instead: `result[i - 1] == xs[i]`, and not
+that some item of `result` is equal to `xs[i]`.
+
+It can also mean that the only cases it found are impossible, because it knows little about what
+`int` or `split` give (D36). If the clause is true, check it in the program with an `if`, and it will be known
+from there on.
 
 ## E409 — `forall`, `exists` or a predicate outside a contract
 

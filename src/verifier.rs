@@ -33,6 +33,8 @@ use crate::diagnostic::{Code, Diagnostic, Pos, Span};
 use crate::interpreter::Value;
 use crate::solver::{self, Answer, Question};
 
+mod texts;
+
 pub enum Failure {
     /// Contracts that don't hold, or that the solver can't decide.
     Program(Vec<Diagnostic>),
@@ -74,7 +76,8 @@ pub fn verify(items: &[Expr], stops: bool) -> Result<(), Failure> {
 
     let questions: Vec<Question> = claims.iter_mut().map(Claim::question).collect();
     let mut answers = solver::ask(&questions).map_err(Failure::Tool)?;
-    smaller(&claims, questions, &mut answers)?;
+    let small = smaller(&claims, &questions, &mut answers)?;
+    real(&mut claims, &questions, small, &mut answers)?;
 
     // The same clause can fail on several ways out: one error is enough.
     let mut seen = HashSet::new();
@@ -98,15 +101,16 @@ pub fn verify(items: &[Expr], stops: bool) -> Result<(), Failure> {
 /// Counterexamples with lists or maps tend to have thousands of items. Ask
 /// again for each one with short ones and small numbers, and use it if there
 /// is one. Also ask about the claims the solver gave up on: this can't prove
-/// them, but a case where one fails is a case.
+/// them, but a case where one fails is a case. Returns the questions with an answer
+/// that is used, by the place of the claim, and the answer that it had before.
 fn smaller(
     claims: &[Claim],
-    questions: Vec<Question>,
+    questions: &[Question],
     answers: &mut [Answer],
-) -> Result<(), Failure> {
+) -> Result<HashMap<usize, (Question, Answer)>, Failure> {
     let mut again = Vec::new();
     let mut places = Vec::new();
-    for (i, (claim, mut question)) in claims.iter().zip(questions).enumerate() {
+    for (i, (claim, question)) in claims.iter().zip(questions).enumerate() {
         let terms = || claim.shown().map(|(_, term)| term);
         let collections = terms().any(|term| term.ty.is_collection());
         let unknown = matches!(answers[i], Answer::Unknown) && !claim.collections.is_empty();
@@ -117,6 +121,7 @@ fn smaller(
                 _ => SHOWN,
             };
             let near = claim.code != Code::E301;
+            let mut question = question.clone();
             if let Answer::Unknown = answers[i] {
                 // Asked in every way already: this is another question, and a short one.
                 question.effort /= 2;
@@ -155,9 +160,63 @@ fn smaller(
             places.push(i);
         }
     }
-    for (place, answer) in places.into_iter().zip(solver::ask(&again).map_err(Failure::Tool)?) {
+    let found = solver::ask(&again).map_err(Failure::Tool)?;
+    let mut used = HashMap::new();
+    for ((place, question), answer) in places.into_iter().zip(again).zip(found) {
         if matches!(answer, Answer::Refuted(_)) {
-            answers[place] = answer;
+            used.insert(place, (question, std::mem::replace(&mut answers[place], answer)));
+        }
+    }
+    Ok(used)
+}
+
+/// Look for a case with real texts for every claim that fails (D36). The solver doesn't know
+/// what `int` or `split` do, so the one it found may be impossible.
+fn real(
+    claims: &mut [Claim],
+    questions: &[Question],
+    mut small: HashMap<usize, (Question, Answer)>,
+    answers: &mut [Answer],
+) -> Result<(), Failure> {
+    let mut left: Vec<usize> = (0..claims.len())
+        .filter(|&i| matches!(answers[i], Answer::Refuted(_)) && !claims[i].calls.is_empty())
+        .collect();
+    // First with the small case, if there is one, and then with the other.
+    for _ in 0..2 {
+        let mut again = Vec::new();
+        let mut places = Vec::new();
+        for &i in &left {
+            let (question, answer) = match small.get(&i) {
+                Some((question, _)) => (question, &answers[i]),
+                None => (&questions[i], &answers[i]),
+            };
+            let Answer::Refuted(values) = answer else { continue };
+            if let Some(facts) = texts::real(&claims[i].calls, &values[claims[i].size..]) {
+                let mut question = question.clone();
+                question.script.push_str(&facts);
+                // With everything written down it is found soon or not at all.
+                question.effort = question.effort.min(solver::EFFORT / 2);
+                again.push(question);
+                places.push(i);
+            }
+        }
+        left.clear();
+        for (i, answer) in places.into_iter().zip(solver::ask(&again).map_err(Failure::Tool)?) {
+            match answer {
+                Answer::Refuted(_) => {
+                    answers[i] = answer;
+                    claims[i].loose &= !claims[i].only_texts;
+                }
+                // There is none with those texts, so the one it found is impossible.
+                Answer::Proven | Answer::Impossible => match small.remove(&i) {
+                    Some((_, first @ Answer::Refuted(_))) => {
+                        answers[i] = first;
+                        left.push(i);
+                    }
+                    _ => answers[i] = Answer::Impossible,
+                },
+                Answer::Unknown => {}
+            }
         }
     }
     Ok(())
@@ -189,6 +248,14 @@ struct Claim {
     /// Whether the facts leave out something that is true of the real
     /// program, so the counterexample may be impossible.
     loose: bool,
+    /// Whether that is only because of the functions in `calls`.
+    only_texts: bool,
+    /// The calls to functions about text that it depends on.
+    calls: Vec<texts::Call>,
+    /// How many values its counterexample shows. The ones of `calls` come after them.
+    size: usize,
+    /// Whether it says that there is some item, which is what is hardest to prove.
+    exists: bool,
 }
 
 impl Claim {
@@ -198,6 +265,11 @@ impl Claim {
     }
 
     fn question(&mut self) -> Question {
+        let shown: Vec<_> = self.shown().flat_map(|(_, term)| parts(&term.smt, term.ty, SHOWN)).collect();
+        self.size = shown.len();
+        let (calls, all) = texts::calls(&self.script, &self.goal);
+        self.calls = calls;
+        self.only_texts &= all;
         Question {
             // There are many questions about what stops a program. Real ones
             // need much less than this, and the rest get no answer with more.
@@ -206,9 +278,9 @@ impl Claim {
                 Code::E305 => solver::EFFORT / 20,
                 _ => solver::EFFORT / 4,
             },
-            values: self
-                .shown()
-                .flat_map(|(_, term)| parts(&term.smt, term.ty, SHOWN))
+            values: shown
+                .into_iter()
+                .chain(self.calls.iter().flat_map(texts::Call::parts))
                 .map(|(part, ty)| (part, ty == Type::String))
                 .collect(),
             script: std::mem::take(&mut self.script),
@@ -226,19 +298,29 @@ impl Claim {
         let values = match answer {
             Answer::Proven => return None,
             Answer::Unknown => {
+                // An `assert` rarely helps to find the item.
+                let step = match self.exists {
+                    true => "say where the item is instead of `exists`, such as `xs[i - 1] == x`",
+                    false => "add an `assert` with a simpler step before this point",
+                };
                 let help = match (self.code, contracts) {
-                    (Code::E403 | Code::E404 | Code::E406 | Code::E407, None) => {
-                        "the solver gave up: add an `assert` with a simpler step before this point".to_string()
-                    }
+                    (Code::E403 | Code::E404 | Code::E406 | Code::E407, None) => format!("the solver gave up: {}", step),
                     (Code::E403 | Code::E404 | Code::E406 | Code::E407, Some(contracts)) => format!(
-                        "the solver gave up: if a fact is missing, say it in {}; if not, add an `assert` with a simpler step before this point",
-                        contracts
+                        "the solver gave up: if a fact is missing, say it in {}; if not, {}",
+                        contracts, step
                     ),
                     (_, contracts) => format!(
                         "the solver gave up, so it may really happen: check the values first, or limit them with a `requires` or {}; if it can't, add an `assert` that says why",
                         contracts.as_deref().unwrap_or("an `invariant`")
                     ),
                 };
+                return Some(Diagnostic::new(Code::E408, self.span, self.unknown).with_help(help));
+            }
+            Answer::Impossible => {
+                let help = format!(
+                    "the solver knows little about what {} can give, and every case it found is impossible: if it always holds, check it in an `if`, and it will be known from there on",
+                    texts::names(&self.calls)
+                );
                 return Some(Diagnostic::new(Code::E408, self.span, self.unknown).with_help(help));
             }
             Answer::Refuted(values) => values,
@@ -795,18 +877,30 @@ enum Place {
 
 /// What is there, and what must be true for it to be.
 fn follow(from: &Term, place: &Place) -> (String, Term) {
+    if let Type::Maybe(_) = from.ty {
+        return follow(&as_sure(from), place);
+    }
     match place {
         Place::Item(index) => at(from, index),
         Place::Field(at) => ("true".to_string(), fields(from).swap_remove(*at)),
     }
 }
 
-/// `whole.path = value`: the same list, map or struct with that one change.
+/// `whole.path = value`: the same list, map or struct with that one change. If something on
+/// the way is `nil`, it still is: a loop may only change it when it isn't.
 fn changed(whole: &Term, path: &[Place], value: &Term) -> Term {
     let Some((place, rest)) = path.split_first() else {
         return value.clone();
     };
     let smt = &whole.smt;
+    if let Type::Maybe(_) = whole.ty {
+        let new = as_maybe(&changed(&as_sure(whole), path, value), whole.ty);
+        return match whole.items.as_deref() {
+            Some([]) => whole.clone(),
+            Some(_) => new,
+            None => Term::new(format!("(ite {} {} {})", is_nil(whole), smt, new.smt), whole.ty),
+        };
+    }
     match (whole.ty, place) {
         (Type::List(inner), Place::Item(index)) => {
             let new = changed(&Term::new(item(smt, &index.smt), *inner), rest, value).smt;
@@ -1258,7 +1352,8 @@ fn text_facts(name: &str, args: &[Term], result: &Term) -> Vec<String> {
             vec![
                 size_in_range(r),
                 format!("(or {} (<= 1 (size {})))", characters, r),
-                format!("(= (join_ {} {}) {})", r, separator, text),
+                // As `join_`, but it doesn't mean that the program joins anything.
+                format!("(= (rejoin_ {} {}) {})", r, separator, text),
                 // The characters of a string: none only if it is empty.
                 format!("(=> {} (= (= {} \"\") (= (size {}) 0)))", characters, text, r),
                 format!(
@@ -2194,6 +2289,10 @@ impl<'a> Verifier<'a> {
             asked.push(' ');
             asked.push_str(&term.smt);
         });
+        let joins = script.contains("(join_ ") || asked.contains("(join_ ");
+        let asked = asked.replace("(rejoin_ ", "(join_ ");
+        let mut script = script.replace("(rejoin_ ", "(join_ ");
+        script.push_str(&texts::number_facts(&script, &goal));
         let texts = declare_texts(&script, &asked);
         let structs = declare_structs(self.structs, |name| script.contains(name) || asked.contains(name));
         script.insert_str(0, &(structs + &texts));
@@ -2215,9 +2314,12 @@ impl<'a> Verifier<'a> {
         // The solver doesn't know which Float an Int becomes.
         let converts = script.contains("(to_float ") || goal.contains("(to_float ");
         // What is known of the result of `sort` and `remove` leaves nothing out.
-        let vague = texts.lines().any(|line| {
+        let mut vague = texts.lines().filter(|line| {
             !["remove", "sort", "came", "goes"].iter().any(|name| line.starts_with(&format!("(declare-fun |{} ", name)))
         });
+        let unchecked = joins || vague.clone().any(texts::is_unchecked);
+        let vague = vague.next().is_some();
+        let loose = !fixed && (self.state.loose || converts);
         let origins = self.origins_of(&goal);
         self.claims.push(Claim {
             script,
@@ -2233,7 +2335,11 @@ impl<'a> Verifier<'a> {
             origins,
             collections: self.collections.clone(),
             predicates: Vec::new(),
-            loose: !fixed && (self.state.loose || converts) || vague,
+            loose: loose || vague,
+            only_texts: !loose && !unchecked,
+            calls: Vec::new(),
+            size: 0,
+            exists: goal.contains("(exists "),
         });
         self.assume(goal);
         self.claims.last_mut()
@@ -2586,6 +2692,7 @@ impl<'a> Verifier<'a> {
                 let mut places = Vec::new();
                 let mut ty = whole.ty;
                 for step in path {
+                    ty = ty.sure();
                     let place = match step {
                         Step::Index(index) => {
                             let index = self.expr(index)?;
@@ -3004,8 +3111,8 @@ impl<'a> Verifier<'a> {
                 let mut places = Vec::new();
                 let mut ty = whole.ty;
                 for field in path {
-                    let Type::Struct(of) = ty else { unreachable!("the checker made sure") };
-                    let at = place_of(ty, field);
+                    let Type::Struct(of) = ty.sure() else { unreachable!("the checker made sure") };
+                    let at = place_of(ty.sure(), field);
                     ty = of.fields()[at].ty;
                     places.push(Place::Field(at));
                 }

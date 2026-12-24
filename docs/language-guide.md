@@ -521,6 +521,25 @@ answer.steps = 4
 print answer  # Answer(steps: 4, notes: ["slow"])
 ```
 
+What is inside can be changed in place once it is checked:
+
+```aura
+struct Lot {
+  price: Int
+}
+
+fn raise(lot: Lot?) -> Lot? {
+  var new = lot
+  if new != nil { new.price = new.price + 1 }
+  new
+}
+
+print raise(Lot(price: 3))  # Lot(price: 4)
+```
+
+In a contract, where there is no `if`, say both cases: `result == nil or result > 0`. There an item needs
+no name: `forall i in 0..len(xs): xs[i] == nil or xs[i] > 0`.
+
 Two of them can be compared, and `nil` is only equal to `nil`. `str` needs a value that is there.
 
 ## Input
@@ -806,8 +825,24 @@ fn double(s: String) -> Int
 The solver knows little about them: that `int(str(n))` is `n`, that joining undoes
 splitting, that `split` gives at least one part (with an empty separator, one for each
 character), and the result when the arguments
-are written in the program. If it shows values that can't happen, add an
-`if` that asks or a `requires`.
+are written in the program. It also knows what the characters of a text say of its number:
+
+```aura
+fn price(s: String) -> Int?
+  ensures result == nil or 0 <= result and result <= 999999
+{
+  if not is_int(s) { return nil }
+  let characters = split(s, "")
+  if characters[0] == "-" or len(characters) > 6 { return nil }
+  int(s)
+}
+
+print price("250")  # 250
+```
+
+The texts of a counterexample are real: `int` and `split` give for them what the error says. If the
+solver only finds cases that no text gives, the error is `E408`. Then check the result with an `if`, and
+it is known from there on.
 
 See [what Aura guarantees](guarantees.md), and what it doesn't.
 

@@ -991,7 +991,15 @@ impl Random {
         let (one, other, many) = (self.pick(self.maybes), self.pick(self.maybes), self.pick(self.unsure));
         let which = self.pick(&["forall", "forall", "exists"]);
         let op = self.pick(&["<=", ">=", "=="]);
-        match self.below(14) {
+        match self.below(17) {
+            14 => format!("len({many}) == 0 or {many}[0] == nil or {many}[0] {op} {}", self.int(names, 0)),
+            15 | 16 if self.maybes.len() > 1 => match self.below(5) {
+                0 => format!("q {} nil", self.pick(&["==", "!="])),
+                1 => "(q == nil) == (o == nil)".to_string(),
+                2 => format!("q == nil or q.o == nil or q.o {op} {}", self.int(names, 0)),
+                3 => "q == p or q == nil".to_string(),
+                _ => format!("q == nil or q.k {op} {}", self.int(names, 0)),
+            },
             0 => format!("{} {} nil", one, self.pick(&["==", "!="])),
             1 => format!("{} {} {}", one, self.pick(&["==", "!="]), other),
             2 => format!("{} == {}", one, self.maybe(names)),
@@ -1037,6 +1045,15 @@ impl Random {
     fn maybe_item(&mut self, names: &[&str], depth: u32, calls: bool) -> String {
         let place = self.pick(&["u", "u", "p.o"]);
         let (var, name) = (self.pick(&["x", "y"]), self.pick(names));
+        // Its fields can only be changed when it is there.
+        if self.below(4) == 0 {
+            return match self.below(6) {
+                0 => "q = nil".to_string(),
+                1 => "q = p".to_string(),
+                2 | 3 => format!("if q != nil {{ q.o = {} }}", self.maybe(names)),
+                _ => format!("if q != nil {{ q.k = {} }}", self.int(names, 1)),
+            };
+        }
         match self.below(if depth == 0 { 11 } else { 16 }) {
             0 | 1 => format!("{} = {}", place, self.maybe(names)),
             2 => format!("us = {}", self.maybe_list(names)),
@@ -1344,7 +1361,7 @@ impl Random {
             (true, _) => "var zs = xs\n",
             (_, true) => "var n = m\n",
             _ if structs => "var w = e\nvar ws = es\n",
-            _ if maybes => "var u = o\nvar us = os\nvar p = P(o: o, k: a)\n",
+            _ if maybes => "var u = o\nvar us = os\nvar p = P(o: o, k: a)\nvar q: P? = if o == nil { nil } else { p }\n",
             _ => "",
         };
         if structs {
@@ -1461,6 +1478,31 @@ fn broken_when_run(source: &str, stops: bool) -> Vec<(Code, usize, String)> {
     broken
 }
 
+/// Check each case, a few at the same time: they don't depend on each other, and most of
+/// the time goes in waiting for the solver.
+fn check_all<T: Sync, R: Send>(cases: &[T], check: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    const WORKERS: usize = 4;
+    let check = &check;
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..WORKERS)
+            .map(|first| scope.spawn(move || cases.iter().skip(first).step_by(WORKERS).map(check).collect::<Vec<R>>()))
+            .collect();
+        let found = workers.into_iter().map(|worker| match worker.join() {
+            Ok(found) => found,
+            Err(panic) => std::panic::resume_unwind(panic),
+        });
+        found.collect::<Vec<_>>().into_iter().flatten().collect()
+    })
+}
+
+/// What the verifier says of a random program.
+#[derive(PartialEq)]
+enum Said {
+    Proven,
+    Refuted,
+    Unknown,
+}
+
 /// `AURA_FUZZ=2000 AURA_SEED=7 cargo test random -- --nocapture` runs more.
 #[test]
 fn random_programs_behave_as_the_verifier_says() {
@@ -1475,11 +1517,11 @@ fn random_programs_stop_where_the_verifier_says() {
 
 fn compare_random_programs(stops: bool) {
     let mut random = Random::new(setting("AURA_SEED", 1));
-    let (mut proven, mut refuted, mut unknown) = (0, 0, 0);
-    for _ in 0..setting("AURA_FUZZ", if stops { 30 } else { 60 }) {
-        let source = random.program();
-        let found = ask(&source, stops);
-        let broken = broken_when_run(&source, stops);
+    let count = setting("AURA_FUZZ", if stops { 30 } else { 60 });
+    let sources: Vec<String> = (0..count).map(|_| random.program()).collect();
+    let said = check_all(&sources, |source| {
+        let found = ask(source, stops);
+        let broken = broken_when_run(source, stops);
         // The first clause that a run breaks must be one the verifier didn't
         // prove: it only relies on the ones before.
         for (code, line, call) in &broken {
@@ -1495,17 +1537,19 @@ fn compare_random_programs(stops: bool) {
             assert!(reported, "line {} is proven, but {} gives {:?}:\n{}", line, call, code, source);
         }
         if found.is_empty() {
-            proven += 1;
+            Said::Proven
         } else if found.iter().any(|d| d.code == Code::E408) {
-            unknown += 1;
+            Said::Unknown
         } else {
             // Without loops or calls, a counterexample must be real.
             if !["while", "for ", "fn g"].iter().any(|loose| source.contains(loose)) {
                 assert!(!broken.is_empty(), "{}, but it always works:\n{}", found[0].message, source);
             }
-            refuted += 1;
+            Said::Refuted
         }
-    }
+    });
+    let count = |what: Said| said.iter().filter(|said| **said == what).count();
+    let (proven, refuted, unknown) = (count(Said::Proven), count(Said::Refuted), count(Said::Unknown));
     println!("{} proven, {} refuted, {} unknown", proven, refuted, unknown);
     // A random program that never stops is rare.
     assert!((proven > 0 || stops) && refuted > 0);
@@ -1612,6 +1656,7 @@ fn with_predicates(source: &str, random: &mut Random) -> String {
         let ty = |name: &str| match name {
             "os" | "us" => "[Int?]",
             "p" => "P",
+            "q" => "P?",
             "o" | "u" | "v" if maybes => "Int?",
             "x" if text.contains("x == nil") => "Int?",
             "xs" | "zs" => "[Int]",
@@ -1678,7 +1723,6 @@ fn random_programs_mean_the_same_with_predicates() {
 fn random_clauses_about_strings() {
     const SOME: [&str; 8] = ["", "a", "b", "ab", "B", "é", "a b", "1"];
     let mut random = Random::new(setting("AURA_SEED", 1));
-    let (mut proven, mut refuted) = (0, 0);
     let side = |random: &mut Random| match random.below(3) {
         0 => format!("{:?}", SOME[random.below(6) as usize]),
         _ => random.pick(&["s", "t", "u"]).to_string(),
@@ -1694,15 +1738,19 @@ fn random_clauses_about_strings() {
         2 => format!("sort([s, t, u])[{}] {} {}", random.below(3), random.pick(&["<=", ">=", "!="]), side(random)),
         _ => format!("{} {} {}", side(random), random.pick(&["<", "<=", ">", ">=", "==", "!="]), side(random)),
     };
-    for _ in 0..setting("AURA_FUZZ", 150) {
-        let (a, b, c, d) = (one(&mut random), one(&mut random), one(&mut random), one(&mut random));
-        let source = format!(
-            "fn f(s: String, t: String, u: String)\n  requires {}\n  requires {} or {}\n{{\n  assert {}\n}}",
-            a, b, c, d
-        );
-        let found = verify(&source);
+    let sources: Vec<String> = (0..setting("AURA_FUZZ", 150))
+        .map(|_| {
+            let (a, b, c, d) = (one(&mut random), one(&mut random), one(&mut random), one(&mut random));
+            format!(
+                "fn f(s: String, t: String, u: String)\n  requires {}\n  requires {} or {}\n{{\n  assert {}\n}}",
+                a, b, c, d
+            )
+        })
+        .collect();
+    let said = check_all(&sources, |source| {
+        let found = verify(source);
         let mut interpreter = Interpreter::capturing();
-        assert!(crate::run(&source, &mut interpreter).is_ok());
+        assert!(crate::run(source, &mut interpreter).is_ok());
         let mut fails = |s: &str, t: &str, u: &str| {
             let result = crate::run(&format!("f({}, {}, {})", s, t, u), &mut interpreter);
             result.is_err_and(|errors| errors[0].code == Code::E407)
@@ -1714,12 +1762,11 @@ fn random_clauses_about_strings() {
                     assert!(!fails(&s, &t, &u), "proven, but {} {} {} ({}) breaks it:\n{}", s, t, u, i, source);
                 }
             }
-            proven += 1;
-            continue;
+            return Said::Proven;
         };
-        // Splitting is only known by some of what it does.
-        if error.code == Code::E408 || source.contains("split(") {
-            continue;
+        // Splitting is only known by some of what it does, and the error says so.
+        if error.code == Code::E408 || is_loose(error) {
+            return Said::Unknown;
         }
         let value = |name: &str| {
             let (_, rest) = error.message.rsplit_once(&format!("{} = ", name)).expect("it shows every parameter");
@@ -1728,10 +1775,120 @@ fn random_clauses_about_strings() {
         };
         let (s, t, u) = (value("s"), value("t"), value("u"));
         assert!(fails(&s, &t, &u), "{}, but it works:\n{}", error.message, source);
-        refuted += 1;
-    }
+        Said::Refuted
+    });
+    let count = |what: Said| said.iter().filter(|said| **said == what).count();
+    let (proven, refuted) = (count(Said::Proven), count(Said::Refuted));
     println!("{} proven, {} refuted", proven, refuted);
     assert!(proven > 0 && refuted > 0);
+}
+
+/// Whether the error says that its case may be impossible.
+fn is_loose(error: &Diagnostic) -> bool {
+    error.help.as_ref().is_some_and(|help| help.contains("if these values can't happen"))
+}
+
+/// Clauses about the numbers and the parts of two strings (D36). What is proven must be so for
+/// every string of a few, and every counterexample must be real, unless the error says
+/// that it may not be.
+#[test]
+fn random_clauses_about_numbers_in_strings() {
+    const SOME: [&str; 15] =
+        ["", "a", "0", "7", "-1", "12", "-0", "007", "1.5", "a b", "3 4", "-5 a", "1000000", "99999999999999999999", "-"];
+    let mut random = Random::new(setting("AURA_SEED", 1));
+    let one = |random: &mut Random| {
+        let text = random.pick(&["s", "t", "split(s, \" \")[0]"]);
+        let compare = random.pick(&["<", "<=", ">", ">=", "==", "!="]);
+        match random.below(8) {
+            0 => format!("is_int({text})"),
+            1 => format!("not is_int({text})"),
+            2 => format!("is_float({text})"),
+            3 => format!("len(split({text}, \"\")) {compare} {}", random.below(4)),
+            4 => format!("len(split({text}, \" \")) {compare} {}", random.below(3)),
+            5 => format!("{text} {compare} \"{}\"", random.pick(&["", "a", "0", "12"])),
+            _ => format!("(is_int({text}) and int({text}) {compare} {})", random.pick(&["-1", "0", "9", "10", "99", "999"])),
+        }
+    };
+    let sources: Vec<String> = (0..setting("AURA_FUZZ", 100))
+        .map(|_| {
+            let (a, b, c, d) = (one(&mut random), one(&mut random), one(&mut random), one(&mut random));
+            format!("fn f(s: String, t: String)\n  requires {a}\n  requires {b} or {c}\n{{\n  assert {d}\n}}")
+        })
+        .collect();
+    let said = check_all(&sources, |source| {
+        let found = verify(source);
+        let mut interpreter = Interpreter::capturing();
+        assert!(crate::run(source, &mut interpreter).is_ok());
+        let mut fails = |s: &str, t: &str| {
+            let result = crate::run(&format!("f({}, {})", s, t), &mut interpreter);
+            result.is_err_and(|errors| errors[0].code == Code::E407)
+        };
+        let Some(error) = found.first() else {
+            for (s, t) in SOME.iter().flat_map(|s| SOME.iter().map(move |t| (s, t))) {
+                let [s, t] = [s, t].map(|text| format!("{:?}", text));
+                assert!(!fails(&s, &t), "proven, but {} {} breaks it:\n{}", s, t, source);
+            }
+            return Said::Proven;
+        };
+        if error.code == Code::E408 || is_loose(error) {
+            return Said::Unknown;
+        }
+        let value = |name: &str| {
+            let (_, rest) = error.message.rsplit_once(&format!("{} = ", name)).expect("it shows every parameter");
+            let end = rest[1..].find('"').expect("it is a string") + 2;
+            rest[..end].to_string()
+        };
+        assert!(fails(&value("s"), &value("t")), "{}, but it works:\n{}", error.message, source);
+        Said::Refuted
+    });
+    let count = |what: Said| said.iter().filter(|said| **said == what).count();
+    let (proven, refuted, unknown) = (count(Said::Proven), count(Said::Refuted), count(Said::Unknown));
+    println!("{} proven, {} refuted, {} unknown", proven, refuted, unknown);
+    assert!(proven > 0 && refuted > unknown);
+}
+
+#[test]
+fn numbers_in_strings() {
+    let limit = "fn price(text: String) -> Int?\n  ensures result == nil or result <= 999999\n{\n  if not is_int(text) or len(split(text, \"\")) > 6 { return nil }\n  int(text)\n}";
+    proves(limit);
+    let wrong = limit.replace("> 6", "> 7");
+    let message = rejects(&wrong, Code::E404, 2);
+    assert!(message.contains("(result = 1000000) when text = \"1000000\""), "{}", message);
+    assert_eq!(help(&wrong), "fix the value it returns on line 5");
+
+    // Digits, read one by one.
+    proves_unless(
+        "\
+fn number(text: String) -> Int?
+  ensures result == nil or 0 <= result and result <= 999999999
+{
+  let chars = split(text, \"\")
+  if len(chars) == 0 or len(chars) > 9 { return nil }
+  for i, c in chars
+    invariant forall j in 0..i: \"0\" <= chars[j] and chars[j] <= \"9\"
+  {
+    if c < \"0\" or c > \"9\" { return nil }
+  }
+  assert is_int(text)
+  int(text)
+}",
+        &[("> 9 {", "> 10 {", Code::E404, 2), ("chars[j] <= \"9\"", "chars[j] <= \"a\"", Code::E407, 11)],
+    );
+    proves("fn f(text: String) -> Bool\n  ensures not result\n{ is_int(text) and not is_float(text) }");
+    proves("fn f(text: String) -> Bool\n  requires is_int(text)\n  ensures not result\n{ text == \"\" }");
+
+    // The text of a case is made from its parts.
+    let command = "fn f(line: String) -> Int\n  ensures result == 0\n{\n  let parts = split(line, \" \")\n  if len(parts) == 2 and parts[0] == \"add\" and is_int(parts[1]) { return int(parts[1]) }\n  0\n}";
+    let message = rejects(command, Code::E404, 2);
+    assert!(message.contains("when line = \"add "), "{}", message);
+
+    // The solver doesn't know it, and no text breaks it.
+    let true_but = "fn f(text: String) -> Int\n  requires text == \"12\" and is_int(text)\n  ensures result == 12\n{ int(text) }";
+    rejects(true_but, Code::E408, 3);
+    assert_eq!(
+        help(true_but),
+        "the solver knows little about what `is_int` and `int` can give, and every case it found is impossible: if it always holds, check it in an `if`, and it will be known from there on"
+    );
 }
 
 #[test]
@@ -2136,20 +2293,41 @@ fn an_impossible_case_says_which_contract_to_look_at() {
 fn giving_up_says_where_and_what_may_be_missing() {
     let clause = "a * a * a + b * b * b != c * c * c";
     let alone = format!("fn f(a: Int, b: Int, c: Int)\n  requires a > 1 and b > 1 and c > 1\n{{\n  assert {}\n}}", clause);
-    let message = rejects(&alone, Code::E408, 4);
+    let found = verify(&alone);
+    assert_eq!(
+        found[0].help.as_deref(),
+        Some("the solver gave up: add an `assert` with a simpler step before this point")
+    );
+    let message = rejected(&alone, found, Code::E408, 4);
     assert_eq!(message, format!("Can't prove `{}` here, or find a case where it fails", clause));
-    assert_eq!(help(&alone), "the solver gave up: add an `assert` with a simpler step before this point");
+}
 
+#[test]
+fn giving_up_on_an_exists_asks_where_the_item_is() {
+    let some = "fn f(xs: [Int], at: Int) -> [Int]\n  requires 0 <= at and at < len(xs)\n  ensures forall i in 0..len(xs): i == at or exists x in result: x == xs[i]\n{\n  remove(xs, at)\n}";
+    let found = verify(some);
+    assert_eq!(
+        found[0].help.as_deref(),
+        Some("the solver gave up: say where the item is instead of `exists`, such as `xs[i - 1] == x`")
+    );
+    rejected(some, found, Code::E408, 3);
+    proves(&some.replace("i == at or exists x in result: x == xs[i]", "i == at or i < at and result[i] == xs[i] or i > at and result[i - 1] == xs[i]"));
+}
+
+#[test]
+fn giving_up_says_which_call_may_say_too_little() {
+    let clause = "a * a * a + b * b * b != c * c * c";
     let returned = format!(
         "fn cube(n: Int) -> Int\n  ensures result > 1\n{{\n  7\n}}\nfn f(b: Int, c: Int) -> Int\n  requires b > 1 and c > 1\n  ensures {}\n{{\n  cube(b)\n}}",
         clause.replace('a', "result")
     );
-    let message = rejects(&returned, Code::E408, 8);
-    assert!(message.contains("for what 'f' returns on line 10, or find"), "{}", message);
+    let found = verify(&returned);
     assert_eq!(
-        help(&returned),
-        "the solver gave up: if a fact is missing, say it in an `ensures` of 'cube'; if not, add an `assert` with a simpler step before this point"
+        found[0].help.as_deref(),
+        Some("the solver gave up: if a fact is missing, say it in an `ensures` of 'cube'; if not, add an `assert` with a simpler step before this point")
     );
+    let message = rejected(&returned, found, Code::E408, 8);
+    assert!(message.contains("for what 'f' returns on line 10, or find"), "{}", message);
 }
 
 #[test]
@@ -2212,6 +2390,76 @@ fn a_proof_that_needs_another_way_to_look_for_it() {
   }
   if placed { out } else { out + [name] }
 }"#,
+    );
+}
+
+#[test]
+fn items_that_may_be_missing_in_clauses() {
+    proves_unless(
+        "\
+struct Section {
+  name: String
+  parent: Int?
+}
+predicate above(sections: [Section]) {
+  forall i in 0..len(sections): sections[i].parent == nil or 0 <= sections[i].parent and sections[i].parent < i
+}
+fn parent(sections: [Section], at: Int) -> Int?
+  requires above(sections) and 0 <= at and at < len(sections)
+  ensures result == nil or 0 <= result and result < at
+{
+  sections[at].parent
+}
+fn boss(bosses: [String: String?], k: String) -> String
+  requires forall b in keys(bosses): bosses[b] == nil or bosses[b] in bosses
+  requires k in bosses and bosses[k] != nil
+  requires bosses[k] != \"root\"
+  ensures result in bosses and result != \"root\"
+{
+  let boss = bosses[k]
+  if boss == nil { return \"\" }
+  boss
+}",
+        &[
+            ("sections[i].parent < i", "sections[i].parent <= i", Code::E404, 10),
+            ("  requires bosses[k] != \"root\"\n", "", Code::E404, 17),
+            ("or bosses[b] in bosses", "or bosses[b] != b", Code::E404, 18),
+        ],
+    );
+}
+
+#[test]
+fn changing_what_may_be_missing_in_proofs() {
+    // The loop only changes `now` when it is there, so it is there after it if it was before.
+    proves_unless(
+        "\
+struct Lot {
+  name: String
+  bids: [Int]
+  last: Int?
+}
+fn bid(lot: Lot?, amounts: [Int]) -> Lot?
+  ensures (result == nil) == (lot == nil)
+  ensures lot == nil or result == nil or result.name == lot.name
+  ensures lot == nil or result == nil or len(result.bids) == len(lot.bids) + len(amounts)
+{
+  var now = lot
+  for i, a in amounts
+    invariant now == nil or lot == nil or now.name == lot.name
+    invariant now == nil or lot == nil or len(now.bids) == len(lot.bids) + i
+  {
+    if now != nil {
+      now.bids = now.bids + [a]
+      now.last = a
+      assert now.last == a
+    }
+  }
+  now
+}",
+        &[
+            ("now.last = a\n      assert now.last == a\n", "now.name = \"\"\n", Code::E406, 13),
+            ("now.last = a\n      assert now.last == a\n", "if a == 3 { now = nil }\n", Code::E404, 7),
+        ],
     );
 }
 

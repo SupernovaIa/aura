@@ -1309,6 +1309,27 @@ fn text_facts_are_true() {
         if int_in(&text).is_some() {
             assert!(float_in(&text).is_some());
         }
+        let mut number = |most| -> String {
+            (0..random.below(most)).map(|_| random.pick(&["-", "a", "0", "0", "1", "5", "9", "9"])).collect()
+        };
+        for text in [number(4), number(22)] {
+            // `texts::digits`.
+            let characters: Vec<String> = split(&text, "");
+            let digit = |c: &String| "0" <= c.as_str() && c.as_str() <= "9";
+            let minus = characters.first().is_some_and(|c| c == "-");
+            if let Some(n) = int_in(&text) {
+                assert!(!characters.is_empty());
+                assert!(n >= 0 || minus && characters.len() >= 2);
+                assert!(n <= 0 || !minus);
+                assert!(characters[1..].iter().all(digit) && (minus || digit(&characters[0])));
+                if let Ok(count @ 1..=18) = u32::try_from(characters.len()) {
+                    assert!(-10i64.pow(count - 1) < n && n < 10i64.pow(count));
+                }
+            }
+            if (1..=18).contains(&characters.len()) && characters.iter().all(digit) {
+                assert!(int_in(&text).is_some_and(|n| n >= 0));
+            }
+        }
         let shift = random.below(64);
         let n = random.below(u64::MAX) as i64 >> shift;
         for n in [n, -n] {
@@ -1800,7 +1821,15 @@ fn mistakes_with_missing_values() {
         ("fn g(x: Int?) -> Int { x }", Code::E227, 2, 24),
         ("let xs: [Int]? = if f(1) == 1 { [1] } else { nil }\nprint xs[0]", Code::E227, 3, 7),
         ("let xs: [Int]? = if f(1) == 1 { [1] } else { nil }\nfor x in xs { }", Code::E227, 3, 10),
-        ("struct S {\n  n: Int\n}\nvar s: S? = S(n: 1)\ns.n = 3", Code::E227, 6, 1),
+        ("struct S {\n  n: Int\n}\nfn g(s: S?) {\n  var t = s\n  t.n = 3\n}", Code::E227, 7, 3),
+        ("var xs: [Int]? = [1]\nxs[{\n  xs = nil\n  0\n}] = 3", Code::E227, 3, 1),
+        ("struct S {\n  n: Int\n}\nvar s: S? = S(n: 1)\ns.n = {\n  s = nil\n  3\n}", Code::E227, 6, 1),
+        ("var xs: [[Int]?] = [[1]]\nxs[0][0] = 3", Code::E227, 3, 1),
+        ("let xs = [f(1)]\nassert xs[0] > 0", Code::E227, 3, 8),
+        ("let xs = [f(1)]\nassert xs[0] == nil or xs[1] > 0", Code::E227, 3, 24),
+        ("let xs = [f(1)]\nassert xs[0] != nil\nprint xs[0] + 1", Code::E227, 4, 7),
+        ("var xs = [f(1)]\nassert xs[0] != nil\nxs = [nil]\nassert xs[0] > 0", Code::E227, 5, 8),
+        ("let xs = [f(1), nil]\nvar i = 0\nassert xs[i] != nil\ni = 1\nassert xs[i] > 0", Code::E227, 6, 8),
         ("let x = 3\nprint x == nil", Code::E204, 3, 7),
         ("var x = nil\nx = 3", Code::E209, 3, 5),
         ("let x: Int? = \"a\"", Code::E209, 2, 15),
@@ -1818,6 +1847,8 @@ fn mistakes_with_missing_values() {
         let source = format!("{}{}", f, source);
         assert_eq!(located(&source), (code, line, column), "{}", source);
     }
+    let help = error("let xs: [Int?] = [nil]\nassert xs[0] > 0");
+    assert!(help.contains("`xs[0] == nil or ...`"), "{}", help);
     assert!(error("print [[1], nil]").contains("`[[Int]?]`"));
     assert!(error("print [1: \"a\", 2: nil]").contains("`[Int: String?]`"));
     assert!(error("let x: Int? = 1\nprint x ?? 0").contains("write `if x != nil { ... }`"));

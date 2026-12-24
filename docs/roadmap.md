@@ -230,6 +230,20 @@ Values that may be missing, designed in D35:
 - [x] Random programs with them, for the verifier and the VM, and others that use them without
       care, to look for a `nil` that the checker lets through
 
+A third trial, with three other agents and nine other programs:
+
+- [x] All nine worked, with 100 hidden inputs each. All of them used `T?` without being asked, and
+      nobody returned a `-1` for "not found"
+
+What the third trial missed:
+
+- [x] Counterexamples with real texts, and what the characters of a text say of its number (D36)
+- [x] Checking an item for `nil` in a clause: `xs[i] == nil or xs[i] > 0`
+- [x] Changing something inside a `T?` that has been checked
+- [x] `E408` about an `exists` that asks where the item is
+- [x] The gaps in the skill
+- [ ] Loops that never end, which `aura check` accepts. The three agents missed it
+
 ## Known problems
 
 - [ ] In the REPL, deep recursion inside nested blocks and expressions can
@@ -255,7 +269,7 @@ Things worth considering later, no commitment:
 - Faster lists of structs: copying one costs about ten times more than one of `Int`s, because
   each struct is on its own in memory
 - A limit on the lines of `input()`, so that counting them can't overflow for `--stops`
-- What `int` gives for a text of digits, in contracts: never negative without a `-`
+- Stopping the program with a message when its input is wrong
 - Files, and the arguments of the command
 - Joining strings where they are: `s = s + t` in a loop copies `s` each time
 - Knowing without an invariant that `xs[i] = v` keeps the length of `xs`

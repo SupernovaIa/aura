@@ -19,6 +19,7 @@ const TIMEOUT: u32 = 20_000;
 const WAYS: [&str; 4] = ["smt.case_split=0", "smt.qi.eager_threshold=20", "smt.random_seed=2", "smt.random_seed=3"];
 
 /// Is `goal` true whenever the declarations and facts in `script` hold?
+#[derive(Clone)]
 pub struct Question {
     /// SMT-LIB declarations and assertions, without the goal.
     pub script: String,
@@ -36,6 +37,9 @@ pub enum Answer {
     Refuted(Vec<String>),
     /// Z3 gave up.
     Unknown,
+    /// It can be false for Z3, but only with results that no function gives. Decided
+    /// by the verifier, never by Z3.
+    Impossible,
 }
 
 /// Ask every question. An `Err` is about Z3 itself, not about the program.
@@ -53,7 +57,7 @@ pub fn ask(questions: &[Question]) -> Result<Vec<Answer>, String> {
             Answer::Refuted(values) => {
                 name_texts(values, texts, questions[i].values.iter().map(|(_, string)| *string).collect())
             }
-            Answer::Unknown => true,
+            Answer::Unknown | Answer::Impossible => true,
         };
         if !fine {
             again.push(i);

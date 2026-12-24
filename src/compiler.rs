@@ -1273,6 +1273,8 @@ impl<'a> Compiler<'a> {
         let mut ty = self.lookup(name).ty;
         let mut places = Vec::new();
         for (i, step) in path.iter().enumerate() {
+            // What can be `nil` isn't here: the checker made sure.
+            ty = ty.sure();
             match step {
                 Step::Field(field) => {
                     let (k, inside) = field_of(ty, field);
@@ -1305,6 +1307,7 @@ impl<'a> Compiler<'a> {
         let mut outer = value;
         let mut taken = Vec::new();
         for (place, span) in places {
+            outer.ty = outer.ty.sure();
             let from = self.reg(outer, *span);
             let (place, item) = match (outer.ty, *place) {
                 (Type::Struct(of), Place::Field(k)) => {
@@ -1328,6 +1331,7 @@ impl<'a> Compiler<'a> {
             taken.push(Moved { outer, place, item });
             outer = item;
         }
+        outer.ty = outer.ty.sure();
         (outer, taken)
     }
 

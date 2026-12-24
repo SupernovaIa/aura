@@ -191,6 +191,11 @@ call (`text_facts`). A test checks those facts against the real functions
 with random strings. If the arguments are written in the program, the verifier
 calls the real function and uses its result.
 
+A counterexample can still give them results that they never give. So `verifier/texts.rs` asks again
+for each one, with a few texts and what the real functions give for them (D36). The texts come from the
+first counterexample: one that it takes for the number 1001 becomes `"1001"`, and one that it splits into
+`add` and `1001`, `"add 1001"`.
+
 When the solver gives up on a clause about lists or maps, Aura asks again with
 at most two items in each one, written out one by one. That proves nothing, but
 it often finds a case where the clause fails.

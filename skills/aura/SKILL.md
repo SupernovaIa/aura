@@ -175,9 +175,11 @@ The rules that matter:
   of an `and` or an `or`. A `requires at != nil` or an `assert` works too. There is nothing to unwrap.
 - Only names and their fields can be checked (`at`, `answer.steps`): first give a name to the result of
   a call or to an item of a list. Assigning to it, there or later in the same loop, asks for another check.
+  In a clause, items can be checked too: `xs[i] == nil or xs[i] > 0`.
 - A value for when it is missing: `let n = if at == nil { 0 } else { at }`.
-- `m[k]` gives a plain value and stops if `k` isn't there. A list or a struct with a `?` can't be changed in
-  place: check it, copy it into a `var`, change that and assign it back.
+- `m[k]` gives a plain value and stops if `k` isn't there. A `var` with a `?` can be changed in place
+  once it is checked: `if lot != nil { lot.price = 3 }`. An item with a `?` can't: copy it into a `var`,
+  check it, change it and assign it back.
 - `==` and `!=` take two values of the same type, or two numbers.
   `< <= > >=` take two numbers or two strings, ordered by Unicode number (`"Z" < "a"`).
 - `+` adds numbers, or joins two strings or two lists. Nothing converts automatically:
@@ -226,6 +228,8 @@ The rules that matter:
 - `print expr` is the only output. To put several things on a line, join them:
   `print name + ": " + str(n)`.
 - Strings have no index. For a character or a length, go through `split(s, "")`.
+- Inside a string, a quote is `\"`, a new line `\n`, a tab `\t` and a backslash `\\`. There are no others.
+- `return if c { a } else { b }` works: an `if` can go wherever a value goes.
 
 ## Contracts
 
@@ -287,6 +291,9 @@ fn first_half(xs: [Int]) -> [Int]
   solver. The same clause, written the same way, holds in the rest of the block until something in it changes.
 - `exists` is the hardest for the solver. If it gives up on one, say where the item is
   (`xs[at] == x`) instead of that it is somewhere.
+- About the number in a text, the solver knows what its characters say: with 6 of them it is under
+  1000000, without a `-` it isn't negative, and up to 18 digits always are an `Int`. For anything else,
+  check the number with an `if`.
 - When items move by a distance that isn't fixed, give it a name and say where each one is now
   before asking for more: `let shift = first + 1 - next`, and then
   `assert forall k in next..len(old): new[k + shift] == old[k]`.
@@ -332,7 +339,8 @@ For each report, decide which it is:
 - They can't happen: say why in the loop's `invariant` or the callee's `ensures`.
 
 An overflow is reported wherever nothing limits the numbers. Fix it where the numbers come
-from outside; in a small script, it is fine to leave it and say so. Don't add limits
+from outside; in a small script, it is fine to leave it and say so. The same goes for a report about
+input that you were promised won't come, such as a line with fewer parts. Don't add limits
 that aren't true just to silence it.
 
 ## Mistakes to avoid

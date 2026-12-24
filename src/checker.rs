@@ -131,12 +131,21 @@ struct Binding {
     id: usize,
 }
 
-/// A variable, or a field somewhere inside it: `answer.steps`.
-type Place = (usize, Vec<String>);
+/// A variable, or something inside it: `answer.steps`.
+type Place = (usize, Vec<Part>);
+
+#[derive(Clone, PartialEq)]
+enum Part {
+    Field(String),
+    /// `[index]`, only in clauses: how it is written, and the names in it. The same index
+    /// is the same item until one of them changes.
+    Item(String, Vec<usize>),
+}
 
 /// Whether what happens to `changed` also happens to `place`.
 fn is_inside(place: &Place, changed: &Place) -> bool {
-    place.0 == changed.0 && place.1.starts_with(&changed.1)
+    let index = |part: &Part| matches!(part, Part::Item(_, names) if names.contains(&changed.0));
+    place.0 == changed.0 && place.1.starts_with(&changed.1) || place.1.iter().any(index)
 }
 
 /// A global binding that already exists, from earlier REPL inputs.
@@ -377,20 +386,30 @@ impl Checker {
     /// A clause that holds from here on.
     fn fact(&mut self, clause: &Expr, what: &str) {
         self.clause(clause, what);
+        self.in_clause = true;
         let sure = self.says(clause, true);
+        self.in_clause = false;
         self.sure.extend(sure);
     }
 
     // --- What isn't `nil` (D35) ---
 
-    /// The variable or field that an expression is, if it is only that.
+    /// The variable or field that an expression is, if it is only that. In a clause, where
+    /// nothing changes, an item too.
     fn place_of(&self, expr: &Expr) -> Option<Place> {
         match &expr.bare().kind {
             ExprKind::Variable(name) => Some((self.lookup(name)?.id, Vec::new())),
             ExprKind::Field { value, field } => {
                 let (id, mut fields) = self.place_of(value)?;
-                fields.push(field.name.clone());
+                fields.push(Part::Field(field.name.clone()));
                 Some((id, fields))
+            }
+            ExprKind::Index { list, index } if self.in_clause => {
+                let (id, mut parts) = self.place_of(list)?;
+                let names = contract::names(index).into_iter();
+                let names: Option<Vec<usize>> = names.map(|name| Some(self.lookup(name)?.id)).collect();
+                parts.push(Part::Item(contract::text(index), names?));
+                Some((id, parts))
             }
             _ => None,
         }
@@ -458,7 +477,7 @@ impl Checker {
         parts.iter().for_each(|part| changes(part, &mut found));
         for (name, fields) in found {
             if let Some(binding) = self.lookup(name) {
-                self.forget((binding.id, fields.iter().map(|field| field.name.clone()).collect()));
+                self.forget((binding.id, fields.iter().map(|field| Part::Field(field.name.clone())).collect()));
             }
         }
     }
@@ -496,9 +515,16 @@ impl Checker {
                 let name = contract::text(value);
                 (
                     format!("'{}' can be `nil`, and here it has to be {}", name, needed),
-                    format!("check it first: `if {} != nil {{ ... }}`", name),
+                    match self.in_clause {
+                        true => format!("say in the clause what happens then: `{name} == nil or ...`, or `{name} != nil and ...`"),
+                        false => format!("check it first: `if {} != nil {{ ... }}`", name),
+                    },
                 )
             }
+            None if self.in_clause => (
+                format!("This can be `nil`, and here it has to be {}", needed),
+                "give it a name with a `predicate`: `predicate good(x: Int?) { x == nil or x > 0 }`".to_string(),
+            ),
             None => (
                 format!("This can be `nil`, and here it has to be {}", needed),
                 "give it a name and check it: `let x = ...`, and then `if x != nil { ... }`".to_string(),
@@ -835,7 +861,8 @@ impl Checker {
             }
             ExprKind::Index { list, index } => {
                 let list_ty = self.sure(list);
-                self.place(list_ty, index, list.span)
+                let ty = self.place(list_ty, index, list.span);
+                self.read(expr, ty)
             }
             ExprKind::Slice { list, start, end } => {
                 let list_ty = self.typed(list, true, inside);
@@ -1516,16 +1543,27 @@ impl Checker {
         // The fields before the first index.
         let mut fields = Vec::new();
         let mut in_item = false;
+        // What can't be `nil` when the value gets there, and how it is written.
+        let mut needed: Vec<(Place, String)> = Vec::new();
+        let mut text = name.to_string();
         for step in path {
             if let Ty::Maybe(sure) = ty {
-                let message = "What is inside something that can be `nil` can't be changed in place";
-                self.error(Diagnostic::new(Code::E227, span, message).with_help(
-                    "when it isn't `nil`, copy it into a `var`, change the copy and assign it back",
-                ));
+                match variable {
+                    Some(variable) if !in_item => needed.push(((variable.id, fields.clone()), text.clone())),
+                    _ => {
+                        let message = "What is inside an item that can be `nil` can't be changed in place";
+                        self.error(Diagnostic::new(Code::E227, span, message).with_help(
+                            "copy the item into a `var`, and when it isn't `nil`, change the copy and assign it back",
+                        ));
+                    }
+                }
                 ty = (*sure).into();
             }
+            if let Step::Field(field) = step {
+                text.push_str(&format!(".{}", field.name));
+            }
             match step {
-                Step::Field(field) if !in_item => fields.push(field.name.clone()),
+                Step::Field(field) if !in_item => fields.push(Part::Field(field.name.clone())),
                 _ => in_item = true,
             }
             ty = match step {
@@ -1534,6 +1572,12 @@ impl Checker {
             };
         }
         let found = self.typed(value, true, ty.written());
+        // After the value, which can have a block that changes it.
+        if let Some((_, text)) = needed.iter().find(|(place, _)| !self.sure.contains(place)) {
+            let message = format!("'{}' can be `nil`, and then there is nothing to change inside it", text);
+            let help = format!("check it first: `if {} != nil {{ ... }}`", text);
+            self.error(Diagnostic::new(Code::E227, span, message).with_help(help));
+        }
         if let Some(error) = self.immutable(name, variable, span) {
             self.error(error);
         } else if !self.fits(found, ty, value) {
