@@ -1842,6 +1842,26 @@ fn pay(b: Bank, from: Int, to: Int, n: Int) -> Bank
     rejects(&format!("{}fn f(n: Int)\n{{\n  assert P(x: n + 1, y: 0.0).x == n + 1\n}}", p), Code::E407, 7);
 }
 
+/// What a counterexample shows can have more than the clause talks about.
+#[test]
+fn a_clause_about_one_field_shows_all_of_them() {
+    for (ty, value, text) in [
+        ("Float", "-0.5", "-0.5"),
+        ("String", "\"hi\"", "\"hi\""),
+        ("[Int]", "[x]", "[1]"),
+        ("[String: Int]", "[\"a\": x]", "[\"a\": 1]"),
+        ("[String: Int]", "remove([\"a\": x], \"a\")", "[:]"),
+        ("[Int]", "sort([x])", "[1]"),
+        ("T", "T(y: x)", "T(y: 1)"),
+    ] {
+        let source = format!(
+            "struct S {{\n  n: Int\n  other: {ty}\n}}\nstruct T {{\n  y: Int\n}}\nfn f(x: Int) -> S\n  requires x == 1\n  ensures result.n == 0\n{{\n  S(n: x, other: {value})\n}}"
+        );
+        let message = rejects(&source, Code::E404, 10);
+        assert!(message.contains(&format!("(result = S(n: 1, other: {}))", text)), "{}", message);
+    }
+}
+
 #[test]
 fn a_loop_forgets_only_the_fields_it_changes() {
     proves_unless(

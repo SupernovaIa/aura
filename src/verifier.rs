@@ -1970,11 +1970,18 @@ impl<'a> Verifier<'a> {
         for fact in &self.state.facts {
             script.push_str(&format!("(assert {})\n", fact));
         }
-        let texts = declare_texts(&script, &goal);
-        let structs = declare_structs(self.structs, |name| script.contains(name) || goal.contains(name));
+        // The values to show can have things that the goal doesn't: `result` when
+        // it is only about one of its fields.
+        let mut asked = goal.clone();
+        shown.iter().chain(&params).for_each(|(_, term)| {
+            asked.push(' ');
+            asked.push_str(&term.smt);
+        });
+        let texts = declare_texts(&script, &asked);
+        let structs = declare_structs(self.structs, |name| script.contains(name) || asked.contains(name));
         script.insert_str(0, &(structs + &texts));
         let mentions = |words: [&str; 2]| {
-            words.iter().any(|word| script.contains(word) || goal.contains(word))
+            words.iter().any(|word| script.contains(word) || asked.contains(word))
         };
         let maps = mentions(["(order ", "Map_"]);
         if maps || mentions(["(size ", "Seq_"]) {
