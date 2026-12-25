@@ -21,6 +21,7 @@
 //!
 //! The code at the top level is verified like the body of a function.
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -34,6 +35,7 @@ use crate::interpreter::Value;
 use crate::solver::{self, Answer, Question};
 
 mod ends;
+mod sums;
 mod texts;
 
 pub enum Failure {
@@ -63,6 +65,7 @@ pub fn verify(items: &[Expr], stops: bool) -> Result<(), Failure> {
         })
         .collect();
 
+    sums::start();
     let mut claims = Vec::new();
     let mut endings = Vec::new();
     for item in items {
@@ -112,20 +115,43 @@ fn smaller(
     questions: &[Question],
     answers: &mut [Answer],
 ) -> Result<HashMap<usize, (Question, Answer)>, Failure> {
+    let mut used = shorter(claims, questions, answers, FEW)?;
+    // Only a short list says something false of a sum (D38), and it may need more items.
+    used.extend(shorter(claims, questions, answers, SHOWN)?);
+    Ok(used)
+}
+
+/// The same, with this many items where the solver gave up.
+fn shorter(
+    claims: &[Claim],
+    questions: &[Question],
+    answers: &mut [Answer],
+    few: usize,
+) -> Result<HashMap<usize, (Question, Answer)>, Failure> {
     let mut again = Vec::new();
     let mut places = Vec::new();
     for (i, (claim, question)) in claims.iter().zip(questions).enumerate() {
         let terms = || claim.shown().map(|(_, term)| term);
         let collections = terms().any(|term| term.ty.is_collection());
-        let unknown = matches!(answers[i], Answer::Unknown) && !claim.collections.is_empty();
+        let sums = sums::has(&question.script);
+        if few > FEW && !(sums && matches!(answers[i], Answer::Unknown)) {
+            continue;
+        }
+        let unknown = matches!(answers[i], Answer::Unknown) && (sums || !claim.collections.is_empty());
         if !matches!(answers[i], Answer::Proven) && (collections || unknown) {
             // Where the solver gave up, very short ones may be within reach.
             let most = match answers[i] {
-                Answer::Unknown => FEW,
+                Answer::Unknown => few,
                 _ => SHOWN,
             };
             let near = claim.code != Code::E301;
             let mut question = question.clone();
+            if let Some(script) = sums::short(&question.script, &question.goal, most) {
+                question.script = script;
+                question.models = true;
+                // With the sums written out it is found soon or not at all.
+                question.effort /= 5;
+            }
             if let Answer::Unknown = answers[i] {
                 // Asked in every way already: this is another question, and a short one.
                 question.effort /= 2;
@@ -287,6 +313,7 @@ impl Claim {
                 .chain(self.calls.iter().flat_map(texts::Call::parts))
                 .map(|(part, ty)| (part, ty == Type::String))
                 .collect(),
+            models: !sums::has(&self.script),
             script: std::mem::take(&mut self.script),
             goal: std::mem::take(&mut self.goal),
         }
@@ -1462,6 +1489,38 @@ fn clause_facts(expr: &Expr, names: &dyn Fn(&str) -> Term, facts: &mut Vec<Strin
             let index = position(expr);
             clause_facts(body, &|name| inside(header, &over, &index, name).unwrap_or_else(|| names(name)), facts);
         }
+        ExprKind::Sum { value, header, condition } => {
+            clause_facts(&header.over, names, facts);
+            if let Some(end) = &header.end {
+                clause_facts(end, names, facts);
+            }
+            let over = formula(&header.over, names).1;
+            let index = position(expr);
+            let own = |name: &str| inside(header, &over, &index, name).unwrap_or_else(|| names(name));
+            for part in condition.as_deref().into_iter().chain([&**value]) {
+                clause_facts(part, &own, facts);
+            }
+            // With so few items there is nothing to find out.
+            let ends = match &header.end {
+                Some(end) => over.number().zip(formula(end, names).1.number()),
+                None => Some(0).zip(len(&over).number()),
+            };
+            if let Some((start, end)) = ends.filter(|(start, end)| end - start <= sums::WRITTEN as i128) {
+                let items = (start..end).map(|i| {
+                    let index = Term::new(i.to_string(), Type::Int);
+                    let own = |name: &str| inside(header, &over, &index, name).unwrap_or_else(|| names(name));
+                    let value = formula(value, &own).1.smt;
+                    match condition {
+                        Some(condition) => format!(" (ite {} {} 0)", formula(condition, &own).1.smt, value),
+                        None => format!(" {}", value),
+                    }
+                });
+                let sum = formula(expr, names).1.smt;
+                if !about_many(&[&sum]) {
+                    facts.push(format!("(= {} (+ 0{}))", sum, items.collect::<String>()));
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -2066,6 +2125,32 @@ fn own_formula(expr: &Expr, names: &dyn Fn(&str) -> Term) -> (String, Term) {
             };
             (works, Term::new(value, Type::Bool))
         }
+        ExprKind::Sum { value, header, condition } => {
+            let (mut works, over) = formula(&header.over, names);
+            let (start, end) = match &header.end {
+                Some(end) => {
+                    let (end_works, end) = formula(end, names);
+                    works = and(&works, &end_works);
+                    (over.smt.clone(), end.smt)
+                }
+                None => ("0".to_string(), size(&over.smt)),
+            };
+            let index = position(expr);
+            let own = |name: &str| inside(header, &over, &index, name).unwrap_or_else(|| names(name));
+            let (mut item_works, _) = formula(value, &own);
+            if let Some(condition) = condition {
+                let (condition_works, condition) = formula(condition, &own);
+                if item_works != "true" {
+                    item_works = format!("(or {} {})", not(&condition.smt), item_works);
+                }
+                item_works = and(&condition_works, &item_works);
+            }
+            if item_works != "true" {
+                let range = within(&start, &index.smt, &end);
+                works = and(&works, &format!("(forall (({} Int)) (=> {} {}))", index.smt, range, item_works));
+            }
+            (works, sums::value(value, header, condition.as_deref(), names))
+        }
         _ => unreachable!("the checker only lets formulas through (E401)"),
     }
 }
@@ -2359,6 +2444,11 @@ impl<'a> Verifier<'a> {
         let asked = asked.replace("(rejoin_ ", "(join_ ");
         let mut script = script.replace("(rejoin_ ", "(join_ ");
         script.push_str(&texts::number_facts(&script, goal));
+        // After the first line, which has the function that they may use.
+        let first = script.find('\n').map_or(0, |end| end + 1);
+        let (before, after) = sums::declare([&script, &asked]);
+        script.insert_str(first, &before);
+        script.push_str(&after);
         let texts = declare_texts(&script, &asked);
         let structs = declare_structs(self.structs, |name| script.contains(name) || asked.contains(name));
         let keys = declare_keys(|map| [&script, &asked, &structs].iter().any(|text| text.contains(map)));
@@ -2879,7 +2969,7 @@ impl<'a> Verifier<'a> {
                 let result = if name == "keys" { keys(&value) } else { len(&value) };
                 Some(self.checked("true".to_string(), result))
             }
-            ExprKind::Quantifier { .. } | ExprKind::Holds { .. } => unreachable!("only in contracts"),
+            ExprKind::Quantifier { .. } | ExprKind::Sum { .. } | ExprKind::Holds { .. } => unreachable!("only in contracts"),
             ExprKind::Assert(clause) => {
                 let names = self.visible();
                 self.claim(
@@ -3297,6 +3387,7 @@ pub fn changes<'a>(expr: &'a Expr, found: &mut Vec<(&'a str, Vec<&'a FieldName>)
         | ExprKind::Continue
         | ExprKind::Assert(_)
         | ExprKind::Quantifier { .. }
+        | ExprKind::Sum { .. }
         | ExprKind::Holds { .. }
         | ExprKind::Function(_)
         | ExprKind::Struct(_)

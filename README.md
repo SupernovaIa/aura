@@ -154,7 +154,7 @@ Full documentation lives in [`docs/`](docs/):
 
 ## Status
 
-Milestones 1 to 13 are complete: numbers, strings, booleans, `let` / `var`
+Milestones 1 to 14 are complete: numbers, strings, booleans, `let` / `var`
 bindings, `if` / `else` and `while` as expressions, loop invariants, typed
 functions with recursion, a static type checker that reports
 every type error before running, errors with stable codes and positions
@@ -165,7 +165,8 @@ program runs, a bytecode compiler and VM, lists with `for`, `forall` and
 Milestone 11 is native code, for Apple Silicon and x86-64. With milestone 12,
 `aura check --stops` finds where a program can stop with an error. Milestone 13 adds
 what the first programs written by agents missed: structs, predicates, remainders,
-sorting, slices, removing, values that may be missing and finding the loops that may never end.
+sorting, slices, removing, values that may be missing and finding the loops that may never end. Milestone 14
+adds sums to contracts.
 See the [roadmap](docs/roadmap.md) for details. Run the tests with
 `cargo test`.
 

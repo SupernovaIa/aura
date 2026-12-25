@@ -655,7 +655,7 @@ doesn't prove anything: it checks contracts as it runs.
 - Several clauses of each kind are fine, and all must hold. Every `requires`
   goes before the first `ensures`.
 - A clause is a `Bool` made of values, names, arithmetic, comparisons, `and`,
-  `or`, `not`, `in`, lists, maps, structs, `forall` and `exists` (below), predicates
+  `or`, `not`, `in`, lists, maps, structs, `forall`, `exists` and `sum` (below), predicates
   (below), and the functions that Aura brings, except `input`. It can't call other
   functions or contain `if`, `while` or blocks.
   Loop invariants follow the same rule.
@@ -761,6 +761,42 @@ fn insert(xs: [Int], at: Int, x: Int) -> [Int]
   xs[0..at] + [x] + xs[at..len(xs)]
 }
 ```
+
+`sum` adds up something of every item, or only of some. It is what promises that nothing is lost, or
+that a total is the right one. To count, add ones:
+
+```aura
+struct Lot {
+  item: String
+  units: Int
+}
+
+fn stock(lots: [Lot], item: String) -> Int
+  ensures result == sum(lot.units for lot in lots if lot.item == item)
+{
+  var units = 0
+  for i, lot in lots
+    invariant units == sum(lot.units for lot in lots[0..i] if lot.item == item)
+  {
+    if lot.item == item { units = units + lot.units }
+  }
+  units
+}
+
+fn arrive(lots: [Lot], lot: Lot) -> [Lot]
+  ensures sum(l.units for l in result) == sum(l.units for l in lots) + lot.units
+  ensures sum(1 for l in result if l.item == lot.item) > 0
+{
+  lots + [lot]
+}
+
+print stock(arrive([], Lot(item: "tea", units: 5)), "tea")  # 5
+```
+
+After `for` it takes the same as a `for` or a `forall`: `x in xs`, `i, x in xs` or `i in 0..n`. What it adds is
+an `Int`: not a `Float`, whose sum depends on the order. In the invariant of a loop, the sum so
+far goes over `xs[0..i]`. Like `forall`, it works only in contracts, invariants and asserts;
+elsewhere, `sum` is a name like any other.
 
 About `sort(xs)`, a clause can rely on this: it is in order, and it has the items of `xs`, each
 one as many times.

@@ -892,6 +892,30 @@ impl Checker {
                 self.scopes.pop();
                 Ty::Bool
             }
+            ExprKind::Sum { value, header, condition } => {
+                self.only_in_clauses("`sum`", span, "add them in a `for` loop, and use the `sum` in the function's `ensures`");
+                self.header(header, span);
+                let before = self.sure.clone();
+                if let Some(condition) = condition {
+                    let ty = self.sure(condition);
+                    self.expect_bool(ty, condition.span, "The `if` of a sum");
+                    let sure = self.says(condition, true);
+                    self.sure.extend(sure);
+                }
+                let ty = self.sure(value);
+                if !ty.fits(Ty::Int) {
+                    let help = match ty {
+                        Ty::Float => "the sum of some Floats depends on the order they are added in: compare each one instead",
+                        Ty::Bool => "to count the ones that meet a condition, write `sum(1 for x in xs if x > 0)`",
+                        _ => "say what to add of each one: `sum(e.amount for e in es)`",
+                    };
+                    let message = format!("A sum adds Ints, and this is {}", ty.a());
+                    self.error(Diagnostic::new(Code::E203, value.span, message).with_help(help));
+                }
+                self.sure = before;
+                self.scopes.pop();
+                Ty::Int
+            }
             ExprKind::For {
                 header,
                 invariants,

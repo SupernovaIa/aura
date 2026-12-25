@@ -517,6 +517,37 @@ impl Formatter {
                 self.next_line(&mut text, last, body, level + 1);
                 text + &self.expr(body, level + 1, (level + 1) * INDENT.len())
             }
+            ExprKind::Sum { value, header, condition } => {
+                if let Some(flat) = self.fitting(expr, col) {
+                    return flat;
+                }
+                let inner = (level + 1) * INDENT.len();
+                // What is inside, on a line of its own if it fits.
+                if !self.comment_in(expr.span)
+                    && let Some(flat) = self.flat(expr)
+                    && let Some(inside) = flat.strip_prefix("sum(").and_then(|rest| rest.strip_suffix(')'))
+                    && inner + width(inside) <= WIDTH
+                {
+                    return format!("sum(\n{}{}\n{})", indent(level + 1), inside, indent(level));
+                }
+                let mut text = "sum(".to_string();
+                self.next_line(&mut text, expr.span.start.line, value, level + 1);
+                text.push_str(&self.expr(value, level + 1, inner));
+                self.next_line(&mut text, value.span.end.line, &header.over, level + 1);
+                text.push_str(&self.header("for", header, level + 1, inner));
+                let mut last = header.end.as_ref().unwrap_or(&header.over).span.end.line;
+                if let Some(condition) = condition {
+                    self.next_line(&mut text, last, condition, level + 1);
+                    text.push_str(&self.prefixed("if ", condition, level + 1, inner));
+                    last = condition.span.end.line;
+                }
+                if expr.span.end.line > last {
+                    text.push_str(&self.trailing(last));
+                }
+                text.push('\n');
+                text.push_str(&self.comments_before(expr.span.end, level + 1));
+                text + &indent(level) + ")"
+            }
             ExprKind::Assign { name, value } => {
                 self.prefixed(&format!("{} = ", name), value, level, col)
             }
@@ -653,6 +684,13 @@ impl Formatter {
             }
             ExprKind::Quantifier { all, header, body } => {
                 format!("{}: {}", self.flat_header(quantifier(*all), header)?, self.flat(body)?)
+            }
+            ExprKind::Sum { value, header, condition } => {
+                let condition = match condition {
+                    Some(condition) => format!(" if {}", self.flat(condition)?),
+                    None => String::new(),
+                };
+                format!("sum({} {}{})", self.flat(value)?, self.flat_header("for", header)?, condition)
             }
             ExprKind::List { items, .. } => {
                 if self.comment_in(expr.span) {

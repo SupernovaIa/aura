@@ -88,7 +88,7 @@ primary     = INT | FLOAT | STRING | IDENT
             | call | new
             | "(" expression ")"
             | list | map | block | if | while | for
-            | quantifier ;                      -- only in contracts
+            | quantifier | sum ;                -- only in contracts
 
 call        = IDENT "(" elements ")" ;              -- a function or a predicate
 new         = IDENT "(" NEWLINE* field ( NEWLINE* "," NEWLINE* field )*
@@ -107,6 +107,8 @@ if          = "if" expression block ( NEWLINE* "else" ( if | block ) )? ;
 while       = "while" expression ( NEWLINE* invariants )? block ;
 for         = "for" each ( NEWLINE* invariants )? block ;
 quantifier  = ( "forall" | "exists" ) each ":" NEWLINE* expression ;
+sum         = "sum" "(" NEWLINE* expression NEWLINE* "for" each NEWLINE*
+              ( "if" expression NEWLINE* )? ")" ;
 each        = IDENT ( "," IDENT )? "in" expression      -- a list
             | IDENT "in" expression ".." expression ;   -- a range
 invariants  = ( "invariant" expression NEWLINE* )+ ;
@@ -121,5 +123,7 @@ Binary operators are left-associative; unary operators are right-associative.
 `not` binds looser than comparisons, as in Python: `not a == b` is
 `not (a == b)`. The condition of a `forall` or an `exists` extends as far as it
 can. A `[` indexes only what comes before it on the same line.
+
+`sum` isn't a keyword: it is a sum when there is a `for` inside its parentheses, and otherwise a call (D38).
 
 In `sort(list, name)`, the second argument is the name of a field, not an expression (D31).

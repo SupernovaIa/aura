@@ -623,9 +623,25 @@ impl Parser {
                     let error = parser.error(Code::E104, "Only the fields of a struct go with their name");
                     return Err(error.with_help(help));
                 }
-                parser.expression()
+                let arg = parser.expression()?;
+                if parser.check(&Token::For) {
+                    return Err(parser.goes_through(of));
+                }
+                Ok(arg)
             })
         })
+    }
+
+    /// `len(x for x in xs)` and the like.
+    fn goes_through(&self, of: &str) -> Diagnostic {
+        let help = match of {
+            "len" | "count" => "to count in a contract, add ones: `sum(1 for x in xs if x > 0)`",
+            "all" => "in a contract, write `forall x in xs: x > 0`",
+            "any" => "in a contract, write `exists x in xs: x > 0`",
+            "max" | "min" => "in a contract, say that it is one of them and the highest: `exists x in xs: x == result` and `forall x in xs: x <= result`",
+            _ => "go through it with a `for` loop first",
+        };
+        self.error(Code::E104, "Only `sum` takes a `for` inside its parentheses").with_help(help)
     }
 
     /// `(a: 1, b: 2)`: the fields of a new struct.
@@ -848,6 +864,15 @@ impl Parser {
             Token::Nil => ExprKind::Nil,
             Token::Ident(name) if self.peek_at(1) == &Token::LParen => {
                 self.advance(); // name
+                if name == "sum" {
+                    let (before, end_before) = (self.pos, self.prev_end);
+                    if let Some(sum) = self.enclosing(true, Self::sum)? {
+                        return Ok(self.node(sum, start));
+                    }
+                    // A function with that name.
+                    self.pos = before;
+                    self.prev_end = end_before;
+                }
                 if let Some(ty) = self.struct_called(&name) {
                     let fields = self.fields(ty)?;
                     return Ok(self.node(ExprKind::New { ty, fields }, start));
@@ -899,6 +924,37 @@ impl Parser {
         };
         self.advance();
         Ok(self.node(kind, start))
+    }
+
+    /// `(value for x in list if condition)`, or `None` if it isn't one: only the `for` tells it
+    /// from a call.
+    fn sum(&mut self) -> Parsed<Option<ExprKind>> {
+        self.advance(); // '('
+        self.skip_newlines();
+        if self.check(&Token::RParen) || self.names_what_follows() {
+            return Ok(None);
+        }
+        let value = Box::new(self.expression()?);
+        self.skip_newlines();
+        if !self.check(&Token::For) {
+            return Ok(None);
+        }
+        self.advance();
+        let header = self.header("for")?;
+        self.skip_newlines();
+        let condition = if self.check(&Token::If) {
+            self.advance();
+            Some(Box::new(self.expression()?))
+        } else {
+            None
+        };
+        self.skip_newlines();
+        if self.check(&Token::For) || self.check(&Token::If) {
+            let help = "for a list of lists, put one sum inside another: `sum(sum(x for x in xs) for xs in lists)`; two conditions go with `and`";
+            return Err(self.error(Code::E104, "A sum has one `for` and one `if`").with_help(help));
+        }
+        self.expect(&Token::RParen, "Expected ')' after the sum")?;
+        Ok(Some(ExprKind::Sum { value, header, condition }))
     }
 
     /// `{ items }`

@@ -1,0 +1,71 @@
+# D38 — sums: promises about a whole list, with `sum(... for ... if ...)`
+
+struct Lot {
+  item: String
+  units: Int
+}
+
+# The units left of an item
+fn stock(lots: [Lot], item: String) -> Int
+  ensures result == sum(lot.units for lot in lots if lot.item == item)
+{
+  var units = 0
+  for i, lot in lots
+    invariant units == sum(lot.units for lot in lots[0..i] if lot.item == item)
+  {
+    if lot.item == item { units = units + lot.units }
+  }
+  units
+}
+
+# Takes units from the oldest lots: exactly as many as asked, and nothing of the other items
+fn take(lots: [Lot], item: String, units: Int) -> [Lot]
+  requires forall lot in lots: lot.units >= 0
+  requires 0 <= units and units <= sum(lot.units for lot in lots if lot.item == item)
+  ensures len(result) == len(lots)
+  ensures sum(l.units for l in result if l.item == item) == sum(
+    l.units for l in lots if l.item == item
+  ) - units
+  ensures forall i in 0..len(lots): lots[i].item == item or result[i] == lots[i]
+{
+  var after = lots
+  var missing = units
+  for i, lot in lots
+    invariant len(after) == len(lots) and missing >= 0
+    invariant forall k in i..len(lots): after[k] == lots[k]
+    invariant forall k in 0..i: lots[k].item == item or after[k] == lots[k]
+    invariant missing <= sum(l.units for l in lots[i..len(lots)] if l.item == item)
+    invariant sum(l.units for l in after if l.item == item) == sum(
+      l.units for l in lots if l.item == item
+    ) - units + missing
+  {
+    if lot.item == item {
+      let used = if lot.units < missing { lot.units } else { missing }
+      after[i].units = lot.units - used
+      missing = missing - used
+    }
+  }
+  after
+}
+
+let lots = [Lot(item: "tea", units: 5), Lot(item: "salt", units: 2), Lot(item: "tea", units: 4)]
+let left = take(lots, "tea", 6)
+print stock(left, "tea")   # 3
+print stock(left, "salt")  # 2
+
+# How many times each word comes: counting is adding ones
+fn count(words: [String]) -> [String: Int]
+  ensures forall word in keys(result): result[word] == sum(1 for other in words if other == word)
+  ensures forall word in words: word in result
+{
+  var times: [String: Int] = [:]
+  for i, word in words
+    invariant forall k in 0..i: words[k] in times
+    invariant forall one in keys(times): times[one] == sum(1 for w in words[0..i] if w == one)
+  {
+    times[word] = if word in times { times[word] + 1 } else { 1 }
+  }
+  times
+}
+
+print count(["a", "b", "a"])  # ["a": 2, "b": 1]

@@ -1875,3 +1875,99 @@ fn fmt_missing_values() {
     let expected = "struct S {\n  o: Int?\n}\n\nfn f(x: [Int?]?, m: [String: [Int]?]) -> Bool? {\n  nil\n}\n";
     assert_eq!(formatted(source), expected);
 }
+
+// --- Sums (D38) ---
+
+#[test]
+fn sums_as_they_run() {
+    output(
+        "\
+struct Lot {
+  item: String
+  units: Int?
+}
+predicate enough(xs: [Int], n: Int) { sum(x for x in xs) >= n }
+let xs = [1, 2, 3, 4]
+let lots = [Lot(item: \"tea\", units: 5), Lot(item: \"salt\", units: nil), Lot(item: \"tea\", units: 1)]
+let m = [\"a\": 1, \"b\": 5]
+assert sum(x for x in xs) == 10 and sum(1 for x in xs if x > 2) == 2 and sum(x for x in xs if x > 9) == 0
+assert sum(i * x for i, x in xs) == 20 and sum(xs[i] for i in 1..3) == 5 and sum(i for i in 3..0) == 0
+assert sum(x for x in xs[2..4]) == 7 and sum(m[k] for k in keys(m)) == 6
+assert sum(lot.units for lot in lots if lot.units != nil and lot.item == \"tea\") == 6
+assert sum(sum(y for y in xs if y < x) for x in xs) == 10
+assert forall n in 0..5: enough(xs[0..n], n)
+assert not enough(xs, 11) and (exists x in xs: sum(1 for y in xs if y < x) == 3)
+",
+    );
+    // Its Ints have no limits, as in any clause, and its names hide the ones outside.
+    output("let x = 5\nlet big = 9223372036854775807\nassert sum(big for x in 0..4) == big * 4 and x == 5");
+    assert_eq!(located("assert sum(x for x in [1, 2]) == 4"), (Code::E407, 1, 8));
+    assert_eq!(located("let xs = [1]\nassert sum(xs[i] for i in 0..2) == 1"), (Code::E306, 2, 15));
+    let program = "fn f(xs: [Int]) -> Int\n  ensures result == sum(x for x in xs)\n{\n  xs[0]\n}\nprint f([4])\nprint f([4, 1])";
+    assert_eq!(located(program), (Code::E404, 2, 11));
+}
+
+#[test]
+fn sum_mistakes() {
+    for (source, code, column) in [
+        ("print sum(x for x in xs)", Code::E409, 7),
+        ("if sum(x for x in xs) > 1 { print 1 }", Code::E409, 4),
+        ("assert sum(xs) == 3", Code::E212, 8),
+        ("assert sum(x for x in xs)", Code::E205, 8),
+        ("assert sum(x > 1 for x in xs) == 1", Code::E203, 12),
+        ("assert sum(x for x in [1.5]) == 1", Code::E203, 12),
+        ("assert sum(x for x in xs if x) == 1", Code::E205, 29),
+        ("assert sum(x for x in ms) == 1", Code::E227, 12),
+        ("assert sum(y for x in xs) == 1", Code::E201, 12),
+        ("assert sum(x for x in xs) == x", Code::E201, 30),
+        ("assert sum(x for x in xs for y in xs) == 1", Code::E104, 26),
+        ("assert sum(x for x in xs if x > 1 if x < 3) == 1", Code::E104, 35),
+        ("assert sum(x for x in xs, 1) == 1", Code::E105, 25),
+        ("assert count(x for x in xs) == 1", Code::E104, 16),
+        ("assert len(x for x in xs) == 1", Code::E104, 14),
+        ("assert sum(if x > 1 { 1 } else { 0 } for x in xs) == 1", Code::E401, 12),
+    ] {
+        let source = format!("let xs = [1, 2]\nlet ms: [Int?] = [1]\n{}", source);
+        assert_eq!(located(&source), (code, 3, column), "{}", source);
+    }
+    let help = |source: &str| diagnostics(source).remove(0).help.unwrap_or_default();
+    assert!(help("assert sum([1]) == 1").contains("`sum(x for x in xs)`"));
+    assert!(help("assert len(x for x in [1]) == 1").contains("`sum(1 for x in xs if x > 0)`"));
+}
+
+#[test]
+fn sum_is_still_a_free_name() {
+    let program = "fn sum(xs: [Int], from: Int) -> Int {\n  var sum = from\n  for x in xs { sum = sum + x }\n  sum\n}\nprint sum([1, 2], 3)\nprint sum(\n  [1],\n  2,\n)";
+    assert_eq!(output(program), "6\n3\n");
+    assert_eq!(output("struct P {\n  sum: Int\n}\nlet p = P(sum: 1)\nprint p.sum"), "1\n");
+}
+
+#[test]
+fn fmt_sums() {
+    let source = "let xs=[1]\nassert  sum( x*2  for  x  in xs   if x>0 )==2\nassert sum(1 for i in 0..len( xs )) == 1\n";
+    let expected = "let xs = [1]\nassert sum(x * 2 for x in xs if x > 0) == 2\nassert sum(1 for i in 0..len(xs)) == 1\n";
+    assert_eq!(formatted(source), expected);
+    let long = "one_long_item";
+    let source = format!("let units = [1]\nassert sum({0} for {0} in units if {0} > 0) == sum({0} for {0} in units if {0} > 1)\n", long);
+    let expected = format!(
+        "let units = [1]\nassert sum({0} for {0} in units if {0} > 0) == sum(\n  {0} for {0} in units if {0} > 1\n)\n",
+        long
+    );
+    assert_eq!(formatted(&source), expected);
+    let source = "let xs = [1]\nassert sum(x * 1 # one\n  for x in xs # two\n  # three\n  if x > 0 # four\n  # five\n) == 1\n";
+    let expected = "let xs = [1]\nassert sum(\n  x * 1        # one\n  for x in xs  # two\n  # three\n  if x > 0  # four\n  # five\n) == 1\n";
+    assert_eq!(formatted(source), expected);
+    // It is in the comparison of what the program says before and after.
+    let shape = |source: &str| {
+        let tokens = crate::Lexer::new(source).tokenize().unwrap();
+        crate::fmt::shape(&crate::Parser::new(tokens).parse().unwrap())
+    };
+    assert_ne!(shape("assert sum(x for x in [1]) == 1"), shape("assert sum(x for x in [1] if x > 0) == 1"));
+}
+
+#[test]
+fn a_sum_can_go_on_in_the_next_line_of_the_repl() {
+    assert!(more("assert sum(x\n"));
+    assert!(more("assert sum(x for x in [1]\n"));
+    assert!(!more("assert sum(x for x in [1]) == 1\n"));
+}

@@ -30,6 +30,10 @@ pub struct Question {
     pub goal: String,
     /// How much work it is worth.
     pub effort: u32,
+    /// Whether to look for a case that meets every `forall` (Z3's `mbqi`) from the start. With
+    /// facts that it can't meet, such as the ones of sums (D38), it mostly takes a long time,
+    /// so only the other ways do it, with less work.
+    pub models: bool,
     /// The terms to evaluate in a counterexample, and whether each one is a
     /// string.
     pub values: Vec<(String, bool)>,
@@ -81,6 +85,7 @@ fn with_strings(question: &Question) -> Question {
         script: format!("(define-fun text_ ((t String)) Bool true)\n{}", question.script),
         goal: question.goal.clone(),
         effort: question.effort,
+        models: question.models,
         values: question.values.clone(),
     }
 }
@@ -123,7 +128,7 @@ fn without_texts(question: &Question) -> (Question, Vec<String>) {
             values.extend(names.into_iter().map(|name| (name, true)));
         }
     }
-    (Question { script: before + &script, goal, values, effort: question.effort }, texts)
+    (Question { script: before + &script, goal, values, effort: question.effort, models: question.models }, texts)
 }
 
 /// A string as its place in the order. The empty one is the first, 0.
@@ -347,11 +352,12 @@ fn ask_z3(questions: &[&Question], way: Option<&str>) -> Result<Vec<Option<Answe
     }
     let mut script = String::new();
     for question in questions {
-        // Each one starts from nothing, so answers don't depend on the rest.
+        // Each one starts from nothing, so answers don't depend on the rest. `reset` keeps the
+        // options, so they are always given.
         script.push_str(&format!(
-            "(reset)\n(echo \"@question\")\n(set-option :rlimit {})\n(set-option :timeout {})\n{}(assert (not {}))\n(check-sat)\n",
+            "(reset)\n(echo \"@question\")\n(set-option :rlimit {})\n(set-option :timeout {})\n(set-option :smt.auto_config {models})\n(set-option :smt.mbqi {models})\n{}(assert (not {}))\n(check-sat)\n",
             if way.is_some() { question.effort / 5 } else { question.effort },
-            TIMEOUT, question.script, question.goal
+            TIMEOUT, question.script, question.goal, models = question.models || way.is_some()
         ));
         if !question.values.is_empty() {
             let terms: Vec<&str> = question.values.iter().map(|(term, _)| term.as_str()).collect();
@@ -569,6 +575,7 @@ mod tests {
             script: script.to_string(),
             goal: goal.to_string(),
             effort: EFFORT,
+            models: true,
             values: vec![("x".to_string(), false)],
         }
     }

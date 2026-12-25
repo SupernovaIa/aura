@@ -2804,3 +2804,565 @@ fn random_loops_that_are_proven_to_end_do() {
     println!("{} proven, {} that end without a proof, {} that don't end", proven, unsure, endless);
     assert!(proven > 0 && endless > 0);
 }
+
+// --- Sums (D38) ---
+
+#[test]
+fn sums_in_loops() {
+    proves_unless(
+        "\
+struct Lot {
+  item: String
+  units: Int
+}
+fn units_in_stock(lots: [Lot], item: String) -> Int
+  ensures result == sum(lot.units for lot in lots if lot.item == item)
+{
+  var total = 0
+  for i, lot in lots
+    invariant total == sum(lots[k].units for k in 0..i if lots[k].item == item)
+  {
+    if lot.item == item { total = total + lot.units }
+  }
+  total
+}
+",
+        &[
+            ("if lot.item == item { total", "if true { total", Code::E406, 10),
+            ("total + lot.units }", "total + lot.units + 1 }", Code::E406, 10),
+            ("total = 0", "total = 1", Code::E406, 10),
+            ("  total\n}", "  total + 1\n}", Code::E404, 6),
+        ],
+    );
+}
+
+#[test]
+fn a_sum_after_changing_one_item() {
+    proves_unless(
+        "\
+struct Lot {
+  item: String
+  units: Int
+}
+fn take(lots: [Lot], item: String, qty: Int) -> [Lot]
+  requires forall lot in lots: lot.units >= 0
+  requires 0 <= qty and qty <= sum(lot.units for lot in lots if lot.item == item)
+  ensures len(result) == len(lots)
+  ensures sum(lot.units for lot in result if lot.item == item) == sum(lot.units for lot in lots if lot.item == item) - qty
+{
+  var left = qty
+  var after = lots
+  for i, lot in lots
+    invariant len(after) == len(lots)
+    invariant forall k in i..len(lots): after[k] == lots[k]
+    invariant 0 <= left
+    invariant sum(l.units for l in after if l.item == item) == sum(l.units for l in lots if l.item == item) - (qty - left)
+    invariant left == 0 or sum(after[k].units for k in 0..i if after[k].item == item) == 0
+  {
+    if lot.item == item {
+      let used = if lot.units < left { lot.units } else { left }
+      after[i].units = lot.units - used
+      left = left - used
+    }
+  }
+  after
+}
+",
+        &[
+            ("if lot.item == item {", "if true {", Code::E406, 17),
+            ("left = left - used", "left = 0", Code::E406, 17),
+            ("0 <= qty and qty <=", "0 <= qty and 0 <=", Code::E404, 9),
+        ],
+    );
+}
+
+#[test]
+fn a_sum_after_adding_one_item() {
+    proves_unless(
+        "\
+struct Lot {
+  item: String
+  units: Int
+}
+fn arrive(lots: [Lot], item: String, units: Int) -> [Lot]
+  ensures sum(lot.units for lot in result if lot.item == item) == units + sum(lot.units for lot in lots if lot.item == item)
+  ensures forall lot in lots: lot.item == item or sum(l.units for l in result if l.item == lot.item) == sum(l.units for l in lots if l.item == lot.item)
+{
+  lots + [Lot(item: item, units: units)]
+}
+",
+        &[
+            ("lots + [Lot(item: item, units: units)]", "lots + [Lot(item: item, units: units + 1)]", Code::E404, 6),
+            ("lots + [Lot(item: item, units: units)]", "lots + [Lot(item: item, units: 0)]", Code::E404, 6),
+        ],
+    );
+}
+
+#[test]
+fn sums_inside_a_forall() {
+    proves_unless(
+        "\
+struct Tool {
+  holder: String?
+  queue: [String]
+}
+predicate has_room(tools: [Tool], who: String, slots: Int) {
+  sum(1 for tool in tools if tool.holder == who) < slots
+}
+fn has(tools: [Tool], who: String) -> Int
+  ensures result == sum(1 for tool in tools if tool.holder == who)
+{
+  var n = 0
+  for i, tool in tools
+    invariant n == sum(1 for k in 0..i if tools[k].holder == who)
+  {
+    if tool.holder == who { n = n + 1 }
+  }
+  n
+}
+fn share_out(tools: [Tool], slots: Int) -> [Tool]
+  ensures len(result) == len(tools)
+  ensures forall tool in result: tool.holder != nil or forall who in tool.queue: not has_room(result, who, slots)
+{
+  var after = tools
+  for i, tool in tools
+    invariant len(after) == len(tools)
+    invariant forall k in i..len(tools): after[k] == tools[k]
+    invariant forall k in 0..i: after[k].holder != nil or forall who in after[k].queue: not has_room(after, who, slots)
+  {
+    if tool.holder == nil {
+      for j, who in tool.queue
+        invariant after[i] == tool
+        invariant forall q in 0..j: not has_room(after, tool.queue[q], slots)
+        invariant len(after) == len(tools)
+        invariant forall k in i..len(tools): after[k] == tools[k]
+        invariant forall k in 0..i: after[k].holder != nil or forall who in after[k].queue: not has_room(after, who, slots)
+      {
+        if has(after, who) < slots {
+          after[i].holder = who
+          break
+        }
+      }
+    }
+  }
+  after
+}
+",
+        &[
+            ("if tool.holder == who { n", "if tool.holder != nil { n", Code::E406, 13),
+            ("has(after, who) < slots", "has(after, who) + 1 < slots", Code::E406, 32),
+            ("has(after, who) < slots", "has(tools, who) < slots", Code::E406, 32),
+        ],
+    );
+}
+
+#[test]
+fn sums_of_lists_of_lists_maps_and_ranges() {
+    proves_unless(
+        "\
+fn total(xs: [Int]) -> Int
+  ensures result == sum(x for x in xs)
+{
+  var t = 0
+  for i, x in xs
+    invariant t == sum(x for x in xs[0..i])
+  {
+    t = t + x
+  }
+  t
+}
+fn all_of(lists: [[Int]]) -> Int
+  ensures result == sum(sum(x for x in xs) for xs in lists)
+{
+  var t = 0
+  for i, xs in lists
+    invariant t == sum(sum(x for x in lists[k]) for k in 0..i)
+  {
+    t = t + total(xs)
+  }
+  t
+}
+fn count(words: [String]) -> [String: Int]
+  ensures sum(result[w] for w in keys(result)) == len(words)
+{
+  var m: [String: Int] = [:]
+  for i, w in words
+    invariant sum(m[k] for k in keys(m)) == i
+  {
+    m[w] = if w in m { m[w] + 1 } else { 1 }
+  }
+  m
+}
+fn how_many(words: [String]) -> [String: Int]
+  ensures forall w in keys(result): result[w] == sum(1 for other in words if other == w)
+{
+  var m: [String: Int] = [:]
+  for i, w in words
+    invariant forall j in 0..i: words[j] in m
+    invariant forall k in keys(m): m[k] == sum(1 for j in 0..i if words[j] == k)
+  {
+    m[w] = if w in m { m[w] + 1 } else { 1 }
+  }
+  m
+}
+fn triangle(n: Int) -> Int
+  requires n >= 0
+  ensures result == sum(k for k in 0..n + 1)
+{
+  var t = 0
+  var i = 0
+  while i < n
+    invariant 0 <= i and i <= n
+    invariant t == sum(k for k in 0..i + 1) and t * 2 == i * (i + 1)
+  {
+    i = i + 1
+    t = t + i
+  }
+  assert t == n * (n + 1) // 2
+  t
+}
+",
+        &[
+            ("t = t + total(xs)", "t = t + len(xs)", Code::E406, 17),
+            ("t = t + x\n", "t = t + 1\n", Code::E406, 6),
+            ("i = i + 1\n    t = t + i", "t = t + i\n    i = i + 1", Code::E406, 54),
+            ("assert t == n * (n + 1) // 2", "assert t == n * n", Code::E407, 59),
+        ],
+    );
+}
+
+#[test]
+fn the_same_sum_written_in_two_ways() {
+    proves_unless(
+        "\
+struct Lot {
+  item: String
+  units: Int
+}
+fn stock(lots: [Lot], item: String) -> Int
+  ensures result == sum(lot.units for lot in lots if lot.item == item and lot.units > 0)
+{
+  var t = 0
+  for i, lot in lots
+    invariant t == sum(lots[k].units for k in 0..i if 0 < lots[k].units and item == lots[k].item)
+  {
+    if lot.units > 0 and lot.item == item { t = t + lot.units }
+  }
+  t
+}
+fn most(lots: [Lot], item: String) -> Int
+  ensures result <= sum(lot.units for lot in lots if lot.units > 0)
+{
+  stock(lots, item)
+}
+",
+        &[
+            ("  stock(lots, item)", "  stock(lots, item) + 1", Code::E404, 17),
+            ("if lot.units > 0 and", "if lot.units > 1 and", Code::E406, 10),
+        ],
+    );
+}
+
+#[test]
+fn sums_after_every_operation() {
+    proves_unless(
+        "\
+struct Lot {
+  item: String
+  units: Int
+}
+struct Slot {
+  due: Int?
+}
+fn over(xs: [Int], limit: Int) -> Int
+  ensures result == sum(1 for x in xs if x > limit)
+{
+  var n = 0
+  for i, x in xs
+    invariant n == sum(1 for k in 0..i if xs[k] > limit)
+  {
+    if x > limit { n = n + 1 }
+  }
+  n
+}
+fn take_out(xs: [Int], at: Int) -> [Int]
+  requires 0 <= at and at < len(xs)
+  ensures sum(x for x in result) == sum(x for x in xs) - xs[at]
+{
+  remove(xs, at)
+}
+fn remove_if(lots: [Lot], at: Int) -> [Lot]
+  requires 0 <= at and at < len(lots)
+  ensures sum(l.units for l in result if l.item != \"tea\") == sum(l.units for l in lots if l.item != \"tea\") - lots[at].units or lots[at].item == \"tea\"
+{
+  remove(lots, at)
+}
+fn both(xs: [Int], ys: [Int]) -> [Int]
+  ensures sum(x for x in result) == sum(x for x in xs) + sum(x for x in ys)
+{
+  xs + ys
+}
+fn insert(xs: [Int], at: Int, x: Int) -> [Int]
+  requires 0 <= at and at <= len(xs)
+  ensures sum(y for y in result) == sum(y for y in xs) + x
+{
+  xs[0..at] + [x] + xs[at..len(xs)]
+}
+fn front(xs: [Int], x: Int) -> [Int]
+  ensures sum(y for y in result) == sum(y for y in xs) + x
+{
+  [x] + xs
+}
+fn slice(xs: [Int]) -> [Int]
+  requires len(xs) > 0
+  ensures sum(x for x in result) == sum(x for x in xs) - xs[0]
+{
+  xs[1..len(xs)]
+}
+fn halves(xs: [Int], at: Int) -> Int
+  requires 0 <= at and at <= len(xs)
+  ensures sum(x for x in xs) == sum(x for x in xs[0..at]) + sum(x for x in xs[at..len(xs)])
+{
+  0
+}
+fn in_order(xs: [Int]) -> [Int]
+  ensures sum(x for x in result) == sum(x for x in xs)
+{
+  sort(xs)
+}
+fn sort_by(lots: [Lot], item: String) -> [Lot]
+  ensures sum(l.units for l in result if l.item == item) == sum(l.units for l in lots if l.item == item)
+{
+  sort(lots, units)
+}
+fn map_remove(m: [String: Int], k: String) -> [String: Int]
+  requires k in m
+  ensures sum(result[x] for x in keys(result)) == sum(m[x] for x in keys(m)) - m[k]
+{
+  remove(m, k)
+}
+fn map_change(m: [String: Int], k: String, n: Int) -> [String: Int]
+  requires k in m
+  ensures sum(result[x] for x in keys(result)) == sum(m[x] for x in keys(m)) - m[k] + n
+{
+  var out = m
+  out[k] = n
+  out
+}
+fn backwards(xs: [Int]) -> Int
+  ensures result == sum(x for x in xs)
+{
+  var t = 0
+  var i = len(xs)
+  while i > 0
+    invariant 0 <= i and i <= len(xs)
+    invariant t == sum(xs[k] for k in i..len(xs))
+  {
+    i = i - 1
+    t = t + xs[i]
+  }
+  t
+}
+fn rest(xs: [Int]) -> Int
+  ensures result == sum(x for x in xs)
+{
+  var left = xs
+  var t = 0
+  while len(left) > 0
+    invariant t + sum(x for x in left) == sum(x for x in xs)
+  {
+    t = t + left[0]
+    left = remove(left, 0)
+  }
+  t
+}
+fn swap(xs: [Int], i: Int, j: Int) -> [Int]
+  requires 0 <= i and i < len(xs) and 0 <= j and j < len(xs)
+  ensures sum(x for x in result) == sum(x for x in xs)
+{
+  var out = xs
+  out[i] = xs[j]
+  assert sum(x for x in out) == sum(x for x in xs) - xs[i] + xs[j]
+  out[j] = xs[i]
+  out
+}
+fn two(lots: [Lot]) -> Int
+  ensures result == sum(l.units for l in lots)
+{
+  var tea = 0
+  var rest = 0
+  for i, l in lots
+    invariant tea == sum(lots[k].units for k in 0..i if lots[k].item == \"tea\")
+    invariant rest == sum(lots[k].units for k in 0..i if lots[k].item != \"tea\")
+    invariant tea + rest == sum(lots[k].units for k in 0..i)
+  {
+    if l.item == \"tea\" { tea = tea + l.units } else { rest = rest + l.units }
+  }
+  tea + rest
+}
+fn filter(xs: [Int]) -> [Int]
+  ensures sum(x for x in result) == sum(x for x in xs if x > 0)
+  ensures len(result) == sum(1 for x in xs if x > 0)
+{
+  var out: [Int] = []
+  for i, x in xs
+    invariant sum(y for y in out) == sum(xs[k] for k in 0..i if xs[k] > 0)
+    invariant len(out) == sum(1 for k in 0..i if xs[k] > 0)
+  {
+    if x > 0 { out = out + [x] }
+  }
+  out
+}
+fn some(xs: [Int]) -> Bool
+  ensures result == (sum(1 for x in xs if x == 0) > 0)
+{
+  for i, x in xs
+    invariant sum(1 for k in 0..i if xs[k] == 0) == 0
+  {
+    if x == 0 { return true }
+  }
+  false
+}
+fn at_most(lots: [Lot], item: String) -> Int
+  requires forall l in lots: l.units >= 0
+  ensures forall l in lots: l.item != item or l.units <= result
+  ensures result >= 0
+{
+  var t = 0
+  for i, l in lots
+    invariant t == sum(lots[k].units for k in 0..i if lots[k].item == item)
+  {
+    if l.item == item { t = t + l.units }
+  }
+  t
+}
+fn maybe(xs: [Slot]) -> Int
+  ensures result == sum(x.due for x in xs if x.due != nil)
+{
+  var t = 0
+  for i, x in xs
+    invariant t == sum(xs[k].due for k in 0..i if xs[k].due != nil)
+  {
+    let due = x.due
+    if due != nil { t = t + due }
+  }
+  t
+}
+fn literal(xs: [Int]) -> Int
+  ensures result == sum(1 for x in xs if x > 5)
+{
+  over(xs, 5)
+}
+assert sum(x for x in [1, 2]) == 3
+",
+        &[
+            ("  remove(xs, at)", "  remove(xs, 0)", Code::E404, 21),
+            ("  xs + ys\n", "  xs + ys + ys\n", Code::E404, 32),
+            ("[x] + xs[at..len(xs)]", "[x, x] + xs[at..len(xs)]", Code::E404, 38),
+            ("  xs[1..len(xs)]", "  xs[0..len(xs) - 1]", Code::E404, 49),
+            ("  remove(m, k)", "  m", Code::E404, 71),
+            ("  sort(lots, units)", "  sort(lots, units) + lots", Code::E404, 65),
+            ("  out[j] = xs[i]", "  out[j] = xs[j]", Code::E404, 112),
+            ("  over(xs, 5)", "  over(xs, 6)", Code::E404, 183),
+        ],
+    );
+}
+
+/// Random functions that change a list, with a random clause about sums.
+struct Adder {
+    random: Random,
+}
+
+impl Adder {
+    fn sum(&mut self, lists: &[&str]) -> String {
+        let value = self.random.pick(&["x", "x", "1", "0 - x", "x * 2", "x * x", "x % 2"]);
+        let condition = self.random.pick(&["", " if x > 0", " if x == b", " if x != b", " if x > b", " if x == 1 or x == b"]);
+        format!("sum({} for x in {}{})", value, self.random.pick(lists), condition)
+    }
+
+    fn clause(&mut self) -> String {
+        let lists = ["result", "xs", "xs", "xs[0..a]", "xs[a..len(xs)]", "xs[0..a + 1]"];
+        let mut clause = self.sum(&["result"]);
+        clause.push_str(&format!(" {} ", self.random.pick(&["==", "==", "<=", ">="])));
+        // Often the same sum before: if not, almost none would be true.
+        let before = clause[..clause.find(')').expect("it has a sum") + 1].replace("in result", "in xs");
+        clause.push_str(&if self.random.below(3) > 0 { before } else { self.sum(&lists) });
+        if self.random.below(4) == 0 {
+            clause.push_str(&format!(" + {}", self.sum(&lists)));
+        }
+        clause + self.random.pick(&["", "", " + b", " - xs[a]", " + b - xs[a]", " + 1", " + len(xs)"])
+    }
+
+    fn steps(&mut self) -> String {
+        let mut steps = String::new();
+        for _ in 0..1 + self.random.below(2) {
+            let step = self.random.pick(&[
+                "out[a] = b",
+                "out[a] = out[a] + 1",
+                "if xs[a] > b { out[a] = 0 }",
+                "out = out + [b]",
+                "out = [b] + out",
+                "out = xs + out",
+                "out = sort(out)",
+                "out = remove(out, a)",
+                "out = out[0..a]",
+                "out = out[a..len(out)]",
+                "out = out[0..a] + out[a + 1..len(out)]",
+            ]);
+            steps.push_str(&format!("  {}\n", step));
+        }
+        steps
+    }
+}
+
+/// What the solver is told of sums (D38) is written by hand, and with something false it would
+/// prove anything: no clause that it proves can be broken by any small input.
+/// `AURA_FUZZ=2000 AURA_SEED=7 cargo test random_sums -- --nocapture` runs more.
+#[test]
+fn random_sums_that_are_proven_are_true() {
+    let mut adder = Adder { random: Random::new(setting("AURA_SEED", 1)) };
+    let lists = ["[0]", "[1]", "[-2]", "[1, 1]", "[2, -1]", "[0, 3]", "[-1, 2, 1]", "[3, 0, -2]", "[1, 2, 3]", "[2, 2, 1, -3]"];
+    let calls: Vec<String> = lists
+        .iter()
+        .flat_map(|xs| (0..xs.split(',').count()).flat_map(move |a| (-2..=3).map(move |b| format!("f({}, {}, {})", a, b, xs))))
+        .collect();
+    let broken = |source: &str, step: usize| {
+        let mut interpreter = Interpreter::capturing();
+        assert!(crate::run(source, &mut interpreter).is_ok(), "{}", source);
+        // What stops the code itself isn't about the clause.
+        let breaks = |call: &&String| {
+            crate::run(call, &mut interpreter).is_err_and(|errors| matches!(errors[0].code, Code::E403 | Code::E404))
+        };
+        calls.iter().step_by(step).find(breaks).cloned()
+    };
+    let sources: Vec<String> = (0..setting("AURA_FUZZ", 16))
+        .map(|i| {
+            let steps = adder.steps();
+            let mut source = String::new();
+            // Most clauses are false, which takes a few calls to see: some of each.
+            for _ in 0..if i % 4 == 0 { 1 } else { 60 } {
+                source = format!(
+                    "fn f(a: Int, b: Int, xs: [Int]) -> [Int]\n  requires 0 <= a and a < len(xs)\n  ensures {}\n{{\n  var out = xs\n{}  out\n}}\n",
+                    adder.clause(),
+                    steps
+                );
+                if broken(&source, 9).is_none() {
+                    break;
+                }
+            }
+            source
+        })
+        .collect();
+    let said = check_all(&sources, |source| {
+        let found = verify(source);
+        let broken = broken(source, 1);
+        if let (true, Some(call)) = (found.is_empty(), &broken) {
+            panic!("it is proven, but {} breaks it:\n{}", call, source);
+        }
+        (found.first().map(|error| error.code), broken.is_none())
+    });
+    let count = |what: (Option<Code>, bool)| said.iter().filter(|said| **said == what).count();
+    let (proven, refuted) = (count((None, true)), count((Some(Code::E404), false)));
+    println!("{} proven and {} refuted, of {}", proven, refuted, said.len());
+    assert!(proven > 0 && refuted > 0);
+}

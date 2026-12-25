@@ -605,7 +605,7 @@ impl Interpreter {
                     }
                 }
             }
-            ExprKind::Quantifier { .. } | ExprKind::Holds { .. } => {
+            ExprKind::Quantifier { .. } | ExprKind::Sum { .. } | ExprKind::Holds { .. } => {
                 Err(internal(span, "This only works in a contract"))
             }
             ExprKind::For {

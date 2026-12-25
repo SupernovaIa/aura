@@ -212,6 +212,15 @@ the numbers of a counterexample back into strings with that order.
 `sorted_facts` and `removed_facts`. The facts only hold when the function works, so inside a
 clause they go behind that condition.
 
+Sums (D38) are in `verifier/sums.rs`. `value` takes out of each one what doesn't change from item to item, so
+the same sum of two lists is one function with two arguments, and `declare` writes down what is true
+of it. A question about sums goes first without looking for a case that fails (`models`), because
+with those facts it takes long and finds none. The other ways do look, with less work. For a case, `short` takes
+the facts away and writes every sum out, for lists of a few items.
+
+Z3 has loops of its own where it doesn't look at the time. If it says nothing for a while, `solver.rs` stops it,
+that question has no answer, and the rest go on in another process.
+
 With `aura check --stops` (D28), every operation that can stop the program is one more
 question, asked by `can_stop`. The facts it adds afterwards ("the sum fits in an `Int`")
 are there with or without the option. These questions get fewer steps from the solver than

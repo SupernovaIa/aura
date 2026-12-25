@@ -57,7 +57,7 @@ impl Call {
 /// Every call to `function` in a formula, once each, by what it gets. Not the ones about
 /// something bound inside the formula, such as the position of a `forall`: it returns
 /// whether there are none of those.
-fn calls_to<'a>(formula: &'a str, function: &str, found: &mut Vec<Vec<&'a str>>) -> bool {
+pub fn calls_to<'a>(formula: &'a str, function: &str, found: &mut Vec<Vec<&'a str>>) -> bool {
     let start = format!("({} ", function);
     let (mut seen, mut quotes, mut all) = (0, 0, true);
     for (at, _) in formula.match_indices(&start) {
@@ -84,7 +84,7 @@ fn calls_to<'a>(formula: &'a str, function: &str, found: &mut Vec<Vec<&'a str>>)
 }
 
 /// Where the first term of a formula ends.
-fn term_end(formula: &str) -> usize {
+pub fn term_end(formula: &str) -> usize {
     let (mut depth, mut quoted) = (0, false);
     for (i, c) in formula.char_indices() {
         match c {
@@ -100,7 +100,7 @@ fn term_end(formula: &str) -> usize {
     formula.len()
 }
 
-fn has_bound(term: &str) -> bool {
+pub fn has_bound(term: &str) -> bool {
     let mut words = term.split('"').step_by(2).flat_map(|part| part.split([' ', '(', ')']));
     words.any(|word| {
         let number = |rest: &str| rest.starts_with(|c: char| c.is_ascii_digit());

@@ -1,0 +1,45 @@
+# Every error shows a case that anyone can add up.
+struct Lot {
+  item: String
+  units: Int
+}
+
+fn stock(lots: [Lot], item: String) -> Int
+  ensures result == sum(lot.units for lot in lots if lot.item == item)
+{
+  var units = 0
+  for i, lot in lots
+    invariant units == sum(lot.units for lot in lots[0..i] if lot.item == item)
+  {
+    units = units + lot.units
+  }
+  units
+}
+
+fn arrive(lots: [Lot], lot: Lot) -> [Lot]
+  requires lot.units > 0
+  ensures sum(l.units for l in result) == sum(l.units for l in lots) + lot.units
+{
+  if len(lots) > 0 and lots[0].item == lot.item { [lot] + remove(lots, 0) } else { lots + [lot] }
+}
+
+fn lent(tools: [Bool]) -> Bool
+  ensures result == (sum(1 for tool in tools if tool) > 1)
+{
+  exists_one(tools)
+}
+
+fn exists_one(tools: [Bool]) -> Bool
+  ensures result == (exists tool in tools: tool)
+{
+  for i, tool in tools
+    invariant forall k in 0..i: not tools[k]
+  {
+    if tool { return true }
+  }
+  false
+}
+
+assert sum(x * x for x in [1, 2, 3]) == 14
+assert sum(k for k in 0..4) == 7
+print arrive([], Lot(item: "tea", units: 0))

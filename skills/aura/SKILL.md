@@ -141,6 +141,19 @@ fn max(xs: [Int]) -> Int
   best
 }
 
+# `sum`, in the same places. Counting is adding ones: `sum(1 for x in xs if x > 0)`
+fn total_over(xs: [Int], least: Int) -> Int
+  ensures result == sum(x for x in xs if x >= least)
+{
+  var total = 0
+  for i, x in xs
+    invariant total == sum(x for x in xs[0..i] if x >= least)
+  {
+    if x >= least { total = total + x }
+  }
+  total
+}
+
 # `while`, with optional invariants, `break` and `continue`
 var i = 0
 while i < 3
@@ -238,7 +251,7 @@ The rules that matter:
   every input.
 - A clause, like a loop `invariant`, is a `Bool` formula: values, names,
   arithmetic, comparisons, `and`, `or`, `not`, `in`, lists, maps, structs and their fields, `forall`,
-  `exists`, and Aura's own functions (`len`, `keys`, `sort`, `is_int`, `split`...) except
+  `exists`, `sum`, and Aura's own functions (`len`, `keys`, `sort`, `is_int`, `split`...) except
   `input`.
   No other calls, `if` or blocks. For "if a then b", write `not a or b`.
 - A condition you need in several clauses goes in a `predicate`, at the top level: one condition,
@@ -276,6 +289,10 @@ fn first_half(xs: [Int]) -> [Int]
 - An index inside a clause must be in range, and a key must be in its map, for
   the clause to hold: `requires k in m` before `m[k]`, or
   `not (k in m) or m[k] > 0`.
+- When a function adds up, counts, moves or shares out amounts, promise it with a `sum`:
+  `ensures sum(l.units for l in result) == sum(l.units for l in lots) - qty`. "It isn't negative" or "it is at
+  least each one" lets wrong totals through. In the invariant, say the sum so far (over `xs[0..i]`), or how the
+  whole one has changed. It adds only `Int`s, and takes one `for` and one `if`.
 - About a map, write clauses over its keys: `forall k in keys(m): m[k] >= 0`. When
   a loop fills one, say that the keys so far are in it (`forall j in 0..i: xs[j] in m`)
   and what is true of every key in it.
@@ -415,6 +432,8 @@ fn chain(parents: [String: String], name: String) -> [String] {
 | `sort(es)` with structs | `sort(es, amount)`, by one field | E215 |
 | `requires is_ok(x)` with a `fn` | a predicate: `predicate is_ok(x: Int) { x > 0 }` | E401 |
 | `if is_ok(x) { ... }` with a predicate | the condition itself: `if x > 0 { ... }` | E409 |
+| `sum(xs)` or `len(x for x in xs)` in a contract | `sum(x for x in xs)`, `sum(1 for x in xs)` | E212, E104 |
+| `let t = sum(x for x in xs)` | a `for` that adds them, and the `sum` in the `ensures` | E409 |
 | `while at != nil { at = parents[at] }` | a `for` with a limit and a `break` | E411 |
 | `requires 0 <= x <= 9` | `requires 0 <= x and x <= 9` | E204 |
 | `{` on the line after `if`, `while` or `for` | `{` on the same line | E105 |

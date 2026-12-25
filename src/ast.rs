@@ -188,6 +188,12 @@ pub enum ExprKind {
         header: Header,
         body: Box<Expr>,
     },
+    /// `sum(value for x in list if condition)`, only in contracts (D38).
+    Sum {
+        value: Box<Expr>,
+        header: Header,
+        condition: Option<Box<Expr>>,
+    },
     Break,
     Continue,
     /// `fn name(params) -> Type { body }`, top level only (D16). Functions

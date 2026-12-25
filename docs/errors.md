@@ -60,7 +60,8 @@ let x = )
 
 Check for a missing value or an extra closing bracket. A slice needs both ends:
 `xs[1..len(xs)]`, not `xs[1..]`. There are no methods: `split(s, ",")`, not `s.split(",")`. Only the
-fields of a struct go with their name, never the arguments of a function.
+fields of a struct go with their name, never the arguments of a function. Only `sum` takes a `for` inside
+its parentheses, in a contract, with one `for` and one `if` at most.
 
 ## E105 — Expected token
 
@@ -167,7 +168,8 @@ automatically.
 let label = "total: " + 3
 ```
 
-Make both sides the same kind: `"total: " + str(3)`.
+Make both sides the same kind: `"total: " + str(3)`. In a contract, a `sum` adds `Int`s: to count the items
+that meet a condition, `sum(1 for x in xs if x > 0)`.
 
 ## E204 — Values can't be compared
 
@@ -736,7 +738,7 @@ It can also mean that the only cases it found are impossible, because it knows l
 `int` or `split` give (D36). If the clause is true, check it in the program with an `if`, and it will be known
 from there on.
 
-## E409 — `forall`, `exists` or a predicate outside a contract
+## E409 — `forall`, `exists`, `sum` or a predicate outside a contract
 
 They are for contracts, invariants and asserts, which can talk about every
 item at once. Ordinary code uses a `for` (D23).
@@ -747,7 +749,7 @@ let all_positive = forall x in xs: x > 0
 ```
 
 Write a function with a loop, and use the `forall` in its `ensures`. The same goes for a
-predicate (D32).
+predicate (D32) and for `sum(x for x in xs)` (D38).
 
 ## E410 — A predicate that uses itself
 

@@ -214,7 +214,8 @@ impl Ending {
 }
 
 fn question(turn: &Turn, goal: String) -> Question {
-    Question { script: turn.script.clone(), goal, effort: solver::EFFORT / 20, values: Vec::new() }
+    let models = !super::sums::has(&turn.script);
+    Question { script: turn.script.clone(), goal, effort: solver::EFFORT / 20, models, values: Vec::new() }
 }
 
 /// Ask some questions about each loop, all at the same time, and say which are proven.

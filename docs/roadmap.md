@@ -251,11 +251,14 @@ Aura's contracts, 48. No mistake got past both.
 
 Sums, designed in D38:
 
-- [ ] `sum(lot.units for lot in lots if lot.item == item)` in contracts, in every stage
-- [ ] Proven through loops, changes, `sort`, `remove`, slices and maps
-- [ ] Counterexamples with short lists
-- [ ] Random programs with sums, for the verifier
-- [ ] The mistakes that got through for lack of them, planted again
+- [x] `sum(lot.units for lot in lots if lot.item == item)` in contracts, in every stage
+- [x] Proven through loops, changes, `sort`, `remove`, slices and maps
+- [x] Counterexamples with short lists
+- [x] Random programs with sums, for the verifier
+- [x] The mistakes that got through for lack of them, planted again
+
+The three mistakes that needed a sum are caught now, two of them with a real case. On the way, Z3 turned out to
+have loops where it never looks at its own time limit, so Aura stops it from outside.
 
 ## Known problems
 

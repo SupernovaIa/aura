@@ -1658,8 +1658,21 @@ these facts:
 The first is what a loop needs, and the last is what a change needs: `lots[i].units = 0`, a new key of a map, or another item to
 look for. All the facts are true, so they can't prove anything false.
 
-**Counterexamples.** With facts about any list, the solver says "I don't know" instead of finding a case. When it
-does, it is asked again with short lists, where a sum is written out item by item (D36 does something similar with texts).
+Building it took a few more, each one only in the questions that need it: where lists are joined, cut or an item is
+removed, a sum is the one of each part, wherever the part is now; `sort` doesn't change a sum that only
+depends on the items; and two sums of different kinds are compared item by item, which also makes two ways
+to write the same one equal.
+
+**Counterexamples.** With facts about any list, the solver says "I don't know" instead of finding a case, and it takes a long
+time to say it. So the first question doesn't look for one (it is Z3's `mbqi`): 20 wrong programs that took two minutes in all
+take 17 seconds. Some proofs do need it, so the other ways of asking (D34) keep it. Then it is
+asked with short lists, first of 2 items and then of 6, where a sum is written out item by
+item (D36 does something similar with texts).
+
+**Checked against the program that runs.** The facts are written by hand, and a wrong one would prove anything. Random
+functions that change a list, with random clauses about sums, are proven and also run with small inputs: no
+clause that was proven has failed. Of 236 clauses, 110 were false, and 108 of them came with a case. Of the
+other 126, 87 were proven and 39 got no answer.
 
 *Rejected:* a `sum(xs)` of a whole list for ordinary code. It is a loop of three lines, and what agents miss is the promise.
 *Also rejected:* `sum lot in lots: lot.units`, like `forall`: it isn't clear where it ends in the middle of a formula.

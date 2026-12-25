@@ -583,7 +583,7 @@ impl<'a> Compiler<'a> {
                 self.drop_lists(&[list], before, value, span);
                 Some(value)
             }
-            ExprKind::Quantifier { .. } | ExprKind::Holds { .. } => {
+            ExprKind::Quantifier { .. } | ExprKind::Sum { .. } | ExprKind::Holds { .. } => {
                 unreachable!("only in contracts, which leave no code")
             },
             ExprKind::Block(items) => {

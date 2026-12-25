@@ -43,8 +43,41 @@ pub fn parts(expr: &Expr) -> Option<Vec<&Expr>> {
             let end = header.end.as_deref();
             [Some(&*header.over), end, Some(&**body)].into_iter().flatten().collect()
         }
+        ExprKind::Sum { value, header, condition } => {
+            let parts = [Some(&*header.over), header.end.as_deref(), condition.as_deref(), Some(&**value)];
+            parts.into_iter().flatten().collect()
+        }
         _ => return None,
     })
+}
+
+/// The same parts, in the same order, to change them.
+pub fn parts_mut(expr: &mut Expr) -> Vec<&mut Expr> {
+    match &mut expr.kind {
+        ExprKind::Grouping(inner)
+        | ExprKind::Unary { right: inner, .. }
+        | ExprKind::Field { value: inner, .. }
+        | ExprKind::SortBy { list: inner, .. } => vec![inner],
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Logical { left, right, .. }
+        | ExprKind::Index { list: left, index: right } => vec![left, right],
+        ExprKind::Slice { list, start, end } => vec![list, start, end],
+        ExprKind::List { items, .. }
+        | ExprKind::Holds { args: items, .. }
+        | ExprKind::Call { args: items, .. } => items.iter_mut().collect(),
+        ExprKind::New { fields, .. } => fields.iter_mut().map(|(_, value)| value).collect(),
+        ExprKind::Map { pairs, .. } => pairs.iter_mut().flat_map(|(key, value)| [key, value]).collect(),
+        ExprKind::Quantifier { header, body, .. } => {
+            let end = header.end.as_deref_mut();
+            [Some(&mut *header.over), end, Some(&mut **body)].into_iter().flatten().collect()
+        }
+        ExprKind::Sum { value, header, condition } => {
+            let end = header.end.as_deref_mut();
+            let parts = [Some(&mut *header.over), end, condition.as_deref_mut(), Some(&mut **value)];
+            parts.into_iter().flatten().collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// Every part of a clause that a contract can't contain. `is_function` says
@@ -62,7 +95,10 @@ fn collect(expr: &Expr, is_function: &dyn Fn(&str) -> bool, found: &mut Vec<Diag
     let what = match &expr.kind {
         ExprKind::Call { name, .. } if name != "input" && !is_function(name) => {
             let message = format!("Undefined predicate '{}'", name);
-            let help = format!("declare it at the top level: `predicate {}(...) {{ ... }}`", name);
+            let help = match name.as_str() {
+                "sum" => "say what to add of each item: `sum(x for x in xs)`".to_string(),
+                _ => format!("declare it at the top level: `predicate {}(...) {{ ... }}`", name),
+            };
             return found.push(Diagnostic::new(Code::E212, expr.span, message).with_help(help));
         }
         ExprKind::Call { name, .. } if name == "input" => "read the input",
@@ -77,7 +113,7 @@ fn collect(expr: &Expr, is_function: &dyn Fn(&str) -> bool, found: &mut Vec<Diag
             "only the ones Aura brings, such as `len`; a condition with a name is a `predicate`: `predicate small(x: Int) { x < 10 }`"
         }
         _ => {
-            "use only values, names, arithmetic, comparisons, `and`, `or`, `not`, `in`, `forall`, `exists`, predicates and the functions Aura brings, such as `len`"
+            "use only values, names, arithmetic, comparisons, `and`, `or`, `not`, `in`, `forall`, `exists`, `sum`, predicates and the functions Aura brings, such as `len`"
         }
     };
     let message = format!("A contract can't {}", what);
@@ -85,7 +121,7 @@ fn collect(expr: &Expr, is_function: &dyn Fn(&str) -> bool, found: &mut Vec<Diag
 }
 
 /// The names a clause mentions, or an expression with calls, once each, in order.
-/// Not the ones that a `forall` or an `exists` inside it brings.
+/// Not the ones that a `forall`, an `exists` or a `sum` inside it brings.
 pub fn names(clause: &Expr) -> Vec<&str> {
     fn walk<'a>(expr: &'a Expr, own: &mut Vec<&'a str>, names: &mut Vec<&'a str>) {
         if let ExprKind::Variable(name) = &expr.kind
@@ -98,14 +134,14 @@ pub fn names(clause: &Expr) -> Vec<&str> {
             ExprKind::Call { args, .. } => args.iter().collect(),
             _ => parts(expr).unwrap_or_default(),
         };
-        if let ExprKind::Quantifier { header, body, .. } = &expr.kind {
-            // Only the body sees them.
-            parts.pop();
+        if let ExprKind::Quantifier { header, .. } | ExprKind::Sum { header, .. } = &expr.kind {
+            // Only what comes after what it goes through sees them.
+            let inside = parts.split_off(if header.end.is_some() { 2 } else { 1 });
             parts.into_iter().for_each(|part| walk(part, own, names));
             let outer = own.len();
             own.push(&header.first);
             own.extend(header.second.as_deref());
-            walk(body, own, names);
+            inside.into_iter().for_each(|part| walk(part, own, names));
             own.truncate(outer);
         } else {
             parts.into_iter().for_each(|part| walk(part, own, names));
@@ -197,21 +233,22 @@ pub fn text(expr: &Expr) -> String {
         ExprKind::SortBy { list, field } => format!("sort({}, {})", text(list), field.name),
         ExprKind::Quantifier { all, header, body } => {
             let keyword = if *all { "forall" } else { "exists" };
-            let second = header.second.as_ref().map_or(String::new(), |name| format!(", {}", name));
-            let end = header.end.as_ref().map_or(String::new(), |end| format!("..{}", text(end)));
-            format!(
-                "{} {}{} in {}{}: {}",
-                keyword,
-                header.first,
-                second,
-                text(&header.over),
-                end,
-                text(body)
-            )
+            format!("{} {}: {}", keyword, header_text(header), text(body))
+        }
+        ExprKind::Sum { value, header, condition } => {
+            let condition = condition.as_ref().map_or(String::new(), |condition| format!(" if {}", text(condition)));
+            format!("sum({} for {}{})", text(value), header_text(header), condition)
         }
         // The checker rejects anything else (E401).
         _ => "...".to_string(),
     }
+}
+
+/// `i, x in xs` or `i in a..b`.
+fn header_text(header: &Header) -> String {
+    let second = header.second.as_ref().map_or(String::new(), |name| format!(", {}", name));
+    let end = header.end.as_ref().map_or(String::new(), |end| format!("..{}", text(end)));
+    format!("{}{} in {}{}", header.first, second, text(&header.over), end)
 }
 
 fn texts(parts: &[Expr]) -> String {
@@ -440,7 +477,26 @@ fn term(expr: &Expr, lookup: Names) -> Result<Term, Diagnostic> {
             }
         }
         ExprKind::Quantifier { all, header, body } => {
-            Value::Bool(quantifier(*all, header, body, lookup)?)
+            let mut answer = *all;
+            for_each(header, lookup, &mut |lookup| {
+                let holds = truth(body, lookup)?;
+                answer = if *all { answer && holds } else { answer || holds };
+                Ok(())
+            })?;
+            Value::Bool(answer)
+        }
+        ExprKind::Sum { value, header, condition } => {
+            let mut total = 0i128;
+            for_each(header, lookup, &mut |lookup| {
+                if let Some(condition) = condition
+                    && !truth(condition, lookup)?
+                {
+                    return Ok(());
+                }
+                total = total.checked_add(int(value, lookup)?).ok_or_else(|| too_large(span))?;
+                Ok(())
+            })?;
+            return Ok(Term::Int(total));
         }
         ExprKind::Holds { predicate, args } => {
             let mut values = Vec::new();
@@ -476,9 +532,13 @@ fn int(expr: &Expr, lookup: Names) -> Result<i128, Diagnostic> {
     }
 }
 
-/// It goes through every value even once the answer is known, so an error in
-/// any of them counts, as it does for the verifier.
-fn quantifier(all: bool, header: &Header, body: &Expr, lookup: Names) -> Result<bool, Diagnostic> {
+/// Goes through what a `forall`, an `exists` or a `sum` does. It goes on even once the answer is
+/// known, so an error in any of them counts, as it does for the verifier.
+fn for_each(
+    header: &Header,
+    lookup: Names,
+    each: &mut dyn FnMut(Names) -> Result<(), Diagnostic>,
+) -> Result<(), Diagnostic> {
     let (list, start, end) = match &header.end {
         Some(end) => (None, int(&header.over, lookup)?, int(end, lookup)?),
         None => {
@@ -487,11 +547,10 @@ fn quantifier(all: bool, header: &Header, body: &Expr, lookup: Names) -> Result<
             (Some(list), 0, end)
         }
     };
-    let mut answer = all;
     let mut i = start;
     while i < end {
         let item = list.as_ref().map(|list| Term::from(list[i as usize].clone()));
-        let holds = truth(body, &|name| {
+        each(&|name| {
             if header.index_name() == Some(name) {
                 Some(Term::Int(i))
             } else if header.item_name() == Some(name) {
@@ -500,10 +559,9 @@ fn quantifier(all: bool, header: &Header, body: &Expr, lookup: Names) -> Result<
                 lookup(name)
             }
         })?;
-        answer = if all { answer && holds } else { answer || holds };
         i += 1;
     }
-    Ok(answer)
+    Ok(())
 }
 
 fn integers(a: i128, op: BinaryOp, b: i128, span: Span) -> Result<Term, Diagnostic> {
