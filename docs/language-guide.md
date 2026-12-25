@@ -880,6 +880,43 @@ The texts of a counterexample are real: `int` and `split` give for them what the
 solver only finds cases that no text gives, the error is `E408`. Then check the result with an `if`, and
 it is known from there on.
 
+### Where to put them
+
+Nothing proves what a program prints, and a loop's `invariant` isn't a promise: it says how the loop works, and
+whoever changes the loop can change it too. So it is better if the loop that reads the input decides
+nothing. A function does the work of each line and returns what to print:
+
+```aura
+struct Step {
+  money: Int
+  line: String
+}
+
+# Attends one line: an amount to put in, or to take out if it is negative.
+fn attend(money: Int, line: String) -> Step
+  requires money >= 0
+  ensures result.money >= 0
+  ensures result.money == money or result.line == str(result.money)
+{
+  if not is_int(line) { return Step(money: money, line: "UNKNOWN") }
+  let left = money + int(line)
+  if left < 0 { return Step(money: money, line: "REFUSED") }
+  Step(money: left, line: str(left))
+}
+
+var money = 0
+for line in input()
+  invariant money >= 0
+{
+  let step = attend(money, line)
+  money = step.money
+  print step.line
+}
+```
+
+When the result comes from several steps that a clause can't work out again, the function can return the steps too, and
+its `ensures` can talk about them.
+
 See [what Aura guarantees](guarantees.md), and what it doesn't.
 
 ## Where a program can stop

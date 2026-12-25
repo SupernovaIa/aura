@@ -25,12 +25,14 @@ for every possible input, not only the ones you tried:
 - **Anything you didn't write.** A function without an `ensures` promises
   nothing. A `requires` that no value can meet makes the rest of its contract
   meaningless: the function can never be called.
+- **What it prints.** Contracts talk about what functions return, not about `print`. If a function returns
+  the lines and a loop only prints them, the contract does talk about them.
 - **How long it takes, or how much memory it uses.** A loop that ends can still take longer than
   anyone would wait.
 - **The REPL.** It checks contracts as it runs, but proves nothing.
 
-To trust a program you still need to read its contracts and the predicates they use, but not its
-bodies.
+To trust a program you still need to read its contracts and the predicates they use, and the
+code that prints, but not the rest of its bodies.
 
 ## What you have to trust
 

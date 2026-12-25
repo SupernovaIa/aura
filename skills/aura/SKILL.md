@@ -340,6 +340,48 @@ really happen:
 - Never weaken or delete a contract to make a program pass. If you think the
   contract itself is wrong, say so and explain why.
 
+## Where to put what the program promises
+
+- Nothing proves what is printed, and an `invariant` isn't a promise: it only says how a loop works, and whoever
+  changes the loop can change it. So a loop that reads the input, or a function that prints, decides nothing. A
+  function with contracts does the work of one line and returns the new state and what to print, and the
+  loop prints it as it comes, with no `if`:
+
+```aura
+struct Step {
+  money: Int
+  line: String
+}
+
+# Attends one line: an amount to put in, or to take out if it is negative.
+fn attend(money: Int, line: String) -> Step
+  requires money >= 0
+  ensures result.money >= 0
+  ensures result.money == money or result.line == str(result.money)
+{
+  if not is_int(line) { return Step(money: money, line: "UNKNOWN") }
+  let left = money + int(line)
+  if left < 0 { return Step(money: money, line: "REFUSED") }
+  Step(money: left, line: str(left))
+}
+
+var money = 0
+for line in input()
+  invariant money >= 0
+{
+  let step = attend(money, line)
+  money = step.money
+  print step.line
+}
+```
+
+- A rule that is always true of the state is a `predicate`, in the `requires` and the `ensures` of that function.
+- Promise what is printed too: that there is a line for each item (`len(result.lines) == len(items)`), and
+  what each one says. Returning a struct for each line, with its numbers, makes that easier than a `String`.
+- When a result comes from several steps that the `ensures` can't work out again, return the steps too, in the
+  same struct: with the share of each month next to the total, it can say that each share is right and that
+  the total is their `sum`.
+
 ## Where it can stop, and loops that never end
 
 `aura check --stops` reports every operation that can stop the program with an error,
