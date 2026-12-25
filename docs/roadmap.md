@@ -260,6 +260,16 @@ Sums, designed in D38:
 The three mistakes that needed a sum are caught now, two of them with a real case. On the way, Z3 turned out to
 have loops where it never looks at its own time limit, so Aura stops it from outside.
 
+Where to put what a program promises, with no change to the language:
+
+- [x] The guide and the skill say it: a function does the work of each line and returns what to print, and the loop only
+      prints it
+- [x] Two new agents wrote two of the programs again. Of the same 31 mistakes, planted there, every one breaks an
+      `ensures`
+
+What is still accepted: mistakes in the loop that prints, and in the function that sends each command to its own one, such as
+two arguments swapped. Nine of those were planted and none was rejected. An example of input and output catches seven.
+
 ## Known problems
 
 - [ ] In the REPL, deep recursion inside nested blocks and expressions can
@@ -288,6 +298,7 @@ Things worth considering later, no commitment:
 - Faster lists of structs: copying one costs about ten times more than one of `Int`s, because
   each struct is on its own in memory
 - A limit on the lines of `input()`, so that counting them can't overflow for `--stops`
+- Examples of input and output next to the program, that `aura check` runs
 - Stopping the program with a message when its input is wrong
 - Files, and the arguments of the command
 - Joining strings where they are: `s = s + t` in a loop copies `s` each time
