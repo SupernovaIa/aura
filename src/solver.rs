@@ -3,16 +3,20 @@
 //! prove.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, mpsc};
+use std::time::Duration;
 
 /// How much work Z3 may put into one question. It counts steps, not time,
 /// so the same program gets the same answer on any machine.
 pub const EFFORT: u32 = 10_000_000;
 /// A safety net in milliseconds, for the few steps Z3 doesn't count.
 const TIMEOUT: u32 = 20_000;
+/// How long Z3 may say nothing. There are loops of its own where it doesn't look at the time,
+/// such as one while it builds a counterexample, and it would never end.
+const PATIENCE: Duration = Duration::from_millis(TIMEOUT as u64 + 5_000);
 /// Other ways to look for the same answer (D34): how it chooses the next case to try, how
 /// soon it uses a `forall`, and what it does when there is nothing to choose by. When the
 /// usual one gets lost, another one often gets there with much less work.
@@ -263,10 +267,12 @@ fn most() -> usize {
 
 /// Ask every question, and those about a contract that get no answer in other ways too.
 fn ask_together(questions: &[&Question]) -> Result<Vec<Answer>, String> {
-    let mut answers = ask_once(questions)?;
+    let answers = ask_once(questions)?;
+    // Where it got stuck once, it does in every way.
     let lost: Vec<usize> = (0..questions.len())
-        .filter(|&i| matches!(answers[i], Answer::Unknown) && questions[i].effort == EFFORT)
+        .filter(|&i| matches!(answers[i], Some(Answer::Unknown)) && questions[i].effort == EFFORT)
         .collect();
+    let mut answers: Vec<Answer> = answers.into_iter().map(|answer| answer.unwrap_or(Answer::Unknown)).collect();
     let again: Vec<&Question> = lost.iter().map(|&i| questions[i]).collect();
     for (i, answer) in lost.into_iter().zip(ask_in_other_ways(&again)?) {
         answers[i] = answer;
@@ -290,7 +296,7 @@ fn ask_in_other_ways(questions: &[&Question]) -> Result<Vec<Answer>, String> {
             if better(&found[i].lock().expect("nobody panics with it")) {
                 continue;
             }
-            let answer = ask_z3(&questions[i..=i], Some(WAYS[way]))?.pop();
+            let answer = ask_z3(&questions[i..=i], Some(WAYS[way]))?.pop().flatten();
             let mut found = found[i].lock().expect("nobody panics with it");
             if let Some(answer @ (Answer::Proven | Answer::Refuted(_))) = answer
                 && !better(&found)
@@ -312,7 +318,7 @@ fn ask_in_other_ways(questions: &[&Question]) -> Result<Vec<Answer>, String> {
 
 /// Several `z3` at once when there is much to ask. Each question starts from
 /// nothing, so how they are shared out changes no answer.
-fn ask_once(questions: &[&Question]) -> Result<Vec<Answer>, String> {
+fn ask_once(questions: &[&Question]) -> Result<Vec<Option<Answer>>, String> {
     let most = most();
     let count = (questions.len() / 4).clamp(1, most);
     if count == 1 {
@@ -333,8 +339,9 @@ fn ask_once(questions: &[&Question]) -> Result<Vec<Answer>, String> {
     Ok((0..questions.len()).filter_map(|i| answers[i % count].next()).collect())
 }
 
-/// Ask one `z3`, maybe in one of `WAYS`, with less work for each question.
-fn ask_z3(questions: &[&Question], way: Option<&str>) -> Result<Vec<Answer>, String> {
+/// Ask one `z3`, maybe in one of `WAYS`, with less work for each question. There is no answer
+/// for those where it got stuck.
+fn ask_z3(questions: &[&Question], way: Option<&str>) -> Result<Vec<Option<Answer>>, String> {
     if questions.is_empty() {
         return Ok(Vec::new());
     }
@@ -351,22 +358,31 @@ fn ask_z3(questions: &[&Question], way: Option<&str>) -> Result<Vec<Answer>, Str
             script.push_str(&format!("(get-value ({}))\n", terms.join(" ")));
         }
     }
-    let output = run(script, way)?;
-    let sections: Vec<&str> = output.split("@question").skip(1).collect();
-    if sections.len() != questions.len() {
-        return Err(format!("Z3 stopped halfway: {}", output.trim()));
-    }
-    sections
-        .iter()
-        .zip(questions)
-        .map(|(section, question)| answer(section.trim(), question.values.len()))
-        .collect()
+    let (output, stuck) = run(Command::new("z3").arg("-in").args(way), script, PATIENCE)?;
+    let mut answers = answers(&output, stuck, questions)?;
+    // The questions after the one where it got stuck don't have to pay for it.
+    let left = &questions[answers.len()..];
+    answers.append(&mut ask_z3(left, way)?);
+    Ok(answers)
 }
 
-fn run(script: String, way: Option<&str>) -> Result<String, String> {
-    let mut child = Command::new("z3")
-        .arg("-in")
-        .args(way)
+/// The answers in what Z3 says, up to the question where it got stuck, if it did.
+fn answers(output: &str, stuck: bool, questions: &[&Question]) -> Result<Vec<Option<Answer>>, String> {
+    let sections: Vec<&str> = output.split("@question").skip(1).collect();
+    if sections.is_empty() || !stuck && sections.len() != questions.len() {
+        return Err(format!("Z3 stopped halfway: {}", output.trim()));
+    }
+    let answered = sections.len() - usize::from(stuck);
+    let read = |(i, section): (usize, &&str)| match i < answered {
+        true => answer(section.trim(), questions[i].values.len()).map(Some),
+        false => Ok(None),
+    };
+    sections.iter().enumerate().map(read).collect()
+}
+
+/// What Z3 says, and whether it had to be stopped because it got stuck.
+fn run(command: &mut Command, script: String, patience: Duration) -> Result<(String, bool), String> {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -381,12 +397,35 @@ fn run(script: String, way: Option<&str>) -> Result<String, String> {
     // both pipes could fill up.
     let mut stdin = child.stdin.take().expect("stdin is piped");
     let writer = std::thread::spawn(move || stdin.write_all(script.as_bytes()));
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("Could not read from z3: {}", e))?;
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let (says, heard) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut piece = [0; 8192];
+        loop {
+            let read = stdout.read(&mut piece).map(|size| piece[..size].to_vec());
+            let last = !matches!(&read, Ok(piece) if !piece.is_empty());
+            if says.send(read).is_err() || last {
+                return;
+            }
+        }
+    });
+    let mut output = Vec::new();
+    let stuck = loop {
+        match heard.recv_timeout(patience) {
+            Ok(Ok(piece)) if piece.is_empty() => break false,
+            Ok(Ok(piece)) => output.extend(piece),
+            Ok(Err(e)) => return Err(format!("Could not read from z3: {}", e)),
+            Err(_) => break true,
+        }
+    };
+    if stuck {
+        // It may have ended just now.
+        let _ = child.kill();
+    }
+    child.wait().map_err(|e| format!("Could not read from z3: {}", e))?;
     // A failed write shows up as missing answers.
-    let _ = writer.join();
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    let _ = (writer.join(), reader.join());
+    Ok((String::from_utf8_lossy(&output).into_owned(), stuck))
 }
 
 fn answer(section: &str, values: usize) -> Result<Answer, String> {
@@ -547,13 +586,13 @@ mod tests {
         let questions: Vec<&Question> = questions.iter().collect();
         for way in WAYS {
             let answers = ask_z3(&questions[2..], Some(way)).unwrap();
-            assert!(matches!(&answers[..], [Answer::Proven, Answer::Refuted(x)] if x == &["3"]), "{}", way);
+            assert!(matches!(&answers[..], [Some(Answer::Proven), Some(Answer::Refuted(x))] if x == &["3"]), "{}", way);
         }
         let first = |answers: &[Answer]| match &answers[0] {
             Answer::Refuted(values) => values.clone(),
             _ => panic!("it can be false"),
         };
-        let expected = first(&ask_z3(&questions[..1], Some(WAYS[0])).unwrap());
+        let expected = first(&[ask_z3(&questions[..1], Some(WAYS[0])).unwrap().remove(0).unwrap()]);
         for _ in 0..3 {
             let answers = ask_in_other_ways(&questions).unwrap();
             assert!(
@@ -562,5 +601,19 @@ mod tests {
             assert_eq!(first(&answers), expected);
         }
         assert!(ask_in_other_ways(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_z3_that_gets_stuck_is_stopped() {
+        let says = |script: &str| run(Command::new("sh").args(["-c", script]), String::new(), Duration::from_millis(500)).unwrap();
+        assert_eq!(says("echo one; echo two"), ("one\ntwo\n".to_string(), false));
+        let (output, stuck) = says("echo @question; echo unsat; echo @question; echo sat; exec sleep 60");
+        assert!(stuck);
+        let question = question("", "true");
+        let questions = [&question; 3];
+        assert!(matches!(&answers(&output, true, &questions).unwrap()[..], [Some(Answer::Proven), None]));
+        assert!(answers(&output, false, &questions).is_err_and(|error| error.starts_with("Z3 stopped halfway")));
+        assert!(answers("", true, &questions).is_err());
     }
 }
