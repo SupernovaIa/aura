@@ -281,7 +281,9 @@ Things worth considering later, no commitment:
 - Upper and lower case, removing spaces
 - Sorting from largest to smallest
 - "If a then b" in clauses
-- Calculations with a name to use in contracts, as `predicate` is for conditions
+- Calling the program's own functions in contracts, about calls that have returned. Tried by hand and it works, but
+  the one planted mistake that seemed to need it is also caught if the function returns how it got to its result
+- Proving that every item of a list still meets a condition with multiplications of variables after adding one more
 - A copy of a struct with some fields changed
 - Faster lists of structs: copying one costs about ten times more than one of `Int`s, because
   each struct is on its own in memory
