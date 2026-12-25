@@ -648,6 +648,9 @@ impl Parser {
     fn fields(&mut self, ty: &'static Struct) -> Parsed<Vec<(FieldName, Expr)>> {
         self.enclosing(false, |parser| {
             parser.between_parentheses(|parser| {
+                if parser.is_at_end() {
+                    return Err(parser.expected("Expected the name of a field"));
+                }
                 if !parser.names_what_follows() {
                     let error = parser.error(Code::E225, "Each field goes with its name");
                     return Err(error.with_help(format!("write `{}`", ty.example())));

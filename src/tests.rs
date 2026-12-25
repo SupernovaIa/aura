@@ -1098,6 +1098,16 @@ fn the_repl_waits_for_a_list_to_close() {
 }
 
 #[test]
+fn the_repl_waits_for_a_struct_to_close() {
+    let point = "struct P {\n  x: Int\n  y: Int\n}\n";
+    assert!(more(&format!("{point}let p = P(\n")));
+    assert!(more(&format!("{point}let p = P(x: 1,\n")));
+    assert!(more(&format!("{point}let p = P(x: 1\n")));
+    assert!(!more(&format!("{point}let p = P(x: 1, y: 2)\n")));
+    assert!(!more(&format!("{point}let p = P(1,\n")));
+}
+
+#[test]
 fn fmt_lists_and_loops() {
     let source = "var  xs:[Int]=[ 1,2 , ]\nxs[ 0 ]=xs [1]\nfor i,x in xs invariant i>=0 {print x}\nfor i in 0 .. len( xs ) {\nprint i }\nassert forall i in 0..2:exists x in xs:x==xs[i]";
     let expected = "var xs: [Int] = [1, 2]\nxs[0] = xs[1]\nfor i, x in xs\n  invariant i >= 0\n{\n  print x\n}\nfor i in 0..len(xs) { print i }\nassert forall i in 0..2: exists x in xs: x == xs[i]\n";
